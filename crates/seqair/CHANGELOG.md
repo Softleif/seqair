@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- **Faster copies.** `Writer::copy_record` and `copy_record_with` take any `CopySource`: a `FullRecord` as before, or the new `Raw`, a `Fields` component that keeps a record's bytes and decodes nothing. A BCF record emitted without an edit is written in one walk over its bytes instead of being decoded and encoded field by field; the output is byte for byte what it was (BCF to VCF on a 2.7M-record file: 3.3 s to 1.1 s). A `RecordEdit` of a BCF record reads its fields on the first edit or at `emit()`, so a malformed field is reported there and no longer by `copy_record`.
+
 ## v0.11.0 (2026-11-19)
 
 Two big ones this time: seqair can now **write CRAM**, and it can **read VCF and BCF**. Plus a lot of VCF writer polish that fell out of building the reader, and a cleanup of how long CIGARs are handled.

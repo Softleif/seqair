@@ -303,13 +303,6 @@ impl Info {
     ) -> impl Iterator<Item = Result<(&str, &InfoDef, DynValue<'_>), VcfReadError>> {
         self.view().iter()
     }
-
-    /// Every field present, with its id (see [`InfoRef::iter`]).
-    pub(crate) fn iter_ids(
-        &self,
-    ) -> impl Iterator<Item = Result<(DictId, &str, &InfoDef, DynValue<'_>), VcfReadError>> {
-        self.view().iter_ids()
-    }
 }
 
 impl Fields for Info {

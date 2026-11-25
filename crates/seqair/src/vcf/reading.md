@@ -633,6 +633,29 @@ assert!(index.is_some());
 # Ok(()) }
 ```
 
+A record that is only passed on need not be decoded: [`Raw`] holds its bytes
+as stored and is copied the same way, and a tuple puts the components a
+decision reads beside it. A BCF record emitted without an edit is then
+written in one walk over its bytes, with the same output as a `FullRecord`'s:
+
+```rust
+use seqair::vcf::{FilterStatus, OutputFormat, Raw, Site, VcfFile, Writer};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/vcf/rastair.bcf");
+let file = VcfFile::open(path)?;
+let mut writer = Writer::new(Vec::new(), OutputFormat::Vcf).write_header(file.header())?;
+let mut reader = file.reader::<(Site, Raw)>().open()?;
+while let Some((site, raw)) = reader.next_record()? {
+    if site.filters().status() == FilterStatus::Pass {
+        writer.copy_record(raw)?.emit()?;
+    }
+}
+let (vcf, _) = writer.finish()?;
+assert_eq!(String::from_utf8(vcf)?.lines().filter(|l| !l.starts_with('#')).count(), 262);
+# Ok(()) }
+```
+
 Rewriting a few fields and keeping the rest: derive the output header with
 [`to_builder`](crate::vcf::VcfHeader::to_builder), remove what you redefine,
 register the new definitions, and encode them into every copy. A name
