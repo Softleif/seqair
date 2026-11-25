@@ -53,7 +53,7 @@
 //! definition from the file's field table (`keys.rs`) by id, which also
 //! knows the id of `GT`.
 
-mod access;
+pub(crate) mod access;
 pub(crate) mod bcf_value;
 mod entries;
 mod error;
@@ -65,15 +65,16 @@ pub(crate) use index::DictId;
 pub(crate) use samples::DynColumn;
 mod info;
 mod keys;
-mod locus;
+pub(crate) mod locus;
 mod query;
-mod raw;
+pub(crate) mod raw;
 mod region;
 mod region_index;
 mod reserved;
 pub(crate) mod rlen;
 mod samples;
 mod site;
+pub(crate) mod stored;
 mod stream;
 mod text_keys;
 pub(crate) mod text_value;
@@ -99,6 +100,7 @@ pub use raw::RawRecord;
 pub use region::{Coordinate, Match, Region, RegionContig, RegionEnd, RegionError};
 pub use samples::{Column, OnlySample, Sample, SampleRef, Samples, SamplesRef};
 pub use site::{Allele, AllelesRef, FailedFilters, FilterStatus, FiltersRef, Site, SiteRef};
+pub use stored::{CopySource, Raw};
 pub use stream::{IntoRecords, MAX_LINE_BYTES, MAX_RECORD_BYTES, Reader, ReaderBuilder, Records};
 pub use text_value::{Offending, TextValueError};
 pub use values::{GenotypeRef, GtAllele, MissingElement, OptValues, Values};

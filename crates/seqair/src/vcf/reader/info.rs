@@ -272,7 +272,12 @@ impl Info {
         &self.file
     }
 
-    fn view(&self) -> InfoRef<'_> {
+    /// Where the record is, for errors.
+    pub(crate) fn at(&self) -> RecordAt {
+        self.at
+    }
+
+    pub(crate) fn view(&self) -> InfoRef<'_> {
         InfoRef::new(&self.bytes, self.n, &self.index, &self.file, self.at)
     }
 

@@ -67,6 +67,24 @@ impl FullRecord {
     pub fn header_id(&self) -> HeaderId {
         self.header
     }
+
+    /// The file's shared state, and where the record is in it.
+    pub(crate) fn origin(
+        &self,
+    ) -> (&std::sync::Arc<super::file::FileShared>, super::error::RecordAt) {
+        (self.info.file(), self.info.at())
+    }
+
+    /// The parts a copy re-encodes from.
+    pub(crate) fn views(&self) -> super::stored::Views<'_> {
+        super::stored::Views {
+            contig: self.locus.contig(),
+            start: self.locus.start(),
+            site: self.site.view(),
+            info: self.info.view(),
+            samples: self.samples.view(),
+        }
+    }
 }
 
 impl Fields for FullRecord {
