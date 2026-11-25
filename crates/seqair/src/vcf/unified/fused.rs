@@ -578,10 +578,13 @@ mod tests {
         reason = "test code on records of a known file"
     )]
 
+    use super::{Escape, reserved_float};
     use crate::vcf::reader::bcf_value::{TypedValue, read_typed_int};
+    use crate::vcf::record_encoder::FormatEncoder;
     use crate::vcf::record_encoder::{InfoEncoder, InfoInt};
-    use crate::vcf::{FullRecord, OutputFormat, Raw, VcfFile, Writer};
+    use crate::vcf::{Alleles, Any, FullRecord, OutputFormat, Pos1, Raw, VcfFile, Writer};
     use hegel::prelude::*;
+    use seqair_types::Base;
 
     const FORMATS: [OutputFormat; 3] = [OutputFormat::Vcf, OutputFormat::VcfGz, OutputFormat::Bcf];
 
@@ -607,6 +610,7 @@ mod tests {
 ##INFO=<ID=AF,Number=A,Type=Float,Description=\"a\">
 ##INFO=<ID=DB,Number=0,Type=Flag,Description=\"f\">
 ##INFO=<ID=S1,Number=.,Type=String,Description=\"s\">
+##INFO=<ID=FA,Number=.,Type=Float,Description=\"f\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"d\">
 ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"a\">
@@ -889,5 +893,167 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines.len(), 1, "{text}");
         assert!(lines[0].starts_with("chr1\t10009\t.\tA\t.\t99\tPASS\tAD=136;"), "{text}");
+    }
+
+    /// A record of two samples as another writer may store it, which this
+    /// one's typed keys would not: floats of any bit pattern but the
+    /// reserved ones, and strings holding the bytes that structure a VCF
+    /// line, or a NUL.
+    struct Crafted<'a> {
+        qual: Option<f32>,
+        info_floats: &'a [Option<f32>],
+        info_string: &'a str,
+        sample_floats: [&'a [Option<f32>]; 2],
+        sample_strings: [&'a str; 2],
+    }
+
+    impl Crafted<'_> {
+        fn file(&self) -> VcfFile {
+            let header =
+                format!("{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n");
+            let header = VcfFile::from_bytes(header.into_bytes(), None).unwrap().header().clone();
+            let info = |name| header.info_key::<Any>(name).unwrap().0;
+            let format = |name| header.format_key::<Any>(name).unwrap().0;
+            let mut writer =
+                Writer::new(Vec::new(), OutputFormat::Bcf).write_header(&header).unwrap();
+            let alleles = Alleles::snv(Base::A, Base::G).unwrap();
+            let chr1 = header.contig("chr1").unwrap();
+            let mut record = writer
+                .begin_record(&chr1, Pos1::new(10).unwrap(), &alleles, self.qual)
+                .unwrap()
+                .filter_pass();
+            record.info_float_opts(&info("FA"), self.info_floats).unwrap();
+            record.info_str(&info("S1"), self.info_string.as_bytes(), Escape::Encoded).unwrap();
+            let mut record = record.begin_samples();
+            record.format_float_opts(&format("FO"), &self.sample_floats).unwrap();
+            record.format_str(&format("XS"), &self.sample_strings, Escape::Encoded).unwrap();
+            record.emit().unwrap();
+            VcfFile::from_bytes(writer.finish().unwrap().0, None).unwrap()
+        }
+    }
+
+    /// Whether the transfer takes `raw`.
+    fn is_transferred(file: &VcfFile, raw: &Raw) -> bool {
+        let mut writer =
+            Writer::new(Vec::new(), OutputFormat::Vcf).write_header(file.header()).unwrap();
+        writer.copy_record(raw).unwrap().emit().unwrap();
+        writer.transferred_records() == 1
+    }
+
+    fn float(tc: &TestCase) -> Option<f32> {
+        let bits = tc.draw(hegel::one_of!(
+            gs::integers::<u32>(),
+            // NaNs of either sign and with a payload, the infinities, the
+            // zeros, the smallest and the largest subnormal.
+            gs::sampled_from(vec![
+                0x7FC0_0000u32,
+                0xFFC0_0000,
+                0x7FC0_0001,
+                0x7FA0_0000,
+                0x7F80_0000,
+                0xFF80_0000,
+                0x8000_0000,
+                0,
+                1,
+                0x007F_FFFF,
+                0x8000_0001,
+            ]),
+        ));
+        let value = f32::from_bits(bits);
+        // The encoder writes no reserved pattern; a missing element stands in.
+        (reserved_float(value).is_none() && tc.draw(gs::integers::<u8>().max_value(7)) > 0)
+            .then_some(value)
+    }
+
+    fn floats(tc: &TestCase) -> Vec<Option<f32>> {
+        (0..tc.draw(gs::integers::<usize>().max_value(3))).map(|_| float(tc)).collect()
+    }
+
+    fn string(tc: &TestCase) -> String {
+        let n = tc.draw(gs::integers::<usize>().max_value(5));
+        let alphabet =
+            vec!['a', 'Z', ';', ':', '\t', '\0', '\n', '\r', '%', ',', '=', '.', ' ', 'é'];
+        (0..n).map(|_| tc.draw(gs::sampled_from(alphabet.clone()))).collect()
+    }
+
+    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.copy.values]
+    /// Floats of any bit pattern (NaNs, infinities, negative zero,
+    /// subnormals) and strings with `;`, `:`, TAB, NUL and line ends are
+    /// transferred, and written as re-encoding writes them.
+    #[hegel::test(test_cases = crate::pinned::cases(300))]
+    fn floats_of_any_bits_and_structural_strings_are_transferred_alike(tc: TestCase) {
+        let (info_floats, a, b) = (floats(&tc), floats(&tc), floats(&tc));
+        let (info_string, x, y) = (string(&tc), string(&tc), string(&tc));
+        let file = Crafted {
+            qual: float(&tc),
+            info_floats: &info_floats,
+            info_string: &info_string,
+            sample_floats: [&a, &b],
+            sample_strings: [&x, &y],
+        }
+        .file();
+        let raw = &records(&file)[0];
+        assert!(is_transferred(&file, raw));
+        for format in FORMATS {
+            assert_eq!(
+                copied(&file, raw, format, false),
+                copied(&file, raw, format, true),
+                "{format:?}: {:?}",
+                raw.raw_bytes()
+            );
+        }
+    }
+
+    /// The record the pinned test copies.
+    fn pinned() -> Crafted<'static> {
+        const NAN: f32 = f32::NAN;
+        Crafted {
+            qual: Some(f32::NEG_INFINITY),
+            info_floats: &[Some(NAN), Some(f32::INFINITY), None, Some(-0.0), Some(1e-40)],
+            info_string: "a;b\tc:d,e%f=g h\0zz",
+            sample_floats: [&[Some(f32::NEG_INFINITY)], &[Some(-NAN), None, Some(3.0e38)]],
+            sample_strings: ["x:y;z", "t\tu\nv"],
+        }
+    }
+
+    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.copy.encoder+2]
+    // r[verify vcf_passthrough.copy.values]
+    /// The transfer and re-encoding write a record of special floats and
+    /// structural strings as `copy_record` wrote it before either path was
+    /// touched: the VCF line and the BCF record's bytes are those of
+    /// seqair 0.11.0, so a mistake the two paths share cannot pass.
+    #[test]
+    fn crafted_values_are_written_as_seqair_0_11_wrote_them() {
+        let file = pinned().file();
+        let raw = &records(&file)[0];
+        assert!(is_transferred(&file, raw));
+        for reencode in [false, true] {
+            let mut vcf = Vec::new();
+            let mut bcf = Vec::new();
+            for (out, format) in [(&mut vcf, OutputFormat::Vcf), (&mut bcf, OutputFormat::Bcf)] {
+                let mut writer = Writer::new(out, format).write_header(file.header()).unwrap();
+                let mut copy = writer.copy_record(raw).unwrap();
+                if reencode {
+                    copy.reencode().unwrap();
+                }
+                copy.emit().unwrap();
+                writer.finish().unwrap();
+            }
+            let vcf = String::from_utf8(vcf).unwrap();
+            assert_eq!(
+                vcf.lines().last().unwrap(),
+                "chr1\t10\t.\tA\tG\t-inf\tPASS\tFA=nan,inf,.,-0,9.99995e-41;S1=a%3Bb%09c:d,e%f=g h\t\
+                 FO:XS\t-inf:x%3Ay;z\tnan,.,3e+38:t%09u%0Av",
+                "re-encoded: {reencode}"
+            );
+            let written = VcfFile::from_bytes(bcf, None).unwrap();
+            let written = records(&written);
+            let digest = written[0].raw_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            assert_eq!(digest, 0x0bca_4bc5_9adc_1954, "re-encoded: {reencode}");
+        }
     }
 }
