@@ -41,7 +41,7 @@ pub struct Filtered;
 /// Record state: sample count declared, FORMAT fields may be encoded.
 pub struct WithSamples;
 
-// r[impl vcf_passthrough.edit+2]
+// r[impl vcf_passthrough.edit+3]
 // r[impl vcf_passthrough.edit.alleles]
 /// Record state: a copied record ([`Writer::copy_record`]), whose INFO and
 /// FORMAT fields may be encoded, replaced or removed in any order.
@@ -990,7 +990,7 @@ struct VcfEncoderFields<'a> {
     id_range: (usize, usize),
     n_samples: u32,
     filter_written: bool,
-    /// A passthrough edit (`r[vcf_passthrough.edit+2]`): replacing a field
+    /// A passthrough edit (`r[vcf_passthrough.edit+3]`): replacing a field
     /// is the point, so a duplicate is not warned of.
     editing: bool,
     info_tracker: &'a mut FieldTracker,
@@ -1540,7 +1540,7 @@ impl BcfRecordEncoder<'_> {
     }
 }
 
-// r[impl vcf_passthrough.edit+2]
+// r[impl vcf_passthrough.edit+3]
 /// A field encoded twice into a new record is likely a bug; in an edit of a
 /// copy, replacing it is what the caller asked for.
 fn warn_twice(editing: bool, id: &FieldId) {
@@ -2629,6 +2629,13 @@ impl RecordEncoder<'_, Edit> {
     // r[impl vcf_passthrough.edit.emit]
     // r[impl vcf_passthrough.transfer]
     /// Write the record (see [`RecordEncoder::<WithSamples>::emit`]).
+    ///
+    /// # Errors
+    /// For a copy of a BCF record that no edit has read yet, also what its
+    /// fields fail with (see
+    /// [`Writer::copy_record_with`](super::Writer::copy_record_with)): a
+    /// malformed value is [`VcfError::Read`]. Nothing of a failed record is
+    /// written, and the writer takes the next one.
     pub fn emit(mut self) -> Result<(), VcfError> {
         if self.record.pending.stage == Stage::Stored && fused::transfer(&mut self)? {
             return Ok(());

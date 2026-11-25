@@ -256,7 +256,7 @@ pub struct BcfRecordEncoder<'a> {
     pub(crate) rlen: i32,
     /// Where REF starts in `shared_buf`: the ID column is `24..alleles_start`.
     pub(crate) alleles_start: usize,
-    /// A passthrough edit (`r[vcf_passthrough.edit+2]`): replacing a field
+    /// A passthrough edit (`r[vcf_passthrough.edit+3]`): replacing a field
     /// is the point, so a duplicate is not warned of.
     pub(crate) editing: bool,
     // Dedup trackers (borrowed from WriterInner for cross-record reuse)

@@ -9,11 +9,11 @@
 //! records), and editing a copied field is encoding it again.
 //!
 //! Two paths write a copy, and they write the same bytes
-//! (`r[vcf_passthrough.transfer]`). [`reencode`] decodes every field to a
+//! (`r[vcf_passthrough.transfer]`). `reencode` decodes every field to a
 //! [`DynValue`] and encodes it through the [`RecordEdit`]: it takes every
 //! record, and it is what an edit works on. The transfer
 //! (`unified/fused.rs`) walks a BCF record's bytes once through the map's
-//! [`Plan`] and takes only what it can prove it writes alike; a record it
+//! `Plan` and takes only what it can prove it writes alike; a record it
 //! leaves is re-encoded. `copy_record` keeps a BCF record's bytes in the
 //! writer and decides nothing: `emit` without an edit transfers, the first
 //! edit re-encodes (`r[vcf_passthrough.edit.lazy]`).
@@ -511,7 +511,7 @@ pub(crate) struct Pending {
 }
 
 impl<W: Write> Writer<W, Ready> {
-    // r[impl vcf_passthrough.implicit_map+2]
+    // r[impl vcf_passthrough.implicit_map+3]
     // r[impl vcf_passthrough.raw]
     /// Begin a copy of `record` into this writer, whose header is the
     /// record's (a conversion) or was derived from it with
@@ -522,7 +522,9 @@ impl<W: Write> Writer<W, Ready> {
     /// # Errors
     /// [`VcfError::ForeignRecord`] for a record of an unrelated header (build
     /// a [`FieldMap`] for those), [`VcfError::FieldMap`] if the map cannot be
-    /// built, and what [`copy_record_with`](Self::copy_record_with) fails with.
+    /// built, and what [`copy_record_with`](Self::copy_record_with) fails
+    /// with; like it, what a BCF record's fields fail with is reported by
+    /// the first edit or by [`RecordEdit::emit`].
     pub fn copy_record(&mut self, record: &impl CopySource) -> Result<RecordEdit<'_>, VcfError> {
         let (id, file) = match record.source() {
             Source::Full(full) => (full.header_id(), full.origin().0),
@@ -542,7 +544,7 @@ impl<W: Write> Writer<W, Ready> {
         self.copy_through_kept_map(record)
     }
 
-    // r[impl vcf_passthrough.copy]
+    // r[impl vcf_passthrough.copy+2]
     // r[impl vcf_passthrough.copy.equivalence]
     // r[impl vcf_passthrough.raw]
     // r[impl vcf_passthrough.edit.lazy]
@@ -554,15 +556,21 @@ impl<W: Write> Writer<W, Ready> {
     /// drop one — and writes the record on `emit()`.
     ///
     /// A BCF record's fields are read when they are needed: by `emit()`, or
-    /// by the first edit, which is where a malformed one is reported.
+    /// by the first edit.
     ///
     /// # Errors
     /// [`VcfError::ForeignFieldMap`] unless this writer wrote `map`'s output
     /// header, [`VcfError::ForeignRecord`] unless `record` was read with
-    /// `map`'s input header, [`VcfError::TelomereRecord`] for a record at
-    /// POS 0, [`VcfError::UndeclaredField`] and [`VcfError::UndeclaredContig`]
-    /// for what no header declares, [`VcfError::Read`] for a malformed value,
-    /// and what encoding the values can fail with.
+    /// `map`'s input header, [`VcfError::UndeclaredContig`] for a contig the
+    /// output does not declare, [`VcfError::TelomereRecord`] for a record at
+    /// POS 0, and [`VcfError::Read`] for a record cut short.
+    ///
+    /// What the fields fail with — [`VcfError::Read`] for a malformed value,
+    /// [`VcfError::UndeclaredField`] for a key or filter no header declares,
+    /// and what encoding the values can fail with — is reported here for a
+    /// VCF text record, and for a BCF record by the first edit
+    /// (`key.encode`, `remove_info`, `remove_format`) or by
+    /// [`RecordEdit::emit`], whichever reads the fields first.
     pub fn copy_record_with(
         &mut self,
         map: &FieldMap,
@@ -681,7 +689,7 @@ fn reencode_stored(enc: &mut RecordEncoder<'_, Edit>, map: &FieldMap) -> Result<
     result
 }
 
-// r[impl vcf_passthrough.copy]
+// r[impl vcf_passthrough.copy+2]
 /// Encode the record of `v` into `enc`, translated through `map`.
 #[inline]
 fn copy_views(enc: &mut RecordEdit<'_>, map: &FieldMap, v: Views<'_>) -> Result<(), VcfError> {

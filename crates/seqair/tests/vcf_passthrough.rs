@@ -93,8 +93,8 @@ fn copy(file: &VcfFile, format: OutputFormat) -> Vec<u8> {
     out
 }
 
-// r[verify vcf_passthrough.copy]
-// r[verify vcf_passthrough.implicit_map+2]
+// r[verify vcf_passthrough.copy+2]
+// r[verify vcf_passthrough.implicit_map+3]
 // r[verify vcf_passthrough.copy.equivalence]
 /// The test files, copied unchanged into every format, print in bcftools as
 /// the originals do.
@@ -369,7 +369,7 @@ fn noodles_bufs(path: &Path) -> Vec<noodles::vcf::variant::RecordBuf> {
     }
 }
 
-// r[verify vcf_passthrough.copy]
+// r[verify vcf_passthrough.copy+2]
 // r[verify vcf_passthrough.copy.encoder+2]
 // r[verify vcf_passthrough.copy.values]
 // r[verify vcf_passthrough.copy.equivalence]
@@ -521,7 +521,7 @@ fn contigs_map_by_index_across_dictionary_holes() {
     }
 }
 
-// r[verify vcf_passthrough.copy]
+// r[verify vcf_passthrough.copy+2]
 #[test]
 fn a_record_or_writer_of_another_map_is_refused() {
     let file = small();
@@ -541,7 +541,7 @@ fn a_record_or_writer_of_another_map_is_refused() {
     assert!(matches!(err, VcfError::ForeignRecord), "{err:?}");
 }
 
-// r[verify vcf_passthrough.copy]
+// r[verify vcf_passthrough.copy+2]
 #[test]
 fn a_record_at_the_telomere_is_refused() {
     let text = SMALL.replace("chr1\t10\t", "chr1\t0\t");
@@ -554,7 +554,7 @@ fn a_record_at_the_telomere_is_refused() {
 // r[verify vcf_header.lineage+2]
 // r[verify record_encoder.write_header+2]
 // r[verify vcf_passthrough.field_map.removed+2]
-// r[verify vcf_passthrough.implicit_map+2]
+// r[verify vcf_passthrough.implicit_map+3]
 /// A field removed from a derived header and registered again is a new
 /// field: the input's values of that name are not copied into it, even
 /// where the definitions agree; edits write it. The same when the output is
@@ -866,7 +866,7 @@ fn a_record_failing_only_dropped_filters_is_refused() {
 
 // ── Edits ───────────────────────────────────────────────────────────────
 
-// r[verify vcf_passthrough.edit+2]
+// r[verify vcf_passthrough.edit+3]
 // r[verify vcf_passthrough.edit.emit]
 /// `HiPhase`'s rewrite: every sample's GT replaced (phased, its ploidy kept),
 /// PS added as an optional integer, PF on some records, the input's String
@@ -974,7 +974,7 @@ impl tracing::Subscriber for WarnCounter {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-// r[verify vcf_passthrough.edit+2]
+// r[verify vcf_passthrough.edit+3]
 /// An encode replaces a copied field where it stands, appends a new one,
 /// and INFO may follow FORMAT; replacing warns of nothing.
 #[test]
@@ -1234,7 +1234,7 @@ fn a_raw_record_on_an_undeclared_contig_is_refused() {
 }
 
 // r[verify vcf_passthrough.edit.lazy]
-// r[verify vcf_passthrough.edit+2]
+// r[verify vcf_passthrough.edit+3]
 /// The first edit of a stored BCF record encodes all of it and then
 /// applies; a record left alone is transferred.
 #[test]

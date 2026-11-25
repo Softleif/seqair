@@ -23,7 +23,7 @@ r[record_encoder.writer_typestate]
 The writer MUST use a typestate pattern: `Writer<W, Unstarted>` only exposes `write_header()`, which consumes the writer and returns `Writer<W, Ready>`. `Writer<W, Ready>` exposes `begin_record()` and `finish()`.
 
 r[record_encoder.write_header+2]
-`write_header(self, header: &VcfHeader)` MUST consume the `Unstarted` writer, write the header to the output, set up the index builder, and return a `Ready` writer. Encoding MUST NOT consult the header — all field keys are pre-resolved at registration time; the writer keeps one copy of it only to build a passthrough copy's field map (`r[vcf_passthrough.implicit_map+2]`).
+`write_header(self, header: &VcfHeader)` MUST consume the `Unstarted` writer, write the header to the output, set up the index builder, and return a `Ready` writer. Encoding MUST NOT consult the header — all field keys are pre-resolved at registration time; the writer keeps one copy of it only to build a passthrough copy's field map (`r[vcf_passthrough.implicit_map+3]`).
 
 r[record_encoder.finish+2]
 `finish(self)` on `Writer<W, Ready>` MUST flush all buffered data, write the BGZF EOF marker (for compressed formats), finalize the index builder, and return `Result<(W, Option<CoordinateIndex>), VcfError>`: `Some` for `VcfGz` and `Bcf`, `None` for plain VCF. A `CoordinateIndex` knows its `kind()` and so its `suffix()`, and `write`/`write_to_path` serialize it in that format: TBI, CSI with tabix metadata for VCF.gz, plain CSI for BCF.
@@ -107,7 +107,7 @@ The record encoder MUST use a typestate pattern to enforce the correct calling s
 > - `Begun` — record has been started (fixed fields written). Only filter methods are available.
 > - `Filtered` — filters have been written. INFO methods and state transition methods are available.
 > - `WithSamples` — sample count has been declared. FORMAT methods and `emit()` are available.
-> - `Edit` — a copied record (`RecordEdit`, `r[vcf_passthrough.edit+2]`). INFO and FORMAT methods in any order, `remove_info`/`remove_format`, and `emit()` are available.
+> - `Edit` — a copied record (`RecordEdit`, `r[vcf_passthrough.edit+3]`). INFO and FORMAT methods in any order, `remove_info`/`remove_format`, and `emit()` are available.
 
 r[record_encoder.typestate_transitions+4]
 State transitions MUST consume the encoder by value and return the encoder in the new state, preventing use of the old state:
@@ -116,7 +116,7 @@ State transitions MUST consume the encoder by value and return the encoder in th
 - `ids(self, ids)` on `Begun` → `Result<Begun, VcfError>`, optional, since the ID column is checked (`r[record_encoder.record_id]`)
 - `filter_pass(self)` / `no_filter(self)` on `Begun` → `Filtered`; `filter_fail(self, filters)` → `Result<Filtered, VcfError>`, since its handles are checked (`r[record_encoder.foreign_keys]`)
 - `begin_samples(self)` on `Filtered` → `WithSamples` (the sample count is the header's)
-- `writer.copy_record(record)` / `copy_record_with(map, record)` → `Result<RecordEncoder<Edit>, VcfError>` (`r[vcf_passthrough.copy]`), the whole record written and open for edits
+- `writer.copy_record(record)` / `copy_record_with(map, record)` → `Result<RecordEncoder<Edit>, VcfError>` (`r[vcf_passthrough.copy+2]`), the whole record written and open for edits
 - `emit(self)` on `Filtered` (no samples), `WithSamples` or `Edit` → consumed (borrow released)
 
 r[record_encoder.typestate_must_use]

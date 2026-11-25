@@ -355,15 +355,15 @@ pub enum VcfError {
     #[error("failed to write float field")]
     FailedToWriteFormattedString { source: WriteError },
 
-    // r[impl vcf_passthrough.copy]
+    // r[impl vcf_passthrough.copy+2]
     #[error("the writer's header is not the output header of the field map")]
     ForeignFieldMap,
 
-    // r[impl vcf_passthrough.copy]
+    // r[impl vcf_passthrough.copy+2]
     #[error("the record was not read with the input header of the field map")]
     ForeignRecord,
 
-    // r[impl vcf_passthrough.copy]
+    // r[impl vcf_passthrough.copy+2]
     #[error("a record on {contig} at the telomere (POS 0) cannot be written")]
     TelomereRecord { contig: SmolStr },
 

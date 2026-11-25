@@ -1,4 +1,4 @@
-//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+2]`).
+//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+3]`).
 
 use super::error::VcfReadError;
 use super::fields::{Fields, PlanContext, PlanError, Sections};
@@ -9,7 +9,7 @@ use super::samples::Samples;
 use super::site::Site;
 use crate::vcf::header::HeaderId;
 
-// r[impl vcf_fields.full_record+2]
+// r[impl vcf_fields.full_record+3]
 /// Every part of a record, plus its bytes as stored and its header's id,
 /// which [`Writer::copy_record`](crate::vcf::Writer::copy_record) checks.
 #[derive(Clone)]
