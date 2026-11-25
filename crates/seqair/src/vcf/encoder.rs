@@ -353,6 +353,18 @@ impl<'a> BcfRecordEncoder<'a> {
 // BcfRecordEncoder is used internally by the unified Writer/RecordEncoder
 // in unified.rs. No trait impls needed — the unified encoder delegates directly.
 
+// r[impl bcf_writer.fixed_fields]
+/// The 24 fixed bytes that start a record's shared section. `n_info`,
+/// `n_allele`, `n_fmt` and `n_sample` are zero until
+/// [`BcfRecordEncoder::emit_inner`] writes them.
+pub(crate) fn encode_fixed_fields(buf: &mut Vec<u8>, chrom: i32, pos: i32, rlen: i32, qual: u32) {
+    buf.extend_from_slice(&chrom.to_le_bytes());
+    buf.extend_from_slice(&pos.to_le_bytes());
+    buf.extend_from_slice(&rlen.to_le_bytes());
+    buf.extend_from_slice(&qual.to_le_bytes());
+    buf.extend_from_slice(&[0; 8]);
+}
+
 // ── Alleles integration ─────────────────────────────────────────────────
 
 use super::alleles::Alleles;
@@ -411,14 +423,7 @@ impl Alleles {
             value: u64::from(enc.tid),
             target_type: "i32",
         })?;
-        enc.shared_buf.extend_from_slice(&chrom.to_le_bytes());
-        enc.shared_buf.extend_from_slice(&enc.pos_0based.to_le_bytes());
-        enc.shared_buf.extend_from_slice(&enc.rlen.to_le_bytes());
-        enc.shared_buf.extend_from_slice(&qual_bits.to_le_bytes());
-        // Placeholder for n_info|n_allele (patched at emit)
-        enc.shared_buf.extend_from_slice(&0u32.to_le_bytes());
-        // Placeholder for n_fmt|n_sample (patched at emit)
-        enc.shared_buf.extend_from_slice(&0u32.to_le_bytes());
+        encode_fixed_fields(enc.shared_buf, chrom, enc.pos_0based, enc.rlen, qual_bits);
 
         // No ID until `RecordEncoder::ids` replaces it: the empty string.
         encode_type_byte(enc.shared_buf, 0, BCF_BT_CHAR);
