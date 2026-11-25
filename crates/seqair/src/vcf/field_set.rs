@@ -48,6 +48,12 @@ impl FieldSet {
         present
     }
 
+    /// How many ids the set has room for.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.words.len().saturating_mul(64)
+    }
+
     /// Remove every id, keeping the allocation.
     pub(crate) fn clear(&mut self) {
         self.words.fill(0);
