@@ -571,7 +571,7 @@ impl std::fmt::Debug for Site {
 }
 
 impl Site {
-    fn view(&self) -> SiteRef<'_> {
+    pub(crate) fn view(&self) -> SiteRef<'_> {
         SiteRef::new(&self.bytes, &self.parts, &self.file)
     }
 

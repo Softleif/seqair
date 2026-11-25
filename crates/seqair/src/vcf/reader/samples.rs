@@ -743,7 +743,7 @@ impl std::fmt::Debug for Samples {
 }
 
 impl Samples {
-    fn view(&self) -> SamplesRef<'_> {
+    pub(crate) fn view(&self) -> SamplesRef<'_> {
         SamplesRef { view: self.0.view() }
     }
 
