@@ -776,13 +776,6 @@ impl Samples {
         self.0.n_samples
     }
 
-    /// Every FORMAT field present (see [`SamplesRef::columns`]).
-    pub(crate) fn columns(
-        &self,
-    ) -> Result<impl Iterator<Item = Result<DynColumn<'_>, VcfReadError>>, VcfReadError> {
-        SamplesRef::new(self.0.view()).columns()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -4,16 +4,32 @@
 //! ([`crate::vcf::reader`], "Writing what you read") shows a conversion and
 //! a rewrite of GT and PS.
 //!
-//! A copy is re-encoded from the reader's values, not copied as bytes, so
-//! every output follows the writer's rules (and is what bcftools writes for
-//! the same records), and editing a copied field is encoding it again.
+//! A copy is written by the record encoder's rules, not copied as bytes, so
+//! every output follows them (and is what bcftools writes for the same
+//! records), and editing a copied field is encoding it again.
+//!
+//! Two paths write a copy, and they write the same bytes
+//! (`r[vcf_passthrough.transfer]`). [`reencode`] decodes every field to a
+//! [`DynValue`] and encodes it through the [`RecordEdit`]: it takes every
+//! record, and it is what an edit works on. The transfer
+//! (`unified/fused.rs`) walks a BCF record's bytes once through the map's
+//! [`Plan`] and takes only what it can prove it writes alike; a record it
+//! leaves is re-encoded. `copy_record` keeps a BCF record's bytes in the
+//! writer and decides nothing: `emit` without an edit transfers, the first
+//! edit re-encodes (`r[vcf_passthrough.edit.lazy]`).
 
 use super::error::{FieldMapError, KeyKind, VcfError};
+use super::field_set::FieldSet;
 use super::header::{Number, ValueType, VcfHeader};
-use super::reader::{Any, Column, DictId, DynValue, FilterStatus, FullRecord, VcfFile};
+use super::reader::raw::Fixed;
+use super::reader::rlen::RlenKeys;
+use super::reader::stored::{Source, Views, bcf_sections};
+use super::reader::{
+    Any, Column, CopySource, DictId, DynValue, FilterStatus, Raw, RecordError, SiteRef, VcfFile,
+};
 use super::record::Genotype;
 use super::record_encoder::{ContigId, FieldId, FilterId, FormatEncoder, InfoEncoder};
-use super::unified::{Escape, Ready, RecordEdit, Writer};
+use super::unified::{Edit, Escape, Ready, RecordEdit, RecordEncoder, Writer};
 use seqair_types::{SmallVec, SmolStr};
 use std::borrow::Cow;
 use std::io::Write;
@@ -44,6 +60,13 @@ enum Target {
 /// A definition the output removed is left out of every copy.
 #[derive(Debug)]
 pub struct FieldMap {
+    /// Shared with the writer that holds a record of this map until `emit`.
+    inner: Arc<Inner>,
+    drop_undeclared: bool,
+}
+
+#[derive(Debug)]
+struct Inner {
     input: VcfFile,
     output: Arc<VcfHeader>,
     /// By input dictionary id (the header's and, for VCF text, the reserved).
@@ -51,10 +74,76 @@ pub struct FieldMap {
     format: Vec<Target>,
     /// By input dictionary id: the output FILTER, `None` where removed.
     filters: Vec<Option<FilterId>>,
-    /// By input contig tid (the header's).
-    contigs: Vec<Option<ContigId>>,
-    drop_undeclared: bool,
+    plan: Plan,
     warned: AtomicBool,
+}
+
+/// How a field's stored values are read: its `Type`, or FORMAT `GT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Flag,
+    Int,
+    Float,
+    Str,
+    Gt,
+}
+
+/// What the transfer does with one input field.
+#[derive(Debug, Clone)]
+pub(crate) enum Action {
+    /// Write it as this output field.
+    Copy { out: u32, name: SmolStr, shape: Shape },
+    /// Leave it out; an INFO value is still checked as `shape` reads it,
+    /// as re-encoding checks it before it drops it.
+    Drop { shape: Shape },
+    /// Re-encode the record: the field is resolved by name, the record's
+    /// length depends on it, or nothing encodes its type.
+    Reencode,
+}
+
+/// What the transfer does with one input FILTER index.
+#[derive(Debug, Clone)]
+pub(crate) enum FilterAction {
+    To(FilterId),
+    Removed,
+    /// Not a FILTER of the input: re-encoding reports it.
+    Undeclared,
+}
+
+// r[impl vcf_passthrough.plan]
+/// The map as the transfer reads it: one slot per input id, so a record's
+/// walk consults neither header.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(crate) info: Vec<Action>,
+    pub(crate) format: Vec<Action>,
+    pub(crate) filters: Vec<FilterAction>,
+    /// By input contig tid (the header's).
+    pub(crate) contigs: Vec<Option<ContigId>>,
+    /// The output's sample count, which is the input's.
+    pub(crate) n_samples: usize,
+}
+
+/// The transfer's action for a field `target` maps, read as `shape`;
+/// `rlen`: the output field takes part in the record's length.
+fn action(target: &Target, shape: Option<Shape>, rlen: bool) -> Action {
+    match (target, shape) {
+        (Target::Copy(_), _) if rlen => Action::Reencode,
+        (Target::Copy(id), Some(shape)) => {
+            Action::Copy { out: id.dict_idx(), name: id.name.clone(), shape }
+        }
+        (Target::Removed, Some(shape)) => Action::Drop { shape },
+        _ => Action::Reencode,
+    }
+}
+
+fn shape(typ: ValueType) -> Shape {
+    match typ {
+        ValueType::Integer => Shape::Int,
+        ValueType::Float => Shape::Float,
+        ValueType::Flag => Shape::Flag,
+        ValueType::String | ValueType::Character => Shape::Str,
+    }
 }
 
 impl FieldMap {
@@ -101,6 +190,14 @@ impl FieldMap {
         let table = &input.0.fields;
         let ids = (0..table.base()).filter_map(|i| DictId::new(u32::try_from(i).ok()?));
         let (mut info, mut format) = (Vec::new(), Vec::new());
+        let mut plan = Plan {
+            info: Vec::new(),
+            format: Vec::new(),
+            filters: Vec::new(),
+            contigs: Vec::new(),
+            n_samples: outs.len(),
+        };
+        let rlen = RlenKeys::from_header(&output);
         for id in ids {
             let declared = |kind| table.declared(kind, id).is_some();
             info.push(match table.info_def(in_header, id) {
@@ -114,6 +211,13 @@ impl FieldMap {
                 }
                 _ => Target::ByName,
             });
+            if let (Some(target), Some((name, def))) = (info.last(), table.info_def(in_header, id))
+            {
+                let rlen = (rlen.end && name == "END") || (rlen.svlen && name == "SVLEN");
+                plan.info.push(action(target, Some(shape(def.typ)), rlen));
+            } else {
+                plan.info.push(Action::Reencode);
+            }
             format.push(match table.format_def(in_header, id) {
                 Some((name, def)) if declared(KeyKind::Format) => {
                     let declared = in_header.formats().contains_key(name);
@@ -125,6 +229,19 @@ impl FieldMap {
                 }
                 _ => Target::ByName,
             });
+            if let (Some(target), Some((name, def))) =
+                (format.last(), table.format_def(in_header, id))
+            {
+                // No header declares a FORMAT flag, and re-encoding skips one.
+                let shape = match def.typ {
+                    _ if table.is_genotype(id) => Some(Shape::Gt),
+                    ValueType::Flag => None,
+                    typ => Some(shape(typ)),
+                };
+                plan.format.push(action(target, shape, rlen.len && name == "LEN"));
+            } else {
+                plan.format.push(Action::Reencode);
+            }
         }
         let mut filters = vec![None; in_header.string_map().len()];
         for name in in_header.filters().keys() {
@@ -135,16 +252,37 @@ impl FieldMap {
                 *slot = Some(out);
             }
         }
-        Ok(Self {
+        plan.filters = (0..filters.len())
+            .map(|i| match (input.0.filters.get(i), filters.get(i)) {
+                (Some(Some(_)), Some(Some(out))) => FilterAction::To(out.clone()),
+                (Some(Some(_)), _) => FilterAction::Removed,
+                _ => FilterAction::Undeclared,
+            })
+            .collect();
+        plan.contigs = contigs;
+        let inner = Inner {
             input: input.clone(),
             output,
             info,
             format,
             filters,
-            contigs,
-            drop_undeclared: false,
+            plan,
             warned: AtomicBool::new(false),
-        })
+        };
+        Ok(Self { inner: Arc::new(inner), drop_undeclared: false })
+    }
+
+    /// The same map, sharing its tables.
+    fn share(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner), drop_undeclared: self.drop_undeclared }
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) && self.drop_undeclared == other.drop_undeclared
+    }
+
+    pub(crate) fn plan(&self) -> &Plan {
+        &self.inner.plan
     }
 
     // r[impl vcf_passthrough.undeclared+2]
@@ -161,12 +299,12 @@ impl FieldMap {
 
     /// The input file's header.
     pub fn input(&self) -> &VcfHeader {
-        self.input.header()
+        self.inner.input.header()
     }
 
     /// The output header the map writes for.
     pub fn output(&self) -> &VcfHeader {
-        &self.output
+        &self.inner.output
     }
 
     // r[impl vcf_passthrough.undeclared+2]
@@ -175,7 +313,7 @@ impl FieldMap {
         if !self.drop_undeclared {
             return Err(VcfError::UndeclaredField { kind, name: SmolStr::from(name) });
         }
-        if !self.warned.swap(true, Ordering::Relaxed) {
+        if !self.inner.warned.swap(true, Ordering::Relaxed) {
             warn!(
                 %kind,
                 name,
@@ -194,7 +332,7 @@ impl FieldMap {
         id: DictId,
         name: &str,
     ) -> Result<Option<Cow<'_, FieldId>>, VcfError> {
-        let table = if kind == KeyKind::Info { &self.info } else { &self.format };
+        let table = if kind == KeyKind::Info { &self.inner.info } else { &self.inner.format };
         match table.get(id.get() as usize) {
             Some(Target::Copy(out)) => return Ok(Some(Cow::Borrowed(out))),
             Some(Target::Removed) => return Ok(None),
@@ -203,8 +341,8 @@ impl FieldMap {
         // r[impl vcf_passthrough.undeclared+2]
         // Neither header defines it here: the reader read it as a String.
         let def = match kind {
-            KeyKind::Info => self.output.infos().get(name).map(|d| (d.typ, d.number)),
-            _ => self.output.formats().get(name).map(|d| (d.typ, d.number)),
+            KeyKind::Info => self.output().infos().get(name).map(|d| (d.typ, d.number)),
+            _ => self.output().formats().get(name).map(|d| (d.typ, d.number)),
         };
         let Some((typ, number)) = def else { return self.undeclared(kind, name) };
         if !matches!(typ, ValueType::String | ValueType::Character) {
@@ -218,15 +356,15 @@ impl FieldMap {
             }
             .into());
         }
-        Ok(output_id(&self.output, kind, name).map(Cow::Owned))
+        Ok(output_id(self.output(), kind, name).map(Cow::Owned))
     }
 
     // r[impl vcf_passthrough.field_map.contigs]
     fn contig(&self, contig: &ContigId) -> Result<ContigId, VcfError> {
-        if let Some(Some(out)) = self.contigs.get(contig.tid() as usize) {
+        if let Some(Some(out)) = self.inner.plan.contigs.get(contig.tid() as usize) {
             return Ok(out.clone());
         }
-        self.output
+        self.output()
             .contig(contig.name())
             .map_err(|_| VcfError::UndeclaredContig { name: contig.name().clone() })
     }
@@ -236,23 +374,27 @@ impl FieldMap {
     /// The output filters a record failing `failed` fails.
     fn failed_filters(
         &self,
-        record: &FullRecord,
+        site: SiteRef<'_>,
         failed: super::reader::FailedFilters<'_>,
     ) -> Result<SmallVec<FilterId, 4>, VcfError> {
         let mut out = SmallVec::new();
         // `FailedFilters` leaves out the names the header does not declare:
         // then read the column as written.
-        let filters = record.site().filters();
+        let filters = site.filters();
         let Some(names) = filters.names_with_undeclared() else {
-            out.extend(failed.filter_map(|f| self.filters.get(f.dict_idx() as usize)?.clone()));
+            out.extend(
+                failed.filter_map(|f| self.inner.filters.get(f.dict_idx() as usize)?.clone()),
+            );
             return Ok(out);
         };
         let mut dropped = None;
         for name in names {
             let utf8 = std::str::from_utf8(name).ok();
             let mapped = match utf8.map(|n| (n, self.input().filter(n))) {
-                Some((_, Ok(id))) => self.filters.get(id.dict_idx() as usize).cloned().flatten(),
-                Some((n, Err(_))) if let Ok(id) = self.output.filter(n) => Some(id),
+                Some((_, Ok(id))) => {
+                    self.inner.filters.get(id.dict_idx() as usize).cloned().flatten()
+                }
+                Some((n, Err(_))) if let Ok(id) = self.output().filter(n) => Some(id),
                 _ => {
                     let name = utf8.map_or_else(
                         || SmolStr::from(name.escape_ascii().to_string()),
@@ -324,14 +466,14 @@ pub(crate) struct CopyScratch {
     floats: Vec<Option<f32>>,
     /// Where each sample's values end in `ints` or `floats`.
     ends: Vec<usize>,
-    gts: Vec<Genotype>,
+    pub(crate) gts: Vec<Genotype>,
 }
 
 /// The header a writer wrote, and the map its last implicit copy used.
 #[derive(Debug, Default)]
 pub(crate) struct ImplicitMap {
     output: Option<Arc<VcfHeader>>,
-    map: Option<Arc<FieldMap>>,
+    map: Option<FieldMap>,
 }
 
 impl ImplicitMap {
@@ -340,8 +482,37 @@ impl ImplicitMap {
     }
 }
 
+/// How far the record a [`RecordEdit`] copies has got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// In the encoder's buffers: edits apply, `emit` writes them.
+    #[default]
+    Encoded,
+    /// Only in [`Pending::record`]: `emit` may transfer it.
+    Stored,
+    /// Only in [`Pending::record`], and an edit's re-encoding failed:
+    /// `emit` re-encodes, to fail the same way.
+    Refused,
+}
+
+// r[impl vcf_passthrough.edit.lazy]
+/// The BCF record a copy has not encoded yet, kept by the writer so that a
+/// [`RecordEdit`] borrows nothing else.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    pub(crate) stage: Stage,
+    /// The record and its map, set whenever `stage` is not `Encoded`.
+    pub(crate) record: Option<Raw>,
+    pub(crate) map: Option<FieldMap>,
+    /// The input ids the transfer met in the section it is walking.
+    pub(crate) seen: FieldSet,
+    /// How many records the transfer wrote.
+    pub(crate) transferred: u64,
+}
+
 impl<W: Write> Writer<W, Ready> {
     // r[impl vcf_passthrough.implicit_map+2]
+    // r[impl vcf_passthrough.raw]
     /// Begin a copy of `record` into this writer, whose header is the
     /// record's (a conversion) or was derived from it with
     /// [`VcfHeader::to_builder`]: the [`FieldMap`] is built from the two on
@@ -352,32 +523,38 @@ impl<W: Write> Writer<W, Ready> {
     /// [`VcfError::ForeignRecord`] for a record of an unrelated header (build
     /// a [`FieldMap`] for those), [`VcfError::FieldMap`] if the map cannot be
     /// built, and what [`copy_record_with`](Self::copy_record_with) fails with.
-    pub fn copy_record(&mut self, record: &FullRecord) -> Result<RecordEdit<'_>, VcfError> {
-        let implicit = &mut self.record.implicit;
-        let map = match &implicit.map {
-            Some(map) if map.input().id() == record.header_id() => Arc::clone(map),
-            _ => {
-                let output = implicit.output.clone().ok_or(VcfError::HeaderNotWritten)?;
-                let id = record.header_id();
-                if output.id() != id && !output.derives_from(id) {
-                    return Err(VcfError::ForeignRecord);
-                }
-                let map = Arc::new(FieldMap::build(&record.file(), output)?);
-                implicit.map = Some(Arc::clone(&map));
-                map
-            }
+    pub fn copy_record(&mut self, record: &impl CopySource) -> Result<RecordEdit<'_>, VcfError> {
+        let (id, file) = match record.source() {
+            Source::Full(full) => (full.header_id(), full.origin().0),
+            Source::Raw(raw) => (raw.header_id(), raw.file()),
         };
-        self.copy_record_with(&map, record)
+        let copy = &mut self.record;
+        if !copy.implicit.map.as_ref().is_some_and(|map| map.input().id() == id) {
+            let output = copy.implicit.output.clone().ok_or(VcfError::HeaderNotWritten)?;
+            if output.id() != id && !output.derives_from(id) {
+                return Err(VcfError::ForeignRecord);
+            }
+            copy.implicit.map = Some(FieldMap::build(&VcfFile(Arc::clone(file)), output)?);
+        }
+        if let Some(map) = &copy.implicit.map {
+            copy.pending.keep_map(map);
+        }
+        self.copy_through_kept_map(record)
     }
 
     // r[impl vcf_passthrough.copy]
     // r[impl vcf_passthrough.copy.equivalence]
+    // r[impl vcf_passthrough.raw]
+    // r[impl vcf_passthrough.edit.lazy]
     /// Begin a copy of `record`, read from `map`'s input, translated to this
     /// writer's header, `map`'s output: every column, INFO and FORMAT field,
-    /// re-encoded as the writer encodes any record. The returned
+    /// written as the writer encodes any record. The returned
     /// [`RecordEdit`] takes edits — `key.encode(&mut edit, value)` replaces a
     /// field where it stands or appends it, `remove_info`/`remove_format`
     /// drop one — and writes the record on `emit()`.
+    ///
+    /// A BCF record's fields are read when they are needed: by `emit()`, or
+    /// by the first edit, which is where a malformed one is reported.
     ///
     /// # Errors
     /// [`VcfError::ForeignFieldMap`] unless this writer wrote `map`'s output
@@ -389,53 +566,161 @@ impl<W: Write> Writer<W, Ready> {
     pub fn copy_record_with(
         &mut self,
         map: &FieldMap,
-        record: &FullRecord,
+        record: &impl CopySource,
     ) -> Result<RecordEdit<'_>, VcfError> {
-        if self.header != Some(map.output.id()) {
+        self.record.pending.keep_map(map);
+        self.copy_through_kept_map(record)
+    }
+
+    /// [`copy_record_with`](Self::copy_record_with) the map `pending` keeps.
+    fn copy_through_kept_map(
+        &mut self,
+        record: &impl CopySource,
+    ) -> Result<RecordEdit<'_>, VcfError> {
+        // Taken, not borrowed: the edit borrows the whole writer.
+        let Some(map) = self.record.pending.map.take() else {
+            return Err(VcfError::ForeignFieldMap);
+        };
+        let result = self.copy_through(&map, record);
+        // On the edit's side now; a failed copy shares the map again.
+        result.map(|edit| {
+            edit.record.pending.map = Some(map);
+            edit
+        })
+    }
+
+    fn copy_through(
+        &mut self,
+        map: &FieldMap,
+        record: &impl CopySource,
+    ) -> Result<RecordEdit<'_>, VcfError> {
+        if self.header != Some(map.output().id()) {
             return Err(VcfError::ForeignFieldMap);
         }
-        if record.header_id() != map.input().id() {
+        let source = record.source();
+        let (id, file, at) = match source {
+            Source::Full(full) => (full.header_id(), full.origin().0, full.origin().1),
+            Source::Raw(raw) => (raw.header_id(), raw.file(), raw.at()),
+        };
+        if id != map.input().id() {
             return Err(VcfError::ForeignRecord);
         }
-        let locus = record.locus();
-        let contig = map.contig(locus.contig())?;
-        let pos = locus
-            .start()
-            .pos1()
-            .ok_or_else(|| VcfError::TelomereRecord { contig: contig.name().clone() })?;
-        let site = record.site();
-        let alleles = site.to_alleles()?;
-        let enc = self.begin_record(&contig, pos, &alleles, site.qual())?.ids(site.ids())?;
-        let enc = match site.filters().status() {
-            FilterStatus::Pass => enc.filter_pass(),
-            FilterStatus::Missing => enc.no_filter(),
-            FilterStatus::Failed(failed) => {
-                let failed = map.failed_filters(record, failed)?;
-                // r[impl vcf_passthrough.field_map.removed+2]
-                if failed.is_empty() { enc.filter_pass() } else { enc.filter_fail(&failed)? }
+        let mut edit = self.edit(map.output().id());
+        let (contig, bytes) = match source {
+            Source::Full(full) if file.is_text() => {
+                copy_views(&mut edit, map, full.views())?;
+                return Ok(edit);
             }
+            Source::Full(full) => (full.locus().contig(), full.raw_bytes()),
+            Source::Raw(raw) => (raw.contig(), raw.raw_bytes()),
         };
-        let mut enc = enc.begin_samples().into_edit();
-        for field in record.info().iter_ids() {
-            let (id, name, _, value) = field?;
-            if let Some(out) = map.field(KeyKind::Info, id, name)? {
-                copy_info(&mut enc, &out, value)?;
-            }
+        let pending = &mut edit.record.pending;
+        match &mut pending.record {
+            Some(kept) => kept.assign(bytes, file, contig, at),
+            None => pending.record = Some(Raw::of(bytes, file, contig, at)),
         }
-        if !map.output.samples().is_empty() {
-            for column in record.samples().columns()? {
-                let column = column?;
-                if let Some(out) = map.field(KeyKind::Format, column.id, column.name)? {
-                    copy_format(&mut enc, &out, &column)?;
-                }
-            }
+        if file.is_text() {
+            reencode_stored(&mut edit, map)?;
+            return Ok(edit);
         }
-        Ok(enc)
+        pending.stage = Stage::Stored;
+        // What needs none of the record's fields is checked here; the rest
+        // waits for `emit` or the first edit.
+        let malformed = |e| VcfError::from(at.error(file, e));
+        let fixed = bcf_sections(bytes)
+            .and_then(|(shared, _)| Some((Fixed::parse(shared)?, shared)))
+            .ok_or_else(|| malformed(RecordError::Truncated))?;
+        let (fixed, shared) = fixed;
+        let contig = map.contig(contig)?;
+        let (start, _) = super::reader::locus::span_of(i64::from(fixed.pos), i64::from(fixed.rlen))
+            .map_err(malformed)?;
+        if start.pos1().is_none() {
+            return Err(VcfError::TelomereRecord { contig: contig.name().clone() });
+        }
+        edit.expect_alleles(super::unified::stored_allele_count(shared, fixed.n_allele));
+        Ok(edit)
     }
 }
 
-// r[impl vcf_passthrough.copy.encoder]
+impl Pending {
+    /// Keep `map` for the record about to be copied, sharing it only when
+    /// it is not the one kept.
+    fn keep_map(&mut self, map: &FieldMap) {
+        if !self.map.as_ref().is_some_and(|kept| kept.is(map)) {
+            self.map = Some(map.share());
+        }
+    }
+}
+
+// r[impl vcf_passthrough.edit.lazy]
+/// Encode the record `enc` copies, if it is still only stored, so that
+/// edits apply to it. A failure leaves it stored and refused.
+pub(crate) fn reencode(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError> {
+    let pending = &mut enc.record.pending;
+    if pending.stage == Stage::Encoded {
+        return Ok(());
+    }
+    // The encodes below come back here.
+    pending.stage = Stage::Encoded;
+    let Some(map) = pending.map.take() else { return Ok(()) };
+    let result = reencode_stored(enc, &map);
+    let pending = &mut enc.record.pending;
+    pending.map = Some(map);
+    if result.is_err() {
+        pending.stage = Stage::Refused;
+    }
+    result
+}
+
+/// Encode the record `enc`'s writer has stored, through `map`.
+#[inline]
+fn reencode_stored(enc: &mut RecordEncoder<'_, Edit>, map: &FieldMap) -> Result<(), VcfError> {
+    let Some(mut raw) = enc.record.pending.record.take() else { return Ok(()) };
+    let result = raw.views().map_err(VcfError::from).and_then(|v| copy_views(enc, map, v));
+    enc.record.pending.record = Some(raw);
+    result
+}
+
+// r[impl vcf_passthrough.copy]
+/// Encode the record of `v` into `enc`, translated through `map`.
+#[inline]
+fn copy_views(enc: &mut RecordEdit<'_>, map: &FieldMap, v: Views<'_>) -> Result<(), VcfError> {
+    let contig = map.contig(v.contig)?;
+    let pos =
+        v.start.pos1().ok_or_else(|| VcfError::TelomereRecord { contig: contig.name().clone() })?;
+    let alleles = v.site.to_alleles()?;
+    enc.begin(&contig, pos, &alleles, v.site.qual())?;
+    enc.put_ids(v.site.ids())?;
+    match v.site.filters().status() {
+        FilterStatus::Pass => enc.put_filter_pass(),
+        FilterStatus::Missing => enc.put_no_filter(),
+        FilterStatus::Failed(failed) => {
+            let failed = map.failed_filters(v.site, failed)?;
+            // r[impl vcf_passthrough.field_map.removed+2]
+            if failed.is_empty() { enc.put_filter_pass() } else { enc.put_filter_fail(&failed)? }
+        }
+    }
+    enc.open_samples();
+    for field in v.info.iter_ids() {
+        let (id, name, _, value) = field?;
+        if let Some(out) = map.field(KeyKind::Info, id, name)? {
+            copy_info(enc, &out, value)?;
+        }
+    }
+    if !map.output().samples().is_empty() {
+        for column in v.samples.columns()? {
+            let column = column?;
+            if let Some(out) = map.field(KeyKind::Format, column.id, column.name)? {
+                copy_format(enc, &out, &column)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// r[impl vcf_passthrough.copy.encoder+2]
 // r[impl vcf_passthrough.copy.values]
+#[inline]
 fn copy_info(enc: &mut RecordEdit<'_>, id: &FieldId, value: DynValue<'_>) -> Result<(), VcfError> {
     let mut scratch = std::mem::take(&mut enc.record.copy);
     let result = match value {
@@ -464,8 +749,9 @@ fn copy_info(enc: &mut RecordEdit<'_>, id: &FieldId, value: DynValue<'_>) -> Res
     result
 }
 
-// r[impl vcf_passthrough.copy.encoder]
+// r[impl vcf_passthrough.copy.encoder+2]
 // r[impl vcf_passthrough.copy.values]
+#[inline]
 fn copy_format(
     enc: &mut RecordEdit<'_>,
     id: &FieldId,
@@ -477,6 +763,7 @@ fn copy_format(
     result
 }
 
+#[inline]
 fn copy_format_with(
     enc: &mut RecordEdit<'_>,
     id: &FieldId,
@@ -525,6 +812,7 @@ fn copy_format_with(
 
 /// Every sample's elements into `values`, each sample's end into `ends`; a
 /// sample without any is one missing element.
+#[inline]
 fn gather<'a, T: Copy>(
     column: Column<'a, Any>,
     values: &mut Vec<Option<T>>,
@@ -546,6 +834,7 @@ fn gather<'a, T: Copy>(
 }
 
 /// The per-sample slices of `values` that `ends` delimits.
+#[inline]
 fn slices<'v, T>(values: &'v [T], ends: &[usize]) -> SmallVec<&'v [T], 8> {
     let starts = std::iter::once(0).chain(ends.iter().copied());
     starts.zip(ends).map(|(start, &end)| values.get(start..end).unwrap_or_default()).collect()

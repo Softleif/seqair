@@ -19,6 +19,7 @@ fn locate(id: u32) -> (usize, u64) {
 
 impl FieldSet {
     /// Add `id`; `true` when it was not yet present.
+    #[inline]
     pub(crate) fn insert(&mut self, id: u32) -> bool {
         let (word, mask) = locate(id);
         if word >= self.words.len() {

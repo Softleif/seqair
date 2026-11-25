@@ -6,6 +6,7 @@ use super::encoder::{BcfRecordEncoder, BcfValue, BgzfWrite, ContigHandle, FieldT
 use super::error::{RecordIdProblem, VcfError};
 use super::field_set::FieldSet;
 use super::header::{HeaderId, VcfHeader};
+use super::passthrough::Stage;
 use super::reader::rlen::{RlenColumns, RlenKeys, rlen};
 use super::record::Genotype;
 use super::record_encoder::{
@@ -61,11 +62,31 @@ pub struct Edit;
 /// ```
 pub type RecordEdit<'a> = RecordEncoder<'a, Edit>;
 
+mod fused;
+
 mod phase {
-    pub trait Sealed {}
+    use super::{RecordEncoder, VcfError};
+
+    pub trait Sealed: Sized {
+        /// Called before a field is encoded or removed: an [`Edit`](super::Edit)
+        /// first encodes the record it copies, if it has not yet.
+        fn before_field(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+            Ok(())
+        }
+    }
     impl Sealed for super::Filtered {}
     impl Sealed for super::WithSamples {}
-    impl Sealed for super::Edit {}
+    // r[impl vcf_passthrough.edit.lazy]
+    impl Sealed for super::Edit {
+        #[inline]
+        fn before_field(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+            // Checked here so that an encoded record's fields pay one compare.
+            if enc.record.pending.stage == super::Stage::Encoded {
+                return Ok(());
+            }
+            crate::vcf::passthrough::reencode(enc)
+        }
+    }
 }
 
 /// The record states that take INFO fields: [`Filtered`] and [`Edit`].
@@ -176,6 +197,8 @@ pub(crate) struct RecordState {
     pub(crate) copy: super::passthrough::CopyScratch,
     /// The written header and the field map `copy_record` built from it.
     pub(crate) implicit: super::passthrough::ImplicitMap,
+    /// The record a copy has stored and not encoded yet.
+    pub(crate) pending: super::passthrough::Pending,
 }
 
 impl RecordState {
@@ -734,6 +757,25 @@ impl<W: Write> Writer<W, Ready> {
         })
     }
 
+    /// How many copies were transferred (`r[vcf_passthrough.transfer]`)
+    /// instead of re-encoded: for tests and measurements of the two paths.
+    #[doc(hidden)]
+    pub fn transferred_records(&self) -> u64 {
+        self.record.pending.transferred
+    }
+
+    // r[impl vcf_passthrough.edit.lazy]
+    /// An edit of a copy that holds no record yet; `header` is the written one.
+    pub(crate) fn edit(&mut self, header: HeaderId) -> RecordEdit<'_> {
+        let mut inner = self.inner.encoder();
+        match &mut inner {
+            EncoderInner::Bcf(e) => e.editing = true,
+            EncoderInner::Vcf(v) => v.editing = true,
+        }
+        self.record.pending.stage = super::passthrough::Stage::Encoded;
+        RecordEncoder { inner, header, record: &mut self.record, _state: PhantomData }
+    }
+
     // r[impl record_encoder.finish+2]
     /// Finalize the writer, returning the inner writer and an optional
     /// [`CoordinateIndex`].
@@ -1144,16 +1186,6 @@ pub struct RecordEncoder<'a, S> {
 }
 
 impl<'a, S> RecordEncoder<'a, S> {
-    // r[impl vcf_passthrough.edit+2]
-    /// This record as an edit of a copy, whose replacements are not warned of.
-    pub(crate) fn into_edit(mut self) -> RecordEncoder<'a, Edit> {
-        match &mut self.inner {
-            EncoderInner::Bcf(e) => e.editing = true,
-            EncoderInner::Vcf(v) => v.editing = true,
-        }
-        self.into_state()
-    }
-
     pub(crate) fn into_state<T>(self) -> RecordEncoder<'a, T> {
         RecordEncoder {
             inner: self.inner,
@@ -1161,14 +1193,6 @@ impl<'a, S> RecordEncoder<'a, S> {
             record: self.record,
             _state: PhantomData,
         }
-    }
-
-    // r[impl record_encoder.foreign_keys]
-    fn check_key(&self, id: &FieldId) -> Result<(), VcfError> {
-        if id.header == self.header {
-            return Ok(());
-        }
-        Err(VcfError::ForeignKey { name: id.name.clone() })
     }
 
     fn n_allele_count(&self) -> usize {
@@ -1186,6 +1210,19 @@ impl<'a, S> RecordEncoder<'a, S> {
             let ploidy = self.record.ploidies.get(i).copied().filter(|&p| p > 0);
             id.check_count(n_allele, ploidy, s.len())
         })
+    }
+}
+
+impl<S: phase::Sealed> RecordEncoder<'_, S> {
+    // r[impl record_encoder.foreign_keys]
+    /// Check that `id` is the written header's, then let the state prepare
+    /// for a field.
+    #[inline]
+    fn begin_field(&mut self, id: &FieldId) -> Result<(), VcfError> {
+        if id.header != self.header {
+            return Err(VcfError::ForeignKey { name: id.name.clone() });
+        }
+        S::before_field(self)
     }
 }
 
@@ -1605,7 +1642,7 @@ fn nth_colon_field(buf: &[u8], n: usize) -> (usize, usize) {
 impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn info_int(&mut self, id: &FieldId, value: i32) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         reject_reserved_ints(id.name(), [value])?;
         // r[impl record_encoder.rlen]
         if let Some(buf) = self.record.rlen.info_target(id.dict_idx()) {
@@ -1636,7 +1673,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn info_float(&mut self, id: &FieldId, value: f32) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         reject_reserved_floats(id.name(), [value])?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -1663,7 +1700,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn info_ints(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_ints(id.name(), values.iter().copied())?;
         // r[impl record_encoder.rlen]
@@ -1697,7 +1734,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn info_floats(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_floats(id.name(), values.iter().copied())?;
         match &mut self.inner {
@@ -1726,7 +1763,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     fn info_flag(&mut self, id: &FieldId) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.shared_buf.len();
@@ -1749,7 +1786,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.string_list]
     fn info_strings(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         let mut joined = Vec::new();
         for (i, v) in values.iter().enumerate() {
@@ -1762,7 +1799,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn info_int_opts(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_ints(id.name(), values.iter().filter_map(|v| *v))?;
         // r[impl record_encoder.rlen]
@@ -1806,7 +1843,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     // r[impl vcf_passthrough.opt_arrays]
     // r[impl record_encoder.reserved_rejection+2]
     fn info_float_opts(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_floats(id.name(), values.iter().filter_map(|v| *v))?;
         match &mut self.inner {
@@ -1934,7 +1971,7 @@ impl<S: InfoPhase> RecordEncoder<'_, S> {
         value: &[u8],
         escape: Escape,
     ) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.shared_buf.len();
@@ -1970,7 +2007,7 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         values: &[&str],
         escape: Escape,
     ) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples_inner(), "one string per sample");
         // A missing (empty) sample is stored as the literal `.` char (htslib's BCF
@@ -2033,7 +2070,7 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
 impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.mixed_ploidy]
     fn format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(gts.len(), self.n_samples(), "one GT per sample");
 
@@ -2044,51 +2081,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
                 // r[impl bcf_writer.indiv_field_major]
                 // r[impl bcf_encoder.format_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                let max_allele: i32 = gts
-                    .iter()
-                    .flat_map(|g| g.alleles.iter())
-                    .flatten()
-                    .map(|idx| i32::from(*idx))
-                    .max()
-                    .unwrap_or(0);
-                let max_val = (max_allele.saturating_add(1)).saturating_mul(2).saturating_add(1);
-                let typ = smallest_int_type(&[max_val]);
-                // The column is as wide as the largest ploidy; a genotype with
-                // no alleles still takes one slot, its missing call.
-                let width = gts.iter().map(|g| g.alleles.len()).max().unwrap_or(0).max(1);
-                encode_type_byte(enc.indiv_buf, width, typ);
-                for gt in gts {
-                    let ploidy = gt.alleles.len();
-                    for (i, allele_opt) in gt.alleles.iter().enumerate() {
-                        // r[impl vcf_record.gt_first_phase+3]
-                        // The first allele carries a phase bit too, and from
-                        // VCF 4.4 it is read rather than ignored: the spec
-                        // makes the leading indicator "`/` if any phasing
-                        // indicators are `/` and `|` otherwise". A haploid call
-                        // has no separator, so it is phased.
-                        let phased = if i == 0 {
-                            gt.phased.iter().all(|p| *p)
-                        } else {
-                            gt.phased.get(i.saturating_sub(1)).copied().unwrap_or(false)
-                        };
-                        let encoded: i32 = match allele_opt {
-                            Some(idx) => {
-                                (i32::from(*idx).saturating_add(1) << 1) | i32::from(phased)
-                            }
-                            // A missing allele keeps its phase bit, as htslib
-                            // encodes `.|.`; a missing haploid call is `0x00`.
-                            None => i32::from(phased && ploidy > 1),
-                        };
-                        encode_int_as(enc.indiv_buf, encoded, typ);
-                    }
-                    if ploidy == 0 {
-                        encode_int_as(enc.indiv_buf, 0, typ);
-                    }
-                    // r[impl bcf_writer.end_of_vector]
-                    for _ in ploidy.max(1)..width {
-                        encode_int_eov(enc.indiv_buf, typ);
-                    }
-                }
+                encode_genotypes(enc.indiv_buf, gts);
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
@@ -2122,7 +2115,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().copied())?;
@@ -2160,7 +2153,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn format_float(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().copied())?;
@@ -2195,7 +2188,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.format_scalar_opt]
     // r[impl record_encoder.reserved_rejection+2]
     fn format_int_opt(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().filter_map(|v| *v))?;
@@ -2239,7 +2232,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.format_scalar_opt]
     // r[impl record_encoder.reserved_rejection+2]
     fn format_float_opt(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().filter_map(|v| *v))?;
@@ -2275,7 +2268,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
@@ -2345,7 +2338,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
@@ -2407,7 +2400,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         id: &FieldId,
         per_sample: &[&[Option<f32>]],
     ) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
@@ -2480,7 +2473,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         id: &FieldId,
         per_sample: &[&[Option<i32>]],
     ) -> Result<(), VcfError> {
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
@@ -2580,7 +2573,7 @@ impl RecordEncoder<'_, Edit> {
     /// [`VcfError::ForeignKey`] for a key of another header.
     pub fn remove_info<V>(&mut self, key: &InfoKey<V>) -> Result<bool, VcfError> {
         let id = &key.0;
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.record.rlen.forget_info(id.dict_idx());
         Ok(match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2604,7 +2597,7 @@ impl RecordEncoder<'_, Edit> {
     /// [`VcfError::ForeignKey`] for a key of another header.
     pub fn remove_format<V>(&mut self, key: &FormatKey<V>) -> Result<bool, VcfError> {
         let id = &key.0;
-        self.check_key(id)?;
+        self.begin_field(id)?;
         self.record.rlen.forget_format(id.dict_idx());
         let removed = match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2634,11 +2627,34 @@ impl RecordEncoder<'_, Edit> {
     }
 
     // r[impl vcf_passthrough.edit.emit]
+    // r[impl vcf_passthrough.transfer]
     /// Write the record (see [`RecordEncoder::<WithSamples>::emit`]).
-    pub fn emit(self) -> Result<(), VcfError> {
+    pub fn emit(mut self) -> Result<(), VcfError> {
+        if self.record.pending.stage == Stage::Stored && fused::transfer(&mut self)? {
+            return Ok(());
+        }
+        super::passthrough::reencode(&mut self)?;
         emit_inner(self.inner, self.record)
     }
+
+    /// Encode the copied record now instead of leaving `emit` the choice:
+    /// the path the transfer is tested against.
+    #[doc(hidden)]
+    pub fn reencode(&mut self) -> Result<(), VcfError> {
+        super::passthrough::reencode(self)
+    }
+
+    /// The allele count of a stored record, for the encoder's state queries.
+    pub(crate) fn expect_alleles(&mut self, n_allele: u16) {
+        let n_alt = n_allele.saturating_sub(1);
+        match &mut self.inner {
+            EncoderInner::Bcf(e) => (e.n_allele, e.n_alt) = (n_allele, n_alt),
+            EncoderInner::Vcf(v) => (v.n_allele, v.n_alt) = (n_allele, n_alt),
+        }
+    }
 }
+
+pub(crate) use fused::stored_allele_count;
 
 /// Remove the `idx`-th of `total` colon-delimited fields of `buf` with one
 /// of its separators: the one before it, or for the first field the one after.
@@ -2710,14 +2726,68 @@ fn vcf_emit(vcf: &mut VcfEncoderFields<'_>) -> Result<(), VcfError> {
         }
     }
     vcf.buf.push(b'\n');
-    let beg = u64::from(vcf.pos_0based);
-    let end = beg.saturating_add(u64::from(vcf.rlen));
-    vcf.output.write_line(vcf.buf)?;
-    vcf.output.push_index(vcf.tid, beg, end)?;
-    Ok(())
+    vcf.write_line()
+}
+
+impl VcfEncoderFields<'_> {
+    /// Write the finished line in `buf` and index it.
+    fn write_line(&mut self) -> Result<(), VcfError> {
+        let beg = u64::from(self.pos_0based);
+        let end = beg.saturating_add(u64::from(self.rlen));
+        self.output.write_line(self.buf)?;
+        self.output.push_index(self.tid, beg, end)
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
+
+// r[impl bcf_writer.gt_encoding]
+/// A GT column's descriptor and every sample's alleles, after its key.
+fn encode_genotypes(buf: &mut Vec<u8>, gts: &[Genotype]) {
+    let max_allele: i32 = gts
+        .iter()
+        .flat_map(|g| g.alleles.iter())
+        .flatten()
+        .map(|idx| i32::from(*idx))
+        .max()
+        .unwrap_or(0);
+    let max_val = (max_allele.saturating_add(1)).saturating_mul(2).saturating_add(1);
+    let typ = smallest_int_type(&[max_val]);
+    // The column is as wide as the largest ploidy; a genotype with
+    // no alleles still takes one slot, its missing call.
+    let width = gts.iter().map(|g| g.alleles.len()).max().unwrap_or(0).max(1);
+    encode_type_byte(buf, width, typ);
+    for gt in gts {
+        let ploidy = gt.alleles.len();
+        for (i, allele_opt) in gt.alleles.iter().enumerate() {
+            // r[impl vcf_record.gt_first_phase+3]
+            // The first allele carries a phase bit too, and from
+            // VCF 4.4 it is read rather than ignored: the spec
+            // makes the leading indicator "`/` if any phasing
+            // indicators are `/` and `|` otherwise". A haploid call
+            // has no separator, so it is phased.
+            let phased = if i == 0 {
+                gt.phased.iter().all(|p| *p)
+            } else {
+                gt.phased.get(i.saturating_sub(1)).copied().unwrap_or(false)
+            };
+            let encoded: i32 = match allele_opt {
+                Some(idx) => (i32::from(*idx).saturating_add(1) << 1) | i32::from(phased),
+                // A missing allele keeps its phase bit, as htslib
+                // encodes `.|.`; a missing haploid call is `0x00`.
+                None => i32::from(phased && ploidy > 1),
+            };
+            encode_int_as(buf, encoded, typ);
+        }
+        if ploidy == 0 {
+            encode_int_as(buf, 0, typ);
+        }
+        // r[impl bcf_writer.end_of_vector]
+        for _ in ploidy.max(1)..width {
+            encode_int_eov(buf, typ);
+        }
+    }
+}
 
 fn encode_array_values<T: BcfValue>(buf: &mut Vec<u8>, values: &[T]) {
     let mut type_code = 0u8;
