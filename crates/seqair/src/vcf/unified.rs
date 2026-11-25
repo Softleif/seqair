@@ -421,6 +421,72 @@ enum WriterInner<W: Write> {
     },
 }
 
+impl<W: Write> WriterInner<W> {
+    // r[impl record_encoder.buffer_reuse]
+    // r[impl bcf_writer.buffer_reuse]
+    /// An encoder over the writer's buffers, holding no record yet:
+    /// [`EncoderInner::begin`] starts one.
+    fn encoder(&mut self) -> EncoderInner<'_> {
+        match self {
+            Self::Bcf {
+                bgzf,
+                index,
+                shared_buf,
+                indiv_buf,
+                n_samples,
+                info_tracker,
+                fmt_tracker,
+            } => EncoderInner::Bcf(BcfRecordEncoder {
+                shared_buf,
+                indiv_buf,
+                bgzf,
+                index: index.as_mut(),
+                n_allele: 0,
+                n_alt: 0,
+                n_info: 0,
+                n_fmt: 0,
+                n_sample: *n_samples,
+                tid: 0,
+                pos_0based: 0,
+                rlen: 0,
+                alleles_start: 0,
+                editing: false,
+                info_tracker,
+                fmt_tracker,
+            }),
+            Self::Vcf { output, buf, fmt_keys, sample_bufs, n_samples, info_tracker, fmt_seen } => {
+                EncoderInner::Vcf(VcfEncoderFields::new(
+                    buf,
+                    fmt_keys,
+                    sample_bufs,
+                    VcfOutput::Plain(output),
+                    *n_samples,
+                    info_tracker,
+                    fmt_seen,
+                ))
+            }
+            Self::VcfGz {
+                bgzf,
+                index,
+                buf,
+                fmt_keys,
+                sample_bufs,
+                n_samples,
+                info_tracker,
+                fmt_seen,
+            } => EncoderInner::Vcf(VcfEncoderFields::new(
+                buf,
+                fmt_keys,
+                sample_bufs,
+                VcfOutput::Bgzf { bgzf, index: index.as_mut() },
+                *n_samples,
+                info_tracker,
+                fmt_seen,
+            )),
+        }
+    }
+}
+
 // r[impl record_encoder.writer_new+2]
 impl<W: Write> Writer<W> {
     /// Create a writer for the given output format. No header is needed at this point.
@@ -657,92 +723,8 @@ impl<W: Write> Writer<W, Ready> {
         // absent QUAL — indistinguishable from `None`.
         reject_reserved_floats("QUAL", qual)?;
         self.record.begin(alleles);
-        let inner = match &mut self.inner {
-            WriterInner::Bcf {
-                bgzf,
-                index,
-                shared_buf,
-                indiv_buf,
-                n_samples,
-                info_tracker,
-                fmt_tracker,
-            } => {
-                info_tracker.clear();
-                fmt_tracker.clear();
-                // r[impl bcf_writer.buffer_reuse]
-                let mut enc = BcfRecordEncoder {
-                    shared_buf,
-                    indiv_buf,
-                    bgzf,
-                    index: index.as_mut(),
-                    n_allele: 0,
-                    n_alt: 0,
-                    n_info: 0,
-                    n_fmt: 0,
-                    n_sample: *n_samples,
-                    tid: 0,
-                    pos_0based: 0,
-                    rlen: 0,
-                    alleles_start: 0,
-                    editing: false,
-                    info_tracker,
-                    fmt_tracker,
-                };
-                alleles.begin_record(&mut enc, ContigHandle(contig.tid()), pos, qual)?;
-                EncoderInner::Bcf(enc)
-            }
-            WriterInner::Vcf {
-                output,
-                buf,
-                fmt_keys,
-                sample_bufs,
-                n_samples,
-                info_tracker,
-                fmt_seen,
-            } => {
-                info_tracker.clear();
-                let output = VcfOutput::Plain(output);
-                EncoderInner::Vcf(begin_vcf_record(
-                    buf,
-                    fmt_keys,
-                    sample_bufs,
-                    output,
-                    contig,
-                    pos,
-                    alleles,
-                    qual,
-                    *n_samples,
-                    info_tracker,
-                    fmt_seen,
-                )?)
-            }
-            WriterInner::VcfGz {
-                bgzf,
-                index,
-                buf,
-                fmt_keys,
-                sample_bufs,
-                n_samples,
-                info_tracker,
-                fmt_seen,
-            } => {
-                info_tracker.clear();
-                let output = VcfOutput::Bgzf { bgzf, index: index.as_mut() };
-                EncoderInner::Vcf(begin_vcf_record(
-                    buf,
-                    fmt_keys,
-                    sample_bufs,
-                    output,
-                    contig,
-                    pos,
-                    alleles,
-                    qual,
-                    *n_samples,
-                    info_tracker,
-                    fmt_seen,
-                )?)
-            }
-        };
+        let mut inner = self.inner.encoder();
+        inner.begin(contig, pos, alleles, qual)?;
 
         Ok(RecordEncoder {
             inner,
@@ -975,91 +957,107 @@ struct VcfEncoderFields<'a> {
     fmt_seen: &'a mut FieldSet,
 }
 
-// r[impl record_encoder.buffer_reuse]
-// r[impl vcf_writer.buffer_reuse]
-#[expect(clippy::too_many_arguments, reason = "internal helper, borrows writer fields")]
-fn begin_vcf_record<'a>(
-    buf: &'a mut Vec<u8>,
-    fmt_keys: &'a mut Vec<SmolStr>,
-    sample_bufs: &'a mut Vec<Vec<u8>>,
-    output: VcfOutput<'a>,
-    contig: &ContigId,
-    pos: Pos1,
-    alleles: &Alleles,
-    qual: Option<f32>,
-    n_samples: u32,
-    info_tracker: &'a mut FieldTracker,
-    fmt_seen: &'a mut FieldSet,
-) -> Result<VcfEncoderFields<'a>, VcfError> {
-    buf.clear();
-    fmt_keys.clear();
-    fmt_seen.clear();
-    // Retain existing Vec allocations for buffer reuse across records (r[record_encoder.buffer_reuse]).
-    // Only clear contents; begin_samples will resize if needed.
-    for sb in sample_bufs.iter_mut() {
-        sb.clear();
-    }
-
-    let n_allele = u16::try_from(alleles.n_allele()).map_err(|_| VcfError::ValueOverflow {
-        field: "n_allele",
-        value: alleles.n_allele() as u64,
-        target_type: "u16",
-    })?;
-    let n_alt = n_allele.saturating_sub(1);
-    let pos_0based = pos.to_zero_based().as_u32();
-    let rlen = u32::try_from(alleles.rlen()).map_err(|_| VcfError::ValueOverflow {
-        field: "rlen",
-        value: alleles.rlen() as u64,
-        target_type: "u32",
-    })?;
-
-    // r[impl vcf_writer.tab_delimited]
-    buf.extend_from_slice(contig.name().as_bytes());
-    buf.push(b'\t');
-    // r[impl vcf_writer.integer_format]
-    let mut itoa_buf = itoa::Buffer::new();
-    buf.extend_from_slice(itoa_buf.format(pos.as_u32()).as_bytes());
-    buf.push(b'\t');
-    let id_start = buf.len();
-    buf.push(b'.');
-    let id_range = (id_start, buf.len());
-    buf.push(b'\t');
-    alleles.write_ref_into(buf);
-    buf.push(b'\t');
-    let n_alts = alleles.write_alts_into(buf);
-    if n_alts == 0 {
-        buf.push(b'.');
-    }
-    buf.push(b'\t');
-    match qual {
-        Some(q) => {
-            // r[impl vcf_writer.float_precision]
-            write_float_g(buf, q)
-                .map_err(|source| VcfError::FailedToWriteFormattedString { source })?;
+impl<'a> VcfEncoderFields<'a> {
+    fn new(
+        buf: &'a mut Vec<u8>,
+        fmt_keys: &'a mut Vec<SmolStr>,
+        sample_bufs: &'a mut Vec<Vec<u8>>,
+        output: VcfOutput<'a>,
+        n_samples: u32,
+        info_tracker: &'a mut FieldTracker,
+        fmt_seen: &'a mut FieldSet,
+    ) -> Self {
+        Self {
+            buf,
+            fmt_keys,
+            sample_bufs,
+            output,
+            n_allele: 0,
+            n_alt: 0,
+            info_count: 0,
+            tid: 0,
+            pos_0based: 0,
+            rlen: 0,
+            id_range: (0, 0),
+            n_samples,
+            filter_written: false,
+            editing: false,
+            info_tracker,
+            fmt_seen,
         }
-        // r[impl vcf_writer.missing_dot]
-        None => buf.push(b'.'),
     }
-    buf.push(b'\t');
 
-    Ok(VcfEncoderFields {
-        buf,
-        fmt_keys,
-        sample_bufs,
-        output,
-        n_allele,
-        n_alt,
-        info_count: 0,
-        tid: contig.tid(),
-        pos_0based,
-        rlen,
-        id_range,
-        n_samples,
-        filter_written: false,
-        editing: false,
-        info_tracker,
-        fmt_seen,
-    })
+    // r[impl record_encoder.buffer_reuse]
+    // r[impl vcf_writer.buffer_reuse]
+    /// Start a record over whatever the buffers hold: the columns up to QUAL.
+    fn begin(
+        &mut self,
+        contig: &ContigId,
+        pos: Pos1,
+        alleles: &Alleles,
+        qual: Option<f32>,
+    ) -> Result<(), VcfError> {
+        let buf = &mut *self.buf;
+        buf.clear();
+        self.fmt_keys.clear();
+        self.fmt_seen.clear();
+        self.info_tracker.clear();
+        // Retain existing Vec allocations for buffer reuse across records (r[record_encoder.buffer_reuse]).
+        // Only clear contents; begin_samples will resize if needed.
+        for sb in self.sample_bufs.iter_mut() {
+            sb.clear();
+        }
+
+        let n_allele = u16::try_from(alleles.n_allele()).map_err(|_| VcfError::ValueOverflow {
+            field: "n_allele",
+            value: alleles.n_allele() as u64,
+            target_type: "u16",
+        })?;
+        let rlen = u32::try_from(alleles.rlen()).map_err(|_| VcfError::ValueOverflow {
+            field: "rlen",
+            value: alleles.rlen() as u64,
+            target_type: "u32",
+        })?;
+
+        // r[impl vcf_writer.tab_delimited]
+        buf.extend_from_slice(contig.name().as_bytes());
+        buf.push(b'\t');
+        // r[impl vcf_writer.integer_format]
+        let mut itoa_buf = itoa::Buffer::new();
+        buf.extend_from_slice(itoa_buf.format(pos.as_u32()).as_bytes());
+        buf.push(b'\t');
+        let id_start = buf.len();
+        buf.push(b'.');
+        let id_range = (id_start, buf.len());
+        buf.push(b'\t');
+        alleles.write_ref_into(buf);
+        buf.push(b'\t');
+        let n_alts = alleles.write_alts_into(buf);
+        if n_alts == 0 {
+            buf.push(b'.');
+        }
+        buf.push(b'\t');
+        match qual {
+            Some(q) => {
+                // r[impl vcf_writer.float_precision]
+                write_float_g(buf, q)
+                    .map_err(|source| VcfError::FailedToWriteFormattedString { source })?;
+            }
+            // r[impl vcf_writer.missing_dot]
+            None => buf.push(b'.'),
+        }
+        buf.push(b'\t');
+
+        self.n_allele = n_allele;
+        self.n_alt = n_allele.saturating_sub(1);
+        self.info_count = 0;
+        self.tid = contig.tid();
+        self.pos_0based = pos.to_zero_based().as_u32();
+        self.rlen = rlen;
+        self.id_range = id_range;
+        self.filter_written = false;
+        Ok(())
+    }
 }
 
 // ── RecordEncoder ──────────────────────────────────────────────────────
@@ -1201,6 +1199,24 @@ enum EncoderInner<'a> {
 const MAX_FORMAT_FIELDS: u8 = u8::MAX;
 
 impl EncoderInner<'_> {
+    /// Start a record, dropping whatever the buffers held.
+    fn begin(
+        &mut self,
+        contig: &ContigId,
+        pos: Pos1,
+        alleles: &Alleles,
+        qual: Option<f32>,
+    ) -> Result<(), VcfError> {
+        match self {
+            Self::Bcf(enc) => {
+                enc.info_tracker.clear();
+                enc.fmt_tracker.clear();
+                alleles.begin_record(enc, ContigHandle(contig.tid()), pos, qual)
+            }
+            Self::Vcf(vcf) => vcf.begin(contig, pos, alleles, qual),
+        }
+    }
+
     // r[impl record_encoder.format_count_limit]
     /// Reject a new FORMAT field once the record holds [`MAX_FORMAT_FIELDS`],
     /// before any of its bytes are written. A duplicate always fits.
@@ -1226,15 +1242,7 @@ impl EncoderInner<'_> {
 // r[impl record_encoder.filters+3]
 impl<'a> RecordEncoder<'a, Begun> {
     pub fn filter_pass(mut self) -> RecordEncoder<'a, Filtered> {
-        match &mut self.inner {
-            // r[impl bcf_writer.filter_pass]
-            EncoderInner::Bcf(enc) => encode_typed_int_vec(enc.shared_buf, &[0i32]),
-            EncoderInner::Vcf(vcf) => {
-                vcf.filter_written = true;
-                vcf.buf.extend_from_slice(b"PASS");
-                vcf.buf.push(b'\t');
-            }
-        }
+        self.put_filter_pass();
         self.into_state()
     }
 
@@ -1249,6 +1257,74 @@ impl<'a> RecordEncoder<'a, Begun> {
         mut self,
         filters: impl IntoIterator<Item = &'f FilterId>,
     ) -> Result<RecordEncoder<'a, Filtered>, VcfError> {
+        self.put_filter_fail(filters)?;
+        Ok(self.into_state())
+    }
+
+    // r[impl record_encoder.record_id]
+    /// Set the record's ID column: `ids` written `;`-separated, or `.` if there
+    /// are none. Calling it again replaces the column.
+    ///
+    /// # Errors
+    /// [`VcfError::InvalidRecordId`] for an identifier that is empty, `.`, or
+    /// holds whitespace or `;`, and [`VcfError::DuplicateRecordId`] for one
+    /// given twice, before anything is written; the record is not emitted.
+    pub fn ids<'i>(mut self, ids: impl IntoIterator<Item = &'i str>) -> Result<Self, VcfError> {
+        self.put_ids(ids)?;
+        Ok(self)
+    }
+
+    pub fn no_filter(mut self) -> RecordEncoder<'a, Filtered> {
+        self.put_no_filter();
+        self.into_state()
+    }
+}
+
+/// The steps from `begin_record` to the first field, on a borrowed encoder:
+/// what the typestate methods do, and what re-encoding a copy does to a
+/// [`RecordEdit`] it already handed out.
+impl<S> RecordEncoder<'_, S> {
+    /// Start a record over whatever the encoder holds.
+    pub(crate) fn begin(
+        &mut self,
+        contig: &ContigId,
+        pos: Pos1,
+        alleles: &Alleles,
+        qual: Option<f32>,
+    ) -> Result<(), VcfError> {
+        // r[impl record_encoder.reserved_rejection+2]
+        reject_reserved_floats("QUAL", qual)?;
+        self.record.begin(alleles);
+        self.inner.begin(contig, pos, alleles, qual)
+    }
+
+    pub(crate) fn put_filter_pass(&mut self) {
+        match &mut self.inner {
+            // r[impl bcf_writer.filter_pass]
+            EncoderInner::Bcf(enc) => encode_typed_int_vec(enc.shared_buf, &[0i32]),
+            EncoderInner::Vcf(vcf) => {
+                vcf.filter_written = true;
+                vcf.buf.extend_from_slice(b"PASS");
+                vcf.buf.push(b'\t');
+            }
+        }
+    }
+
+    pub(crate) fn put_no_filter(&mut self) {
+        match &mut self.inner {
+            EncoderInner::Bcf(enc) => encode_type_byte(enc.shared_buf, 0, BCF_BT_NULL),
+            EncoderInner::Vcf(vcf) => {
+                vcf.filter_written = true;
+                vcf.buf.push(b'.');
+                vcf.buf.push(b'\t');
+            }
+        }
+    }
+
+    pub(crate) fn put_filter_fail<'f>(
+        &mut self,
+        filters: impl IntoIterator<Item = &'f FilterId>,
+    ) -> Result<(), VcfError> {
         let filters: SmallVec<&FilterId, 3> = filters.into_iter().collect();
         if filters.is_empty() {
             return Err(VcfError::EmptyFilterList);
@@ -1283,18 +1359,13 @@ impl<'a> RecordEncoder<'a, Begun> {
                 vcf.buf.push(b'\t');
             }
         }
-        Ok(self.into_state())
+        Ok(())
     }
 
-    // r[impl record_encoder.record_id]
-    /// Set the record's ID column: `ids` written `;`-separated, or `.` if there
-    /// are none. Calling it again replaces the column.
-    ///
-    /// # Errors
-    /// [`VcfError::InvalidRecordId`] for an identifier that is empty, `.`, or
-    /// holds whitespace or `;`, and [`VcfError::DuplicateRecordId`] for one
-    /// given twice, before anything is written; the record is not emitted.
-    pub fn ids<'i>(mut self, ids: impl IntoIterator<Item = &'i str>) -> Result<Self, VcfError> {
+    pub(crate) fn put_ids<'i>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'i str>,
+    ) -> Result<(), VcfError> {
         let ids: SmallVec<&str, 4> = ids.into_iter().collect();
         for (i, &id) in ids.iter().enumerate() {
             let problem = if id.is_empty() {
@@ -1347,19 +1418,18 @@ impl<'a> RecordEncoder<'a, Begun> {
                 vcf.id_range = (start, start.saturating_add(new_len));
             }
         }
-        Ok(self)
+        Ok(())
     }
 
-    pub fn no_filter(mut self) -> RecordEncoder<'a, Filtered> {
-        match &mut self.inner {
-            EncoderInner::Bcf(enc) => encode_type_byte(enc.shared_buf, 0, BCF_BT_NULL),
-            EncoderInner::Vcf(vcf) => {
-                vcf.filter_written = true;
-                vcf.buf.push(b'.');
-                vcf.buf.push(b'\t');
+    pub(crate) fn open_samples(&mut self) {
+        if let EncoderInner::Vcf(vcf) = &mut self.inner {
+            let n = vcf.n_samples as usize;
+            // Grow sample_bufs if needed, reuse existing Vec allocations
+            vcf.sample_bufs.resize_with(n, Vec::new);
+            for buf in vcf.sample_bufs.iter_mut() {
+                buf.clear();
             }
         }
-        self.into_state()
     }
 }
 
@@ -1796,19 +1866,7 @@ impl<'a> RecordEncoder<'a, Filtered> {
     ///
     /// The sample count is derived from the header (set during `write_header`).
     pub fn begin_samples(mut self) -> RecordEncoder<'a, WithSamples> {
-        match &mut self.inner {
-            EncoderInner::Bcf(_enc) => {
-                // n_sample already set from header in begin_record
-            }
-            EncoderInner::Vcf(vcf) => {
-                let n = vcf.n_samples as usize;
-                // Grow sample_bufs if needed, reuse existing Vec allocations
-                vcf.sample_bufs.resize_with(n, Vec::new);
-                for buf in vcf.sample_bufs.iter_mut() {
-                    buf.clear();
-                }
-            }
-        }
+        self.open_samples();
         self.into_state()
     }
     // r[impl record_encoder.emit]
