@@ -19,8 +19,8 @@ mod pinned;
 use hegel::prelude::*;
 use seqair::vcf::record_encoder::{FormatFieldDef, InfoFieldDef};
 use seqair::vcf::{
-    FieldMap, FieldMapError, FormatGt, FullRecord, Genotype, KeyKind, Number, OutputFormat, Scalar,
-    Str, VcfError, VcfFile, VcfHeader, Writer,
+    CopySource, FieldMap, FieldMapError, Fields, FormatGt, FullRecord, Genotype, KeyKind, Number,
+    OutputFormat, Raw, Scalar, Str, VcfError, VcfFile, VcfHeader, Writer,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -370,7 +370,7 @@ fn noodles_bufs(path: &Path) -> Vec<noodles::vcf::variant::RecordBuf> {
 }
 
 // r[verify vcf_passthrough.copy]
-// r[verify vcf_passthrough.copy.encoder]
+// r[verify vcf_passthrough.copy.encoder+2]
 // r[verify vcf_passthrough.copy.values]
 // r[verify vcf_passthrough.copy.equivalence]
 /// Generated VCF text, and its BCF from bcftools, copied into every format:
@@ -1071,4 +1071,224 @@ fn removing_gt_checks_number_g_against_the_new_ploidy() {
         assert_eq!(count(pl.encode(edit, &[&[0, 1, 2][..]]).unwrap_err()), (2, 3), "haploid");
     })
     .unwrap();
+}
+
+// ── The transfer against re-encoding ────────────────────────────────────
+
+/// A copy's bytes, its index's, and how many records were transferred.
+#[derive(Debug, PartialEq)]
+struct Copied {
+    bytes: Vec<u8>,
+    index: Vec<u8>,
+    transferred: u64,
+}
+
+/// Copy every record of `file`, read as `F`, into `format` under `map`;
+/// `reencode`: through the record encoder, never the transfer.
+fn copied<F: Fields + CopySource>(
+    file: &VcfFile,
+    map: &FieldMap,
+    format: OutputFormat,
+    reencode: bool,
+) -> Result<Copied, VcfError> {
+    let mut bytes = Vec::new();
+    let mut writer = Writer::new(&mut bytes, format).write_header(map.output())?;
+    let mut reader = file.reader::<F>().open().map_err(VcfError::from)?;
+    while let Some(record) = reader.next_record().map_err(VcfError::from)? {
+        let mut copy = writer.copy_record_with(map, record)?;
+        if reencode {
+            copy.reencode()?;
+        }
+        copy.emit()?;
+    }
+    let transferred = writer.transferred_records();
+    let (_, coordinates) = writer.finish()?;
+    let mut index = Vec::new();
+    if let Some(coordinates) = coordinates {
+        coordinates.write(&mut index)?;
+    }
+    Ok(Copied { bytes, index, transferred })
+}
+
+/// The BCF files of `text`: seqair's own and, where there is one, bcftools',
+/// which fills and pads as htslib does.
+fn bcf_files(text: &str) -> Vec<VcfFile> {
+    let file = VcfFile::from_bytes(text.as_bytes().to_vec(), None).unwrap();
+    let mut files = vec![VcfFile::from_bytes(copy(&file, OutputFormat::Bcf), None).unwrap()];
+    if bcftools() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vcf, bcf) = (dir.path().join("in.vcf"), dir.path().join("in.bcf"));
+        std::fs::write(&vcf, text).unwrap();
+        run(&["view", "--no-version", "-Ob", "-o", bcf.to_str().unwrap()], &vcf);
+        files.push(VcfFile::from_bytes(std::fs::read(&bcf).unwrap(), None).unwrap());
+    }
+    files
+}
+
+/// Generated BCF records, under a map that keeps everything or one that
+/// drops fields and a filter, are written to `format` byte for byte as
+/// re-encoding writes them, index included, whichever component carries
+/// them.
+fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
+    let text = vcf_text(tc);
+    for file in bcf_files(&text) {
+        let mut b = file.header().to_builder();
+        if tc.draw(gs::booleans()) {
+            b.remove_filter("q10");
+        }
+        for (id, ..) in INFO {
+            if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+                b.remove_info(id);
+            }
+        }
+        for (id, ..) in FORMAT {
+            if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+                b.remove_format(id);
+            }
+        }
+        let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
+        let oracle = copied::<FullRecord>(&file, &map, format, true).unwrap();
+        assert_eq!(oracle.transferred, 0);
+        for (name, got) in [
+            ("Raw", copied::<Raw>(&file, &map, format, false).unwrap()),
+            ("FullRecord", copied::<FullRecord>(&file, &map, format, false).unwrap()),
+            ("Raw, re-encoded", copied::<Raw>(&file, &map, format, true).unwrap()),
+        ] {
+            assert_eq!(got.bytes, oracle.bytes, "{name} to {format:?}\n{text}");
+            assert_eq!(got.index, oracle.index, "{name} to {format:?}: the index\n{text}");
+        }
+    }
+}
+
+// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.copy.encoder+2]
+// r[verify vcf_passthrough.plan]
+// r[verify vcf_passthrough.raw]
+#[hegel::test(test_cases = pinned::cases(60))]
+fn a_transfer_to_vcf_is_what_reencoding_writes(tc: TestCase) {
+    transfer_is_reencoding(&tc, OutputFormat::Vcf);
+}
+
+// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.copy.encoder+2]
+#[hegel::test(test_cases = pinned::cases(60))]
+fn a_transfer_to_bgzf_vcf_is_what_reencoding_writes(tc: TestCase) {
+    transfer_is_reencoding(&tc, OutputFormat::VcfGz);
+}
+
+// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.copy.encoder+2]
+#[hegel::test(test_cases = pinned::cases(60))]
+fn a_transfer_to_bcf_is_what_reencoding_writes(tc: TestCase) {
+    transfer_is_reencoding(&tc, OutputFormat::Bcf);
+}
+
+fn small_bcf() -> VcfFile {
+    VcfFile::from_bytes(copy(&small(), OutputFormat::Bcf), None).unwrap()
+}
+
+fn records_of(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    text.lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect()
+}
+
+// r[verify vcf_passthrough.plan]
+// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.field_map.removed+2]
+/// A transferred record leaves out what the output header removed and
+/// passes when its only failed filter is gone; the record whose length
+/// depends on END is re-encoded.
+#[test]
+fn a_transfer_drops_fields_and_remaps_filters() {
+    let file = small_bcf();
+    let mut b = file.header().to_builder();
+    b.remove_filter("q10");
+    b.remove_info("DP");
+    b.remove_format("PS");
+    let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
+    let got = copied::<Raw>(&file, &map, OutputFormat::Vcf, false).unwrap();
+    assert_eq!(got.transferred, 1);
+    assert_eq!(
+        records_of(&got.bytes),
+        [
+            "chr1\t10\trs1\tA\tG,T\t30\tPASS\tAF=0.5,0.25;S1=a%b,c\tGT:DP\t0/1:3\t1|2:.",
+            // A BCF holds the field the first sample dropped, as missing.
+            "chr2\t20\t.\tAC\t<DEL>\t.\tPASS\tEND=120\tGT:DP\t0:.\t./.:4",
+        ]
+    );
+}
+
+// r[verify vcf_passthrough.raw]
+// r[verify vcf_passthrough.field_map.contigs]
+/// A VCF text record on a contig no header declares is refused for `Raw`
+/// as for `FullRecord`, and the record before it is copied.
+#[test]
+fn a_raw_record_on_an_undeclared_contig_is_refused() {
+    let text = SMALL.replace("chr2\t20\t", "chrX\t20\t");
+    let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
+    let map = FieldMap::new(&file, file.header()).unwrap();
+    let err = copied::<Raw>(&file, &map, OutputFormat::Bcf, false).unwrap_err();
+    assert!(matches!(&err, VcfError::UndeclaredContig { name } if name == "chrX"), "{err:?}");
+    let full = copied::<FullRecord>(&file, &map, OutputFormat::Bcf, false).unwrap_err();
+    assert_eq!(err.to_string(), full.to_string());
+}
+
+// r[verify vcf_passthrough.edit.lazy]
+// r[verify vcf_passthrough.edit+2]
+/// The first edit of a stored BCF record encodes all of it and then
+/// applies; a record left alone is transferred.
+#[test]
+fn an_edit_of_a_stored_record_applies_to_the_whole_record() {
+    let file = small_bcf();
+    let dp = file.header().info_key::<Scalar<i32>>("DP").unwrap();
+    let s1 = file.header().info_key::<Str>("S1").unwrap();
+    let ps = file.header().format_key::<Str>("PS").unwrap();
+    for (edit, expected) in [
+        (
+            0,
+            "chr1\t10\trs1\tA\tG,T\t30\tq10\tDP=9;AF=0.5,0.25;S1=a%b,c\tGT:DP:PS\t0/1:3:x\t1|2:.:y",
+        ),
+        (1, "chr1\t10\trs1\tA\tG,T\t30\tq10\tDP=5;AF=0.5,0.25\tGT:DP:PS\t0/1:3:x\t1|2:.:y"),
+        (2, "chr1\t10\trs1\tA\tG,T\t30\tq10\tDP=5;AF=0.5,0.25;S1=a%b,c\tGT:DP\t0/1:3\t1|2:."),
+        (
+            3,
+            "chr1\t10\trs1\tA\tG,T\t30\tq10\tDP=5;AF=0.5,0.25;S1=a%b,c\tGT:DP:PS\t0/1:3:x\t1|2:.:y",
+        ),
+    ] {
+        let mut out = Vec::new();
+        let mut writer =
+            Writer::new(&mut out, OutputFormat::Vcf).write_header(file.header()).unwrap();
+        let mut reader = file.reader::<Raw>().open().unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        let mut copy = writer.copy_record(record).unwrap();
+        match edit {
+            0 => dp.encode(&mut copy, 9).unwrap(),
+            1 => assert!(copy.remove_info(&s1).unwrap()),
+            2 => assert!(copy.remove_format(&ps).unwrap()),
+            _ => {}
+        }
+        copy.emit().unwrap();
+        assert_eq!(writer.transferred_records(), u64::from(edit == 3), "edit {edit}");
+        writer.finish().unwrap();
+        assert_eq!(records_of(&out), [expected], "edit {edit}");
+    }
+}
+
+// r[verify vcf_passthrough.raw]
+/// `Raw` holds the bytes `FullRecord` holds and computes its locus, for
+/// BCF and for VCF text.
+#[test]
+fn raw_is_the_stored_record() {
+    for name in ["rastair.bcf", "rastair.vcf.gz"] {
+        let file = VcfFile::open(data(name)).unwrap();
+        let mut reader = file.reader::<(FullRecord, Raw)>().open().unwrap();
+        let mut n = 0;
+        while let Some((full, raw)) = reader.next_record().unwrap() {
+            assert_eq!(raw.raw_bytes(), full.raw_bytes());
+            assert_eq!(&raw.locus().unwrap(), full.locus());
+            assert_eq!(raw.header_id(), full.header_id());
+            n += 1;
+        }
+        assert_eq!(n, 400, "{name}");
+    }
 }
