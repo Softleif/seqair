@@ -12,25 +12,28 @@
 //! encoder's buffers, which re-encoding starts over, so it may give up at
 //! any point.
 
-use super::{Edit, EncoderInner, Escape, RecordEncoder, VcfEncoderFields, encode_genotypes};
-use crate::vcf::bcf_encoding::{
-    BCF_BT_CHAR, BCF_BT_FLOAT, BCF_BT_INT8, BCF_BT_INT32, BCF_BT_NULL, FLOAT_MISSING, INT8_MISSING,
-    encode_int_eov, encode_int_missing, encode_int_value_or_missing, encode_type_byte,
-    encode_typed_int_key, encode_typed_int_vec, encode_typed_string, reserved_float, reserved_int,
-    smallest_int_type_iter,
+use super::values::{
+    Filters, bcf_float_column, bcf_floats, bcf_genotypes, bcf_ids, bcf_int_column, bcf_ints,
+    bcf_str_column, text_floats, text_genotype, text_ids, text_ints as push_ints, text_qual,
+    text_str,
 };
-use crate::vcf::encoder::{BcfRecordEncoder, BcfValue};
+use super::{Edit, EncoderInner, Escape, RecordEncoder, VcfEncoderFields};
+use crate::vcf::bcf_encoding::{
+    BCF_BT_NULL, FLOAT_MISSING, encode_type_byte, encode_typed_int_key, encode_typed_string,
+    reserved_float, reserved_int,
+};
+use crate::vcf::encoder::{BcfRecordEncoder, encode_fixed_fields};
 use crate::vcf::error::VcfError;
 use crate::vcf::field_set::FieldSet;
 use crate::vcf::passthrough::{Action, FilterAction, Pending, Plan, Shape};
 use crate::vcf::reader::access::MAX_PLOIDY;
-use crate::vcf::reader::bcf_value::{BcfGt, BcfVec, TypedValue, read_typed_int};
+use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_typed_int};
 use crate::vcf::reader::raw::Fixed;
 use crate::vcf::reader::stored::bcf_sections;
 use crate::vcf::record::Genotype;
 use crate::vcf::record_encoder::{ContigId, FilterId};
-use crate::vcf::writer::write_float_g;
 use seqair_types::{SmallVec, SmolStr};
+use std::cell::Cell;
 
 // r[impl vcf_passthrough.transfer]
 /// Write the record `enc` has stored, if the walk takes it; `false` leaves
@@ -109,25 +112,17 @@ impl<'a> Cur<'a> {
     }
 }
 
-enum Filter {
-    Missing,
-    Pass,
-    Failed,
-}
-
 /// A record's site columns, read and checked, and its INFO fields unread.
 struct Site<'a> {
     fixed: Fixed,
     contig: &'a ContigId,
     /// 0-based.
     pos: i32,
-    /// Empty for `.`.
-    id: &'a str,
+    /// None for `.`.
+    ids: SmallVec<&'a str, 1>,
     /// REF, then the ALTs.
     alleles: SmallVec<&'a str, 4>,
-    filter: Filter,
-    /// The output filters of a `Failed` record, in record order.
-    failed: SmallVec<&'a FilterId, 4>,
+    filters: Filters<'a>,
     info: Cur<'a>,
 }
 
@@ -142,14 +137,19 @@ impl<'a> Site<'a> {
         if fixed.qual != FLOAT_MISSING && reserved_float(f32::from_bits(fixed.qual)).is_some() {
             return None;
         }
+        // Re-encoding refuses a record that holds FORMAT fields for another
+        // number of samples than the header's, also where it has none.
+        if fixed.n_fmt > 0 && fixed.n_sample as usize != plan.n_samples {
+            return None;
+        }
         let mut cur = Cur(shared.get(24..)?);
         let id = cur.value()?.str().ok()?;
-        let id = if id == "." { "" } else { id };
         // Several identifiers are split, checked and joined again, and
         // whitespace (which outside ASCII needs decoding) is refused.
         if id.bytes().any(|b| b == b';' || !b.is_ascii_graphic()) {
             return None;
         }
+        let ids = [id].into_iter().filter(|id| !id.is_empty() && *id != ".").collect();
         let mut alleles = SmallVec::new();
         for _ in 0..fixed.n_allele {
             alleles.push(cur.value()?.str().ok()?);
@@ -159,12 +159,7 @@ impl<'a> Site<'a> {
             [] | [_, "."] => return None,
             _ => {}
         }
-        // Re-encoding refuses a record that holds FORMAT fields for another
-        // number of samples than the header's, also where it has none.
-        if fixed.n_fmt > 0 && fixed.n_sample as usize != plan.n_samples {
-            return None;
-        }
-        let mut failed = SmallVec::new();
+        let mut failed: SmallVec<&FilterId, 4> = SmallVec::new();
         // A missing element names no filter.
         let indices = cur.value()?.numbers::<i32>().ok()?.flatten();
         let (stored, only_pass) = (indices.clone().count(), indices.clone().eq([0]));
@@ -177,17 +172,21 @@ impl<'a> Site<'a> {
         }
         // A record whose failed filters were all removed passes
         // (`r[vcf_passthrough.field_map.removed+2]`).
-        let filter = match stored {
-            0 => Filter::Missing,
-            _ if only_pass || failed.is_empty() => Filter::Pass,
-            _ => Filter::Failed,
+        let filters = match stored {
+            0 => Filters::Missing,
+            _ if only_pass || failed.is_empty() => Filters::Pass,
+            _ => Filters::failed(failed).ok()?,
         };
-        Some(Self { fixed, contig, pos: fixed.pos, id, alleles, filter, failed, info: cur })
+        Some(Self { fixed, contig, pos: fixed.pos, ids, alleles, filters, info: cur })
     }
 
     /// The reference length of a record no END, SVLEN or LEN lengthens.
     fn reference(&self) -> &'a str {
         self.alleles.first().copied().unwrap_or_default()
+    }
+
+    fn qual(&self) -> Option<f32> {
+        (self.fixed.qual != FLOAT_MISSING).then(|| f32::from_bits(self.fixed.qual))
     }
 }
 
@@ -242,6 +241,84 @@ fn readable(value: TypedValue<'_>, shape: Shape) -> bool {
     }
 }
 
+/// Set when a walk meets a reserved number, which the encoder refuses: the
+/// walk checks it once it has written, so that a number is read once.
+type Reserved = Cell<bool>;
+
+/// A number BCF stores, and whether it is one of its type's reserved values.
+trait Number: Copy {
+    fn is_reserved(self) -> bool;
+}
+
+impl Number for i32 {
+    #[inline(always)]
+    fn is_reserved(self) -> bool {
+        reserved_int(self).is_some()
+    }
+}
+
+impl Number for f32 {
+    #[inline(always)]
+    fn is_reserved(self) -> bool {
+        reserved_float(self).is_some()
+    }
+}
+
+// r[impl vcf_passthrough.copy.values]
+/// A stored number vector as a copy writes it: one missing element where
+/// it is missing as a whole (BCF's empty vector; its lone missing value
+/// already is that). Notes a reserved number in `reserved` as it yields it.
+#[derive(Clone)]
+struct Whole<'a, T> {
+    values: BcfVec<'a, T>,
+    missing: bool,
+    reserved: &'a Reserved,
+}
+
+impl<'a, T: BcfNumber> Whole<'a, T> {
+    #[inline]
+    fn new(values: BcfVec<'a, T>, reserved: &'a Reserved) -> Self {
+        Self { missing: values.len() == 0, values, reserved }
+    }
+
+    /// The numbers of `value`; `None` if it holds another type.
+    #[inline]
+    fn of(value: TypedValue<'a>, reserved: &'a Reserved) -> Option<Self> {
+        Some(Self::new(value.numbers().ok()?, reserved))
+    }
+}
+
+impl<T: BcfNumber + Number> Iterator for Whole<'_, T> {
+    type Item = Option<T>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Option<T>> {
+        if std::mem::take(&mut self.missing) {
+            return Some(None);
+        }
+        let value = self.values.next()?;
+        if value.is_some_and(T::is_reserved) {
+            self.reserved.set(true);
+        }
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.values.len().saturating_add(usize::from(self.missing));
+        (len, Some(len))
+    }
+}
+
+impl<T: BcfNumber + Number> ExactSizeIterator for Whole<'_, T> {}
+
+/// The string of `value` as a copy keeps it: empty for `.` or none.
+#[inline]
+fn string(value: TypedValue<'_>) -> Option<&str> {
+    let s = value.str().ok()?;
+    Some(if s == "." { "" } else { s })
+}
+
 // ── BCF to VCF text ────────────────────────────────────────────────────
 
 /// The record of `shared` and `indiv` as a VCF line in `vcf.buf`.
@@ -255,14 +332,14 @@ fn text(
 ) -> Option<()> {
     let mut site = Site::read(plan, contig, shared)?;
     let reference = site.reference();
+    let reserved = Reserved::default();
     let buf = &mut *vcf.buf;
-    let mut itoa = itoa::Buffer::new();
     buf.clear();
     buf.extend_from_slice(site.contig.name().as_bytes());
     buf.push(b'\t');
-    buf.extend_from_slice(itoa.format(site.pos.saturating_add(1)).as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(site.pos.saturating_add(1)).as_bytes());
     buf.push(b'\t');
-    buf.extend_from_slice(if site.id.is_empty() { "." } else { site.id }.as_bytes());
+    text_ids(buf, &site.ids);
     buf.push(b'\t');
     buf.extend_from_slice(reference.as_bytes());
     buf.push(b'\t');
@@ -276,24 +353,9 @@ fn text(
         buf.push(b'.');
     }
     buf.push(b'\t');
-    if site.fixed.qual == FLOAT_MISSING {
-        buf.push(b'.');
-    } else {
-        write_float_g(buf, f32::from_bits(site.fixed.qual)).ok()?;
-    }
+    text_qual(buf, site.qual()).ok()?;
     buf.push(b'\t');
-    match site.filter {
-        Filter::Missing => buf.push(b'.'),
-        Filter::Pass => buf.extend_from_slice(b"PASS"),
-        Filter::Failed => {
-            for (i, filter) in site.failed.iter().enumerate() {
-                if i > 0 {
-                    buf.push(b';');
-                }
-                buf.extend_from_slice(filter.name().as_bytes());
-            }
-        }
-    }
+    site.filters.text(buf);
     buf.push(b'\t');
 
     seen.clear();
@@ -311,9 +373,18 @@ fn text(
                 }
                 written = true;
                 buf.extend_from_slice(name.as_bytes());
-                if *shape != Shape::Flag {
-                    buf.push(b'=');
-                    text_value(buf, value, *shape, b';')?;
+                match shape {
+                    Shape::Flag => {}
+                    // A FORMAT string that is missing is `.` too, which is
+                    // what an INFO one is written as.
+                    Shape::Str => {
+                        buf.push(b'=');
+                        text_str(buf, string(value)?.as_bytes(), Escape::Structure(b';'));
+                    }
+                    _ => {
+                        buf.push(b'=');
+                        text_value(buf, value, *shape, &reserved)?;
+                    }
                 }
             }
         }
@@ -343,7 +414,7 @@ fn text(
                 if i > 0 {
                     buf.push(b':');
                 }
-                text_value(buf, col.values.sample(sample)?, col.shape, b':')?;
+                text_value(buf, col.values.sample(sample)?, col.shape, &reserved)?;
             }
             if cols.is_empty() {
                 buf.push(b'.');
@@ -354,67 +425,24 @@ fn text(
     vcf.tid = site.contig.tid();
     vcf.pos_0based = u32::try_from(site.pos).ok()?;
     vcf.rlen = u32::try_from(reference.len()).ok()?;
-    Some(())
+    (!reserved.get()).then_some(())
 }
 
-/// One value as VCF text: one INFO field's, or one sample's of a FORMAT
-/// field, whose section separates fields with `sep`.
+/// One sample's value of a FORMAT field as VCF text, or an INFO field's
+/// numbers.
 #[inline]
-fn text_value(buf: &mut Vec<u8>, value: TypedValue<'_>, shape: Shape, sep: u8) -> Option<()> {
-    let mut itoa = itoa::Buffer::new();
+fn text_value(
+    buf: &mut Vec<u8>,
+    value: TypedValue<'_>,
+    shape: Shape,
+    reserved: &Reserved,
+) -> Option<()> {
     match shape {
-        Shape::Int => {
-            let values = value.numbers::<i32>().ok()?;
-            if values.len() == 0 {
-                buf.push(b'.');
-            }
-            for (i, v) in values.enumerate() {
-                if i > 0 {
-                    buf.push(b',');
-                }
-                match v {
-                    Some(v) if reserved_int(v).is_some() => return None,
-                    Some(v) => buf.extend_from_slice(itoa.format(v).as_bytes()),
-                    None => buf.push(b'.'),
-                }
-            }
-        }
-        Shape::Float => {
-            let values = value.numbers::<f32>().ok()?;
-            if values.len() == 0 {
-                buf.push(b'.');
-            }
-            for (i, v) in values.enumerate() {
-                if i > 0 {
-                    buf.push(b',');
-                }
-                match v {
-                    Some(v) if reserved_float(v).is_some() => return None,
-                    Some(v) => write_float_g(buf, v).ok()?,
-                    None => buf.push(b'.'),
-                }
-            }
-        }
-        Shape::Str => match value.str().ok()? {
-            "" => buf.push(b'.'),
-            s => Escape::Structure(sep).write(buf, s.as_bytes()),
-        },
+        Shape::Int => push_ints(buf, Whole::<i32>::of(value, reserved)?),
+        Shape::Float => text_floats(buf, Whole::<f32>::of(value, reserved)?).ok()?,
+        Shape::Str => text_str(buf, string(value)?.as_bytes(), Escape::Structure(b':')),
         // `columns` checked the elements: each is an allele and a phase bit.
-        Shape::Gt => {
-            let alleles = BcfVec::<i32>::new(value);
-            if alleles.len() == 0 {
-                buf.push(b'.');
-            }
-            for (i, v) in alleles.enumerate() {
-                if i > 0 {
-                    buf.push(if v.is_some_and(|v| v & 1 == 1) { b'|' } else { b'/' });
-                }
-                match v.and_then(|v| u16::try_from((v >> 1).saturating_sub(1)).ok()) {
-                    Some(allele) => buf.extend_from_slice(itoa.format(allele).as_bytes()),
-                    None => buf.push(b'.'),
-                }
-            }
-        }
+        Shape::Gt => text_genotype(buf, BcfGt::new(value, true).map(|a| (a.allele, a.phased))),
         Shape::Flag => return None,
     }
     Some(())
@@ -435,32 +463,17 @@ fn binary(
 ) -> Option<()> {
     let mut site = Site::read(plan, contig, shared)?;
     let rlen = i32::try_from(site.reference().len()).ok()?;
+    let reserved = Reserved::default();
     let buf = &mut *enc.shared_buf;
     buf.clear();
     enc.indiv_buf.clear();
-    buf.extend_from_slice(&i32::try_from(site.contig.tid()).ok()?.to_le_bytes());
-    buf.extend_from_slice(&site.pos.to_le_bytes());
-    buf.extend_from_slice(&rlen.to_le_bytes());
-    buf.extend_from_slice(&site.fixed.qual.to_le_bytes());
-    // n_info, n_allele, n_fmt and n_sample: `emit_inner` writes them.
-    buf.extend_from_slice(&[0; 8]);
-    if site.id.is_empty() {
-        encode_type_byte(buf, 0, BCF_BT_CHAR);
-    } else {
-        encode_typed_string(buf, site.id.as_bytes());
-    }
+    let tid = i32::try_from(site.contig.tid()).ok()?;
+    encode_fixed_fields(buf, tid, site.pos, rlen, site.fixed.qual);
+    bcf_ids(buf, &site.ids);
     for allele in &site.alleles {
         encode_typed_string(buf, allele.as_bytes());
     }
-    match site.filter {
-        Filter::Missing => encode_type_byte(buf, 0, BCF_BT_NULL),
-        Filter::Pass => encode_typed_int_vec(buf, &[0]),
-        Filter::Failed => {
-            let indices: Option<SmallVec<i32, 4>> =
-                site.failed.iter().map(|f| i32::try_from(f.dict_idx()).ok()).collect();
-            encode_typed_int_vec(buf, &indices?);
-        }
-    }
+    site.filters.bcf(buf);
 
     seen.clear();
     let mut n_info = 0u16;
@@ -473,7 +486,16 @@ fn binary(
             Action::Drop { .. } => return None,
             Action::Copy { out, shape, .. } => {
                 encode_typed_int_key(buf, *out);
-                binary_value(buf, value, *shape)?;
+                match shape {
+                    Shape::Flag => encode_type_byte(buf, 0, BCF_BT_NULL),
+                    Shape::Str => match string(value)? {
+                        "" => encode_typed_string(buf, b"."),
+                        s => encode_typed_string(buf, s.as_bytes()),
+                    },
+                    Shape::Int => bcf_ints(buf, Whole::<i32>::of(value, &reserved)?),
+                    Shape::Float => bcf_floats(buf, Whole::<f32>::of(value, &reserved)?),
+                    Shape::Gt => return None,
+                }
                 n_info = n_info.checked_add(1)?;
             }
         }
@@ -487,7 +509,7 @@ fn binary(
         let buf = &mut *enc.indiv_buf;
         for col in columns(plan, &site.fixed, indiv, seen)? {
             encode_typed_int_key(buf, col.out);
-            binary_column(buf, gts, &col)?;
+            binary_column(buf, gts, &col, &reserved)?;
             n_fmt = n_fmt.checked_add(1)?;
         }
     }
@@ -498,76 +520,16 @@ fn binary(
     enc.tid = site.contig.tid();
     enc.pos_0based = site.pos;
     enc.rlen = rlen;
-    Some(())
-}
-
-/// One INFO value after its key.
-fn binary_value(buf: &mut Vec<u8>, value: TypedValue<'_>, shape: Shape) -> Option<()> {
-    match shape {
-        Shape::Flag => encode_type_byte(buf, 0, BCF_BT_NULL),
-        Shape::Str => match value.str().ok()? {
-            "" => encode_typed_string(buf, b"."),
-            s => encode_typed_string(buf, s.as_bytes()),
-        },
-        Shape::Int => {
-            let values = value.numbers::<i32>().ok()?;
-            if values.len() == 0 {
-                // A vector missing as a whole is one missing element.
-                encode_type_byte(buf, 1, BCF_BT_INT8);
-                buf.push(INT8_MISSING);
-                return Some(());
-            }
-            let typ = int_type(|| values.clone().flatten())?;
-            encode_type_byte(buf, values.len(), typ);
-            for v in values {
-                encode_int_value_or_missing(buf, v, typ);
-            }
-        }
-        Shape::Float => {
-            let values = value.numbers::<f32>().ok()?;
-            encode_type_byte(buf, values.len().max(1), BCF_BT_FLOAT);
-            if values.len() == 0 {
-                f32::encode_missing(buf);
-            }
-            for v in values {
-                float(buf, v)?;
-            }
-        }
-        Shape::Gt => return None,
-    }
-    Some(())
-}
-
-/// The smallest type that holds every one of `values`; `None` for a
-/// reserved value, which the encoder refuses.
-fn int_type<I: Iterator<Item = i32>>(values: impl Fn() -> I) -> Option<u8> {
-    let typ = smallest_int_type_iter(values());
-    // Only an `int32` holds the reserved values.
-    if typ == BCF_BT_INT32 && values().any(|v| reserved_int(v).is_some()) {
-        return None;
-    }
-    Some(typ)
-}
-
-fn float(buf: &mut Vec<u8>, value: Option<f32>) -> Option<()> {
-    match value {
-        Some(v) if reserved_float(v).is_some() => return None,
-        Some(v) => v.encode_bcf_as(buf, BCF_BT_FLOAT),
-        None => f32::encode_missing(buf),
-    }
-    Some(())
-}
-
-/// A sample's string as a FORMAT column stores it: `.` for none.
-fn stored_str(sample: TypedValue<'_>) -> Option<&str> {
-    match sample.str().ok()? {
-        "" => Some("."),
-        s => Some(s),
-    }
+    (!reserved.get()).then_some(())
 }
 
 /// One FORMAT field's descriptor and every sample's values, after its key.
-fn binary_column(buf: &mut Vec<u8>, gts: &mut Vec<Genotype>, col: &Col<'_>) -> Option<()> {
+fn binary_column(
+    buf: &mut Vec<u8>,
+    gts: &mut Vec<Genotype>,
+    col: &Col<'_>,
+    reserved: &Reserved,
+) -> Option<()> {
     let samples = || col.values.samples();
     match col.shape {
         Shape::Gt => {
@@ -585,58 +547,21 @@ fn binary_column(buf: &mut Vec<u8>, gts: &mut Vec<Genotype>, col: &Col<'_>) -> O
                 }
                 gts.push(gt);
             }
-            encode_genotypes(buf, gts);
+            bcf_genotypes(buf, gts);
         }
         Shape::Int => {
             col.values.numbers::<i32>().ok()?;
-            let ints = || samples().map(BcfVec::<i32>::new);
-            // A sample without values holds one missing element.
-            let width = ints().map(|v| v.len().max(1)).max()?;
-            let typ = int_type(|| ints().flat_map(Iterator::flatten))?;
-            encode_type_byte(buf, width, typ);
-            for values in ints() {
-                let len = values.len();
-                if len == 0 {
-                    encode_int_missing(buf, typ);
-                }
-                for v in values {
-                    encode_int_value_or_missing(buf, v, typ);
-                }
-                for _ in len.max(1)..width {
-                    encode_int_eov(buf, typ);
-                }
-            }
+            bcf_int_column(buf, || samples().map(|s| Whole::new(BcfVec::<i32>::new(s), reserved)));
         }
         Shape::Float => {
             col.values.numbers::<f32>().ok()?;
-            let floats = || samples().map(BcfVec::<f32>::new);
-            let width = floats().map(|v| v.len().max(1)).max()?;
-            encode_type_byte(buf, width, BCF_BT_FLOAT);
-            for values in floats() {
-                let len = values.len();
-                if len == 0 {
-                    f32::encode_missing(buf);
-                }
-                for v in values {
-                    float(buf, v)?;
-                }
-                for _ in len.max(1)..width {
-                    f32::encode_end_of_vector(buf);
-                }
-            }
+            bcf_float_column(buf, || {
+                samples().map(|s| Whole::new(BcfVec::<f32>::new(s), reserved))
+            });
         }
         Shape::Str => {
-            // A sample without a string holds `.`, and the rest is NUL padding.
-            let mut width = 0usize;
-            for sample in samples() {
-                width = width.max(stored_str(sample)?.len());
-            }
-            encode_type_byte(buf, width, BCF_BT_CHAR);
-            for sample in samples() {
-                let s = stored_str(sample)?;
-                buf.extend_from_slice(s.as_bytes());
-                buf.resize(buf.len().saturating_add(width.saturating_sub(s.len())), 0);
-            }
+            let strings: Option<SmallVec<&str, 8>> = samples().map(string).collect();
+            bcf_str_column(buf, strings?.iter().map(|s| s.as_bytes()));
         }
         Shape::Flag => return None,
     }

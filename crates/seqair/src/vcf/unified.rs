@@ -63,6 +63,13 @@ pub struct Edit;
 pub type RecordEdit<'a> = RecordEncoder<'a, Edit>;
 
 mod fused;
+mod values;
+
+use values::{
+    Filters, bcf_float_column, bcf_floats, bcf_genotypes, bcf_ids, bcf_int_column, bcf_ints,
+    bcf_str_column, text_floats, text_genotype, text_ids, text_ints as push_ints, text_qual,
+    text_str,
+};
 
 mod phase {
     use super::{RecordEncoder, VcfError};
@@ -329,20 +336,6 @@ impl RlenState {
             format: &self.len_text,
         };
         rlen(&cols, self.keys, pos_0based)
-    }
-}
-
-/// Integers as VCF text writes them, comma-separated, `.` for a missing one.
-fn push_ints(buf: &mut Vec<u8>, values: impl IntoIterator<Item = Option<i32>>) {
-    let mut itoa = itoa::Buffer::new();
-    for (i, v) in values.into_iter().enumerate() {
-        if i > 0 {
-            buf.push(b',');
-        }
-        match v {
-            Some(v) => buf.extend_from_slice(itoa.format(v).as_bytes()),
-            None => buf.push(b'.'),
-        }
     }
 }
 
@@ -1079,15 +1072,7 @@ impl<'a> VcfEncoderFields<'a> {
             buf.push(b'.');
         }
         buf.push(b'\t');
-        match qual {
-            Some(q) => {
-                // r[impl vcf_writer.float_precision]
-                write_float_g(buf, q)
-                    .map_err(|source| VcfError::FailedToWriteFormattedString { source })?;
-            }
-            // r[impl vcf_writer.missing_dot]
-            None => buf.push(b'.'),
-        }
+        text_qual(buf, qual)?;
         buf.push(b'\t');
 
         self.n_allele = n_allele;
@@ -1336,23 +1321,19 @@ impl<S> RecordEncoder<'_, S> {
     }
 
     pub(crate) fn put_filter_pass(&mut self) {
-        match &mut self.inner {
-            // r[impl bcf_writer.filter_pass]
-            EncoderInner::Bcf(enc) => encode_typed_int_vec(enc.shared_buf, &[0i32]),
-            EncoderInner::Vcf(vcf) => {
-                vcf.filter_written = true;
-                vcf.buf.extend_from_slice(b"PASS");
-                vcf.buf.push(b'\t');
-            }
-        }
+        self.put_filters(&Filters::Pass);
     }
 
     pub(crate) fn put_no_filter(&mut self) {
+        self.put_filters(&Filters::Missing);
+    }
+
+    fn put_filters(&mut self, filters: &Filters<'_>) {
         match &mut self.inner {
-            EncoderInner::Bcf(enc) => encode_type_byte(enc.shared_buf, 0, BCF_BT_NULL),
+            EncoderInner::Bcf(enc) => filters.bcf(enc.shared_buf),
             EncoderInner::Vcf(vcf) => {
                 vcf.filter_written = true;
-                vcf.buf.push(b'.');
+                filters.text(vcf.buf);
                 vcf.buf.push(b'\t');
             }
         }
@@ -1371,31 +1352,7 @@ impl<S> RecordEncoder<'_, S> {
         if let Some(f) = filters.iter().find(|f| f.header.is_some_and(|h| h != self.header)) {
             return Err(VcfError::ForeignKey { name: f.name.clone() });
         }
-        match &mut self.inner {
-            EncoderInner::Bcf(enc) => {
-                let indices = filters
-                    .iter()
-                    .map(|f| {
-                        i32::try_from(f.dict_idx()).map_err(|_| VcfError::ValueOverflow {
-                            field: "FILTER",
-                            value: u64::from(f.dict_idx()),
-                            target_type: "i32",
-                        })
-                    })
-                    .collect::<Result<SmallVec<i32, 3>, _>>()?;
-                encode_typed_int_vec(enc.shared_buf, &indices);
-            }
-            EncoderInner::Vcf(vcf) => {
-                vcf.filter_written = true;
-                for (i, f) in filters.iter().enumerate() {
-                    if i > 0 {
-                        vcf.buf.push(b';');
-                    }
-                    vcf.buf.extend_from_slice(f.name().as_bytes());
-                }
-                vcf.buf.push(b'\t');
-            }
-        }
+        self.put_filters(&Filters::failed(filters.iter().copied())?);
         Ok(())
     }
 
@@ -1424,32 +1381,16 @@ impl<S> RecordEncoder<'_, S> {
             }
         }
         // Written at the buffer's end, then moved over the old column: no allocation.
-        let write_column = |buf: &mut Vec<u8>| {
-            for (i, id) in ids.iter().enumerate() {
-                if i > 0 {
-                    buf.push(b';');
-                }
-                buf.extend_from_slice(id.as_bytes());
-            }
-            if ids.is_empty() {
-                buf.push(b'.');
-            }
-        };
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let from = enc.shared_buf.len();
-                // r[impl bcf_writer.shared_variable+2]
-                let len = ids.iter().map(|id| id.len().saturating_add(1)).sum::<usize>();
-                encode_type_byte(enc.shared_buf, len.saturating_sub(1), BCF_BT_CHAR);
-                if !ids.is_empty() {
-                    write_column(enc.shared_buf);
-                }
+                bcf_ids(enc.shared_buf, &ids);
                 let new_len = splice_appended(enc.shared_buf, 24..enc.alleles_start, from);
                 enc.alleles_start = 24usize.saturating_add(new_len);
             }
             EncoderInner::Vcf(vcf) => {
                 let from = vcf.buf.len();
-                write_column(vcf.buf);
+                text_ids(vcf.buf, &ids);
                 let (start, end) = vcf.id_range;
                 let new_len = splice_appended(vcf.buf, start..end, from);
                 vcf.id_range = (start, start.saturating_add(new_len));
@@ -1810,12 +1751,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
             EncoderInner::Bcf(enc) => {
                 let start = enc.shared_buf.len();
                 encode_typed_int_key(enc.shared_buf, id.dict_idx());
-                // r[impl bcf_writer.missing_sentinels]
-                let typ = smallest_int_type_iter(values.iter().filter_map(|v| *v));
-                encode_type_byte(enc.shared_buf, values.len(), typ);
-                for &v in values {
-                    encode_int_value_or_missing(enc.shared_buf, v, typ);
-                }
+                bcf_ints(enc.shared_buf, values.iter().copied());
                 // r[impl bcf_encoder.info_counting]
                 enc.commit_info_field(id, start);
             }
@@ -1823,18 +1759,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
                 let start = vcf.begin_info_field();
                 vcf.buf.extend_from_slice(id.name().as_bytes());
                 vcf.buf.push(b'=');
-                let mut b = itoa::Buffer::new();
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        vcf.buf.push(b',');
-                    }
-                    match v {
-                        // r[impl vcf_writer.integer_format]
-                        Some(n) => vcf.buf.extend_from_slice(b.format(*n).as_bytes()),
-                        // r[impl vcf_writer.missing_dot]
-                        None => vcf.buf.push(b'.'),
-                    }
-                }
+                push_ints(vcf.buf, values.iter().copied());
                 vcf.commit_info_field(id, start);
             }
         }
@@ -1850,14 +1775,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
             EncoderInner::Bcf(enc) => {
                 let start = enc.shared_buf.len();
                 encode_typed_int_key(enc.shared_buf, id.dict_idx());
-                encode_type_byte(enc.shared_buf, values.len(), BCF_BT_FLOAT);
-                for v in values {
-                    // r[impl bcf_writer.missing_sentinels]
-                    match v {
-                        Some(v) => v.encode_bcf_as(enc.shared_buf, BCF_BT_FLOAT),
-                        None => f32::encode_missing(enc.shared_buf),
-                    }
-                }
+                bcf_floats(enc.shared_buf, values.iter().copied());
                 // r[impl bcf_encoder.info_counting]
                 enc.commit_info_field(id, start);
             }
@@ -1865,18 +1783,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
                 let start = vcf.begin_info_field();
                 vcf.buf.extend_from_slice(id.name().as_bytes());
                 vcf.buf.push(b'=');
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        vcf.buf.push(b',');
-                    }
-                    match v {
-                        // r[impl vcf_writer.float_precision]
-                        Some(v) => write_float_g(vcf.buf, *v)
-                            .map_err(|source| VcfError::FailedToWriteFormattedString { source })?,
-                        // r[impl vcf_writer.missing_dot]
-                        None => vcf.buf.push(b'.'),
-                    }
-                }
+                text_floats(vcf.buf, values.iter().copied())?;
                 vcf.commit_info_field(id, start);
             }
         }
@@ -2010,46 +1917,20 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         self.begin_field(id)?;
         self.inner.check_format_room(id)?;
         debug_assert_eq!(values.len(), self.n_samples_inner(), "one string per sample");
-        // A missing (empty) sample is stored as the literal `.` char (htslib's BCF
-        // string-missing convention), so the column width must leave room for it.
-        // Note: a *non-empty* value of exactly "." is indistinguishable from missing
-        // on read-back — that ambiguity is inherent to BCF/VCF, not specific to us.
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let stored: SmallVec<std::borrow::Cow<'_, [u8]>, 8> =
                     values.iter().map(|s| escape.stored(s.as_bytes())).collect();
-                let width = stored
-                    .iter()
-                    .map(|s| if s.is_empty() { 1 } else { s.len() })
-                    .max()
-                    .unwrap_or(0);
                 let start = enc.indiv_buf.len();
-                // BCF FORMAT char vectors are fixed-width: every sample stores `width`
-                // bytes, shorter strings NUL-padded (htslib bcf_enc_vchar).
-                // r[impl bcf_writer.string_encoding]
                 // r[impl bcf_writer.indiv_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_type_byte(enc.indiv_buf, width, BCF_BT_CHAR);
-                for s in &stored {
-                    // Match the VCF text path's `.`: an empty string is stored as the
-                    // literal `.` char, which bcftools/noodles render as missing.
-                    let bytes: &[u8] = if s.is_empty() { b"." } else { s };
-                    enc.indiv_buf.extend_from_slice(bytes);
-                    for _ in bytes.len()..width {
-                        enc.indiv_buf.push(0);
-                    }
-                }
+                bcf_str_column(enc.indiv_buf, stored.iter().map(|s| &**s));
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
                 vcf.begin_format_field();
                 for (i, s) in values.iter().enumerate() {
-                    if s.is_empty() {
-                        // r[impl vcf_writer.missing_dot]
-                        vcf.sample_bufs[i].push(b'.');
-                    } else {
-                        escape.write(&mut vcf.sample_bufs[i], s.as_bytes());
-                    }
+                    text_str(&mut vcf.sample_bufs[i], s.as_bytes(), escape);
                 }
                 vcf.commit_format_field(id);
             }
@@ -2081,30 +1962,18 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
                 // r[impl bcf_writer.indiv_field_major]
                 // r[impl bcf_encoder.format_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_genotypes(enc.indiv_buf, gts);
+                bcf_genotypes(enc.indiv_buf, gts);
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
                 // r[impl vcf_writer.genotype_serialization+2]
                 vcf.begin_format_field();
-                let mut b = itoa::Buffer::new();
                 for (si, gt) in gts.iter().enumerate() {
-                    if gt.alleles.is_empty() {
-                        vcf.sample_bufs[si].push(b'.');
-                    }
-                    for (i, allele) in gt.alleles.iter().enumerate() {
-                        if i > 0 {
-                            let phased =
-                                gt.phased.get(i.saturating_sub(1)).copied().unwrap_or(false);
-                            vcf.sample_bufs[si].push(if phased { b'|' } else { b'/' });
-                        }
-                        match allele {
-                            Some(idx) => {
-                                vcf.sample_bufs[si].extend_from_slice(b.format(*idx).as_bytes())
-                            }
-                            None => vcf.sample_bufs[si].push(b'.'),
-                        }
-                    }
+                    let separators = std::iter::once(false).chain(gt.phased.iter().copied());
+                    text_genotype(
+                        &mut vcf.sample_bufs[si],
+                        gt.alleles.iter().copied().zip(separators.chain(std::iter::repeat(false))),
+                    );
                 }
                 vcf.commit_format_field(id);
             }
@@ -2273,7 +2142,6 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_ints(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
-        let width = per_sample.iter().map(|s| s.len()).max().unwrap_or(0);
         // r[impl record_encoder.rlen]
         if let Some(buf) = self.record.rlen.format_target(id.dict_idx()) {
             for s in per_sample {
@@ -2284,52 +2152,22 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.indiv_buf.len();
-                // BCF stores one integer type for the whole FORMAT column, so the
-                // type must fit every value across every sample, not just one sample.
-                // r[impl bcf_writer.smallest_int_type]
-                let typ = smallest_int_type_iter(per_sample.iter().flat_map(|s| s.iter().copied()));
                 // r[impl bcf_writer.indiv_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_type_byte(enc.indiv_buf, width, typ);
-                for s in per_sample {
-                    if s.is_empty() {
-                        // Match the VCF text path's `.`: a sample with no values is
-                        // the missing sentinel followed by end-of-vector padding,
-                        // which bcftools/noodles render as missing (not an empty cell).
-                        if width > 0 {
-                            encode_int_missing(enc.indiv_buf, typ);
-                            for _ in 1..width {
-                                encode_int_eov(enc.indiv_buf, typ);
-                            }
-                        }
-                        continue;
-                    }
-                    for &v in *s {
-                        encode_int_as(enc.indiv_buf, v, typ);
-                    }
-                    // r[impl bcf_writer.end_of_vector]
-                    for _ in s.len()..width {
-                        encode_int_eov(enc.indiv_buf, typ);
-                    }
-                }
+                bcf_int_column(enc.indiv_buf, || {
+                    per_sample.iter().map(|s| s.iter().copied().map(Some))
+                });
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
                 vcf.begin_format_field();
-                let mut b = itoa::Buffer::new();
                 for (i, s) in per_sample.iter().enumerate() {
                     if s.is_empty() {
                         // r[impl vcf_writer.missing_dot]
                         vcf.sample_bufs[i].push(b'.');
                         continue;
                     }
-                    for (j, &v) in s.iter().enumerate() {
-                        if j > 0 {
-                            vcf.sample_bufs[i].push(b',');
-                        }
-                        // r[impl vcf_writer.integer_format]
-                        vcf.sample_bufs[i].extend_from_slice(b.format(v).as_bytes());
-                    }
+                    push_ints(&mut vcf.sample_bufs[i], s.iter().copied().map(Some));
                 }
                 vcf.commit_format_field(id);
             }
@@ -2343,33 +2181,14 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_floats(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
-        let width = per_sample.iter().map(|s| s.len()).max().unwrap_or(0);
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.indiv_buf.len();
                 // r[impl bcf_writer.indiv_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_type_byte(enc.indiv_buf, width, BCF_BT_FLOAT);
-                for s in per_sample {
-                    if s.is_empty() {
-                        // Match the VCF text path's `.`: a sample with no values is
-                        // the missing sentinel followed by end-of-vector padding.
-                        if width > 0 {
-                            f32::encode_missing(enc.indiv_buf);
-                            for _ in 1..width {
-                                f32::encode_end_of_vector(enc.indiv_buf);
-                            }
-                        }
-                        continue;
-                    }
-                    for &v in *s {
-                        v.encode_bcf_as(enc.indiv_buf, BCF_BT_FLOAT);
-                    }
-                    // r[impl bcf_writer.end_of_vector]
-                    for _ in s.len()..width {
-                        f32::encode_end_of_vector(enc.indiv_buf);
-                    }
-                }
+                bcf_float_column(enc.indiv_buf, || {
+                    per_sample.iter().map(|s| s.iter().copied().map(Some))
+                });
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
@@ -2380,14 +2199,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
                         vcf.sample_bufs[i].push(b'.');
                         continue;
                     }
-                    for (j, &v) in s.iter().enumerate() {
-                        if j > 0 {
-                            vcf.sample_bufs[i].push(b',');
-                        }
-                        // r[impl vcf_writer.float_precision]
-                        write_float_g(&mut vcf.sample_bufs[i], v)
-                            .map_err(|source| VcfError::FailedToWriteFormattedString { source })?;
-                    }
+                    text_floats(&mut vcf.sample_bufs[i], s.iter().copied().map(Some))?;
                 }
                 vcf.commit_format_field(id);
             }
@@ -2408,33 +2220,12 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
             id.name(),
             per_sample.iter().flat_map(|s| s.iter().filter_map(|v| *v)),
         )?;
-        let width = per_sample.iter().map(|s| s.len()).max().unwrap_or(0);
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.indiv_buf.len();
                 // r[impl bcf_writer.indiv_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_type_byte(enc.indiv_buf, width, BCF_BT_FLOAT);
-                for s in per_sample {
-                    if s.is_empty() && width > 0 {
-                        f32::encode_missing(enc.indiv_buf);
-                        for _ in 1..width {
-                            f32::encode_end_of_vector(enc.indiv_buf);
-                        }
-                        continue;
-                    }
-                    for v in *s {
-                        // r[impl bcf_writer.missing_sentinels]
-                        match v {
-                            Some(v) => v.encode_bcf_as(enc.indiv_buf, BCF_BT_FLOAT),
-                            None => f32::encode_missing(enc.indiv_buf),
-                        }
-                    }
-                    // r[impl bcf_writer.end_of_vector]
-                    for _ in s.len()..width {
-                        f32::encode_end_of_vector(enc.indiv_buf);
-                    }
-                }
+                bcf_float_column(enc.indiv_buf, || per_sample.iter().map(|s| s.iter().copied()));
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
@@ -2445,21 +2236,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
                         vcf.sample_bufs[i].push(b'.');
                         continue;
                     }
-                    for (j, v) in s.iter().enumerate() {
-                        if j > 0 {
-                            vcf.sample_bufs[i].push(b',');
-                        }
-                        match v {
-                            // r[impl vcf_writer.float_precision]
-                            Some(v) => {
-                                write_float_g(&mut vcf.sample_bufs[i], *v).map_err(|source| {
-                                    VcfError::FailedToWriteFormattedString { source }
-                                })?
-                            }
-                            // r[impl vcf_writer.missing_dot]
-                            None => vcf.sample_bufs[i].push(b'.'),
-                        }
-                    }
+                    text_floats(&mut vcf.sample_bufs[i], s.iter().copied())?;
                 }
                 vcf.commit_format_field(id);
             }
@@ -2479,7 +2256,6 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         self.check_sample_counts(id, per_sample)?;
         let concrete = || per_sample.iter().flat_map(|s| s.iter().filter_map(|v| *v));
         reject_reserved_ints(id.name(), concrete())?;
-        let width = per_sample.iter().map(|s| s.len()).max().unwrap_or(0);
         // r[impl record_encoder.rlen]
         if let Some(buf) = self.record.rlen.format_target(id.dict_idx()) {
             for s in per_sample {
@@ -2490,30 +2266,9 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let start = enc.indiv_buf.len();
-                // r[impl bcf_writer.smallest_int_type]
-                // r[impl bcf_writer.missing_sentinels]
-                let typ = smallest_int_type_iter(concrete());
                 // r[impl bcf_writer.indiv_field_major]
                 encode_typed_int_key(enc.indiv_buf, id.dict_idx());
-                encode_type_byte(enc.indiv_buf, width, typ);
-                for s in per_sample {
-                    if s.is_empty() {
-                        if width > 0 {
-                            encode_int_missing(enc.indiv_buf, typ);
-                            for _ in 1..width {
-                                encode_int_eov(enc.indiv_buf, typ);
-                            }
-                        }
-                        continue;
-                    }
-                    for &v in *s {
-                        encode_int_value_or_missing(enc.indiv_buf, v, typ);
-                    }
-                    // r[impl bcf_writer.end_of_vector]
-                    for _ in s.len()..width {
-                        encode_int_eov(enc.indiv_buf, typ);
-                    }
-                }
+                bcf_int_column(enc.indiv_buf, || per_sample.iter().map(|s| s.iter().copied()));
                 enc.commit_format_field(id, start);
             }
             EncoderInner::Vcf(vcf) => {
@@ -2747,54 +2502,6 @@ impl VcfEncoderFields<'_> {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
-
-// r[impl bcf_writer.gt_encoding]
-/// A GT column's descriptor and every sample's alleles, after its key.
-fn encode_genotypes(buf: &mut Vec<u8>, gts: &[Genotype]) {
-    let max_allele: i32 = gts
-        .iter()
-        .flat_map(|g| g.alleles.iter())
-        .flatten()
-        .map(|idx| i32::from(*idx))
-        .max()
-        .unwrap_or(0);
-    let max_val = (max_allele.saturating_add(1)).saturating_mul(2).saturating_add(1);
-    let typ = smallest_int_type(&[max_val]);
-    // The column is as wide as the largest ploidy; a genotype with
-    // no alleles still takes one slot, its missing call.
-    let width = gts.iter().map(|g| g.alleles.len()).max().unwrap_or(0).max(1);
-    encode_type_byte(buf, width, typ);
-    for gt in gts {
-        let ploidy = gt.alleles.len();
-        for (i, allele_opt) in gt.alleles.iter().enumerate() {
-            // r[impl vcf_record.gt_first_phase+3]
-            // The first allele carries a phase bit too, and from
-            // VCF 4.4 it is read rather than ignored: the spec
-            // makes the leading indicator "`/` if any phasing
-            // indicators are `/` and `|` otherwise". A haploid call
-            // has no separator, so it is phased.
-            let phased = if i == 0 {
-                gt.phased.iter().all(|p| *p)
-            } else {
-                gt.phased.get(i.saturating_sub(1)).copied().unwrap_or(false)
-            };
-            let encoded: i32 = match allele_opt {
-                Some(idx) => (i32::from(*idx).saturating_add(1) << 1) | i32::from(phased),
-                // A missing allele keeps its phase bit, as htslib
-                // encodes `.|.`; a missing haploid call is `0x00`.
-                None => i32::from(phased && ploidy > 1),
-            };
-            encode_int_as(buf, encoded, typ);
-        }
-        if ploidy == 0 {
-            encode_int_as(buf, 0, typ);
-        }
-        // r[impl bcf_writer.end_of_vector]
-        for _ in ploidy.max(1)..width {
-            encode_int_eov(buf, typ);
-        }
-    }
-}
 
 fn encode_array_values<T: BcfValue>(buf: &mut Vec<u8>, values: &[T]) {
     let mut type_code = 0u8;
