@@ -2822,6 +2822,22 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
         }
     }
 
+    /// A BCF record whose shared section is shorter than its fixed fields
+    /// is refused with the section's length.
+    #[test]
+    fn a_short_shared_section_is_reported_with_its_length() {
+        let file = file();
+        let raw = &records(&file)[0];
+        let mut bytes = 20u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&raw.raw_bytes()[8..28]);
+        let short = with_bytes(raw, &bytes);
+        let mut writer =
+            Writer::new(Vec::new(), OutputFormat::Vcf).write_header(file.header()).unwrap();
+        let error = format!("{:?}", writer.copy_record(&short).err().unwrap());
+        assert!(error.contains("SharedTooShort { len: 20 }"), "{error}");
+    }
+
     // r[verify vcf_values.text_numbers+2]
     /// A VCF text integer in BCF's reserved band, in an INFO field the
     /// output removed, is warned of with the field's name, as a reader

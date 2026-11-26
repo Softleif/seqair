@@ -796,8 +796,7 @@ impl Parts<'_> {
         let Self { file, sections, site, info_index, format_index, mut at, query, group } = self;
         let shared = record.get(8..shared_end).unwrap_or_default();
         let indiv = record.get(shared_end..).unwrap_or_default();
-        let fixed = Fixed::parse(shared)
-            .ok_or_else(|| at.error(file, RecordError::SharedTooShort { len: 0 }))?;
+        let fixed = Fixed::parse(shared).map_err(|e| at.error(file, e))?;
         at.pos = Some(i64::from(fixed.pos));
         // r[impl vcf_reader.contigs]
         let contig = file.contigs.by_rid(fixed.rid).ok_or_else(|| {
