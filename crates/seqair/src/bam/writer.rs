@@ -618,7 +618,8 @@ impl<W: Write> BamWriterBuilder<'_, ToWriter<W>> {
     /// dropped (no `IndexBuilder` is constructed) and an `info!` is logged.
     ///
     /// A [`compression_threads`](Self::compression_threads) pool that cannot
-    /// start fails this with [`BgzfError::CompressionPool`] before anything is written; the writer is dropped with the builder.
+    /// start fails this with [`BgzfError::CompressionPool`] before anything
+    /// is written; the writer is dropped with the builder.
     pub fn build(self) -> Result<BamWriter<W>, BamWriteError> {
         if self.write_index {
             tracing::info!(
