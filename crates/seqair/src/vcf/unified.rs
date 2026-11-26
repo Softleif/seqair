@@ -14,6 +14,7 @@ use super::record_encoder::{
 };
 use super::writer::{needs_percent, percent_encode_into, push_percent, write_float_g};
 use super::{IndexKind, OutputFormat};
+use crate::bam::bgzf::Workers;
 use crate::bam::bgzf_writer::BgzfSink;
 use crate::io::IndexBuilder;
 use crate::io::{BgzfWriter, CompressionLevel};
@@ -408,10 +409,16 @@ impl RlenState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Compression {
     level: CompressionLevel,
-    threads: usize,
+    workers: Workers,
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        Self { level: CompressionLevel::default(), workers: Workers::Inline }
+    }
 }
 
 // r[impl vcf_writer.buffered_output]
@@ -641,29 +648,43 @@ impl<W: Write> Writer<W> {
         self
     }
 
-    // r[impl record_encoder.compression_threads]
-    /// Compress BGZF blocks (`VcfGz`, `Bcf`) on `threads` worker threads.
-    /// Defaults to `0`: compress on the calling thread. Plain VCF is not
-    /// compressed and ignores this.
+    // r[impl record_encoder.compression_threads+2]
+    /// Compress BGZF blocks (`VcfGz`, `Bcf`) with up to a few times
+    /// `threads` blocks in flight on the rayon pool the writing thread runs
+    /// in, else rayon's global pool: threads shared with the program's other
+    /// rayon work, whose jobs a block waits behind. Defaults to `0`: compress
+    /// on the calling thread. Plain VCF is not compressed and ignores this.
     ///
     /// The calling thread keeps encoding records and writes the compressed
     /// blocks in order, so the output — and the coordinate index — is
-    /// byte-identical to the single-threaded writer's. The threads start
-    /// with [`write_header`](Self::write_header), which reports a failure to
-    /// start them.
+    /// byte-identical to the single-threaded writer's.
     #[must_use]
     pub fn compression_threads(mut self, threads: usize) -> Self {
-        self.compression.threads = threads;
+        self.compression.workers = Workers::count(threads, None);
+        self
+    }
+
+    // r[impl record_encoder.compression_threads+2]
+    /// [`compression_threads`](Self::compression_threads) on `pool`, so a
+    /// program that keeps its own rayon pool compresses on its threads.
+    #[must_use]
+    pub fn compression_threads_in(
+        mut self,
+        threads: usize,
+        pool: impl Into<std::sync::Arc<rayon_core::ThreadPool>>,
+    ) -> Self {
+        self.compression.workers = Workers::count(threads, Some(pool.into()));
         self
     }
 
     /// Rebuild the BGZF sink, still unwritten, with the configured settings.
     fn apply_compression(self) -> Result<Self, VcfError> {
-        if self.compression == Compression::default() {
+        let Compression { level, workers } = &self.compression;
+        if *level == CompressionLevel::default() && matches!(workers, Workers::Inline) {
             return Ok(self);
         }
         let Writer { inner, contig_names, header, compression, index_kind, record, _state } = self;
-        let Compression { level, threads } = compression;
+        let Compression { level, workers } = compression.clone();
         let inner = match inner {
             WriterInner::Vcf { .. } => inner,
             WriterInner::VcfGz {
@@ -676,7 +697,7 @@ impl<W: Write> Writer<W> {
                 info_tracker,
                 fmt_seen,
             } => WriterInner::VcfGz {
-                bgzf: bgzf.with_compression(level, threads)?,
+                bgzf: bgzf.with_compression(level, workers.clone())?,
                 index,
                 buf,
                 fmt_keys,
@@ -694,7 +715,7 @@ impl<W: Write> Writer<W> {
                 info_tracker,
                 fmt_tracker,
             } => WriterInner::Bcf {
-                bgzf: bgzf.with_compression(level, threads)?,
+                bgzf: bgzf.with_compression(level, workers.clone())?,
                 index,
                 shared_buf,
                 indiv_buf,

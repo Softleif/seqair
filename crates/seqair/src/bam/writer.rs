@@ -71,6 +71,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use super::bgzf::Workers;
 use super::bgzf_writer::BgzfSink;
 use super::header::{BamHeader, BamHeaderError};
 use super::long_cigar::WireCigar;
@@ -502,7 +503,7 @@ pub struct BamWriterBuilder<'a, T> {
     header: &'a BamHeader,
     write_index: bool,
     compression_level: CompressionLevel,
-    compression_threads: usize,
+    compression: Workers,
 }
 
 impl<'a> BamWriterBuilder<'a, ToPath<'a>> {
@@ -533,7 +534,7 @@ impl<'a, T> BamWriterBuilder<'a, T> {
             header,
             write_index: false,
             compression_level: CompressionLevel::default(),
-            compression_threads: 0,
+            compression: Workers::Inline,
         }
     }
 
@@ -558,37 +559,51 @@ impl<'a, T> BamWriterBuilder<'a, T> {
         self
     }
 
-    // r[impl bam_writer.multithreaded_compression]
-    /// Compress BGZF blocks on `threads` worker threads. Defaults to `0`:
-    /// compress on the calling thread.
+    // r[impl bam_writer.multithreaded_compression+2]
+    /// Compress BGZF blocks with up to a few times `threads` blocks in
+    /// flight on the rayon pool the writing thread runs in, else rayon's
+    /// global pool. Defaults to `0`: compress on the calling thread.
     ///
     /// The calling thread keeps serializing records and writes the compressed
     /// blocks in order, so the output — BAM and co-produced BAI — is
     /// byte-identical to the single-threaded writer's at the same level. This
-    /// is htslib's `hts_set_threads`.
+    /// is htslib's `hts_set_threads`, on threads shared with the program's
+    /// other rayon work rather than threads of the writer's own.
     #[must_use]
     pub fn compression_threads(mut self, threads: usize) -> Self {
-        self.compression_threads = threads;
+        self.compression = Workers::count(threads, None);
+        self
+    }
+
+    // r[impl bam_writer.multithreaded_compression+2]
+    /// [`compression_threads`](Self::compression_threads) on `pool`.
+    #[must_use]
+    pub fn compression_threads_in(
+        mut self,
+        threads: usize,
+        pool: impl Into<std::sync::Arc<rayon_core::ThreadPool>>,
+    ) -> Self {
+        self.compression = Workers::count(threads, Some(pool.into()));
         self
     }
 }
 
 impl<'a> BamWriterBuilder<'a, ToPath<'a>> {
     /// Create the file, wrap it in [`BufWriter`] and a BGZF compressor
-    /// ([`BgzfWriter`](crate::io::BgzfWriter), or a pool of workers under
+    /// ([`BgzfWriter`](crate::io::BgzfWriter), or jobs on a rayon pool under
     /// [`compression_threads`](Self::compression_threads)), and write the BAM
     /// header eagerly.
     pub fn build(self) -> Result<BamWriter<BufWriter<File>>, BamWriteError> {
         let file = File::create(self.target.path)?;
         let inner = BufWriter::new(file);
-        let bgzf = BgzfSink::new(inner, self.compression_level, self.compression_threads)?;
+        let bgzf = BgzfSink::new(inner, self.compression_level, self.compression);
         BamWriter::from_bgzf(bgzf, self.header, self.write_index)
     }
 }
 
 impl<W: Write> BamWriterBuilder<'_, ToWriter<W>> {
     /// Wrap the supplied writer in a BGZF compressor
-    /// ([`BgzfWriter`](crate::io::BgzfWriter), or a pool of workers under
+    /// ([`BgzfWriter`](crate::io::BgzfWriter), or jobs on a rayon pool under
     /// [`compression_threads`](Self::compression_threads)), and write the BAM
     /// header eagerly.
     ///
@@ -603,8 +618,7 @@ impl<W: Write> BamWriterBuilder<'_, ToWriter<W>> {
                  skipping index construction"
             );
         }
-        let bgzf =
-            BgzfSink::new(self.target.writer, self.compression_level, self.compression_threads)?;
+        let bgzf = BgzfSink::new(self.target.writer, self.compression_level, self.compression);
         BamWriter::from_bgzf(bgzf, self.header, false)
     }
 }

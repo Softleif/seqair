@@ -178,6 +178,15 @@ impl<R: Read> Read for Counting<'_, R> {
 }
 
 impl Workers {
+    /// [`Self::Inline`] for `n = 0`, else up to `n` (at most 255) jobs in
+    /// flight on `pool`, or on the current pool for `None`.
+    pub(crate) fn count(n: usize, pool: Option<Arc<ThreadPool>>) -> Self {
+        match std::num::NonZeroUsize::new(n) {
+            None => Self::Inline,
+            Some(n) => Self::Threads { n: NonZeroU8::try_from(n).unwrap_or(NonZeroU8::MAX), pool },
+        }
+    }
+
     /// The pool to run jobs on and the number of threads asked for; `None`
     /// inline.
     pub(crate) fn pool(self) -> Option<(Pool, usize)> {
