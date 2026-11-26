@@ -2515,8 +2515,9 @@ impl RecordEncoder<'_, Edit> {
     /// Remove INFO field `key` from the record, keeping the others in order;
     /// whether it was there.
     ///
-    /// The stored record's site columns (ID, alleles, QUAL, FILTER) and its
-    /// INFO keys and their layout are read for the answer, and fail it if
+    /// The stored record's site columns (POS and the REF span, ID, alleles,
+    /// QUAL, FILTER, a BCF record's sample count) and its INFO keys and
+    /// their layout are read for the answer, and fail it if
     /// they cannot be read; the values are not, so `true` does not mean
     /// that [`emit`](Self::emit) takes the record.
     ///
@@ -2540,11 +2541,13 @@ impl RecordEncoder<'_, Edit> {
     /// Remove FORMAT field `key` from the record, for every sample, keeping
     /// the others in order; whether it was there.
     ///
-    /// The stored record's site columns (ID, alleles, QUAL, FILTER) and its
-    /// FORMAT keys and their layout (each sample's cells of a VCF line,
-    /// every GT's syntax) are read for the answer, and fail it if they
-    /// cannot be read; the other values are not, so `true` does not mean
-    /// that [`emit`](Self::emit) takes the record.
+    /// The stored record's site columns (POS and the REF span, ID, alleles,
+    /// QUAL, FILTER, a BCF record's sample count) and its FORMAT keys and
+    /// their layout (each sample's cells of a VCF line, every GT's syntax in
+    /// a BCF record, and END, SVLEN and the LEN values of a VCF line whose
+    /// FORMAT holds LEN) are read for the answer, and fail it if they cannot
+    /// be read; the other values are not, nor is a VCF line's GT syntax, so
+    /// `true` does not mean that [`emit`](Self::emit) takes the record.
     ///
     /// # Errors
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
