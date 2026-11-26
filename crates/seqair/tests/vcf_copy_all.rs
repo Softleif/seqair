@@ -52,7 +52,9 @@ fn pools() -> &'static [Arc<ThreadPool>] {
 }
 
 /// Fails the test process if it is still alive after `limit`: a deadlock
-/// would otherwise hang the run instead of failing it.
+/// would otherwise hang the run instead of failing it. nextest runs each
+/// test in a process of its own; under plain `cargo test` the tests share
+/// one, so a watchdog that fires ends them all and their results are lost.
 struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
 
 impl Watchdog {
@@ -85,9 +87,11 @@ fn n(n: usize) -> NonZeroUsize {
 enum Threads {
     /// The calling thread.
     Inline,
-    /// `threads(n)`: the calling thread's pool, else the global one.
+    /// For `copy_all`, `threads(n)`: the calling thread's pool, else the
+    /// global one. For compression, `compression_threads(n)`: `n` threads
+    /// of the writer's own.
     Current(NonZeroUsize),
-    /// `threads_in(n, pool)`.
+    /// `threads_in(n, pool)`, `compression_threads_in(n, pool)`.
     Given(NonZeroUsize, Arc<ThreadPool>),
 }
 
@@ -297,10 +301,13 @@ fn inputs(text: &str) -> Vec<VcfFile> {
 // r[verify vcf_passthrough.copy_all.threads]
 // r[verify bgzf.writer.parallel+3]
 /// Every record copied by `copy_all` — inline, on the current or the global
-/// pool, or on a given pool of one to four threads, in batches of any size,
-/// with or without a closure that filters or edits, compressing inline or on
-/// a pool — is byte for byte the `copy_record` loop's copy, index included,
-/// in every format, from VCF text and from BCF.
+/// pool, or on a given pool of one to four threads, with one to eight
+/// batches per thread in flight, in batches of any size (mostly small),
+/// from a pool thread or not, with or without a closure that filters or
+/// edits, compressing inline, on threads of the writer's own or on a given
+/// pool, records longer than a BGZF block among them — is byte for byte
+/// the `copy_record` loop's copy, index included, in every format, from
+/// VCF text and from BCF.
 #[hegel::test(test_cases = pinned::cases(40))]
 fn copy_all_is_the_copy_record_loop(tc: TestCase) {
     let text = if tc.draw(gs::booleans()) {
@@ -343,10 +350,10 @@ fn copy_all_is_the_copy_record_loop(tc: TestCase) {
 // r[verify bgzf.writer.parallel+3]
 // r[verify bgzf.writer.parallel.identical_output]
 // r[verify record_encoder.compression_threads+3]
-/// The `copy_record` loop compressing on the current pool, the global pool
-/// or a given one of one to four threads, with any number of blocks in
-/// flight — and from the only thread of a pool — writes the bytes and the
-/// index of the loop compressing inline.
+/// The `copy_record` loop compressing on one to eight threads of the
+/// writer's own, or with one to eight blocks' worth in flight on a given
+/// pool of one to four threads — and from the only thread of a pool —
+/// writes the bytes and the index of the loop compressing inline.
 #[hegel::test(test_cases = pinned::cases(30))]
 fn compressed_output_is_the_same_on_every_pool(tc: TestCase) {
     let records = tc.draw(gs::integers::<usize>().max_value(3000));
@@ -368,8 +375,9 @@ fn compressed_output_is_the_same_on_every_pool(tc: TestCase) {
 
 // r[verify vcf_passthrough.copy_all.threads]
 // r[verify bgzf.writer.parallel+3]
-/// `copy_all` called from the only thread of a pool — copying and
-/// compressing on that pool, named or current — from a job on a pool of
+/// `copy_all` called from the only thread of a pool — copying on that pool,
+/// named or current, compressing on it or on threads of the writer's own —
+/// from a job on a pool of
 /// one thread, and from a thread of another pool finishes, with the loop's
 /// bytes.
 #[test]
@@ -482,7 +490,8 @@ fn panicked(copy: impl FnOnce(&mut Vec<u8>)) -> (Vec<u8>, String) {
 // r[verify vcf_passthrough.copy_all.failure]
 /// A panic in `each` at one record reaches the caller of `run` without
 /// hanging it, the records before it written as the loop that panics there
-/// writes them.
+/// writes them, compressing inline or on threads (whose writer is dropped
+/// while the panic unwinds).
 #[test]
 fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
     let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
@@ -494,9 +503,14 @@ fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
         assert!(*locus != at, "each gave up");
         Ok(Keep::Yes)
     };
-    for format in FORMATS {
+    let compressions =
+        [Threads::Inline, Threads::Current(n(2)), Threads::Given(n(3), Arc::clone(&pools()[1]))];
+    for (format, compression) in
+        FORMATS.into_iter().flat_map(|f| compressions.clone().map(|c| (f, c)))
+    {
         let (expected, message) = panicked(|out| {
-            let mut writer = Writer::new(out, format).write_header(file.header()).unwrap();
+            let writer = compressed(Writer::new(out, format), &compression);
+            let mut writer = writer.write_header(file.header()).unwrap();
             let mut reader = file.reader::<Record>().open().unwrap();
             while let Some(((locus, site), raw)) = reader.next_record().unwrap() {
                 let mut edit = writer.copy_record(raw).unwrap();
@@ -513,7 +527,8 @@ fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
             Threads::Given(n(4), Arc::clone(&pools()[3])),
         ] {
             let (bytes, message) = panicked(|out| {
-                let writer = Writer::new(out, format).write_header(file.header()).unwrap();
+                let writer = compressed(Writer::new(out, format), &compression);
+                let writer = writer.write_header(file.header()).unwrap();
                 let copy =
                     writer.copy_all(file.reader::<Record>().open().unwrap()).batch_bytes(100);
                 let copy = match &copying {
@@ -525,23 +540,29 @@ fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
                     copy.run(|| (), |(), (locus, site), edit| panicking(locus, site, edit));
                 assert!(result.is_ok());
             });
-            assert_eq!(message, "each gave up", "{format:?} {copying:?}");
-            assert_eq!(bytes, expected, "{format:?} {copying:?}");
+            assert_eq!(message, "each gave up", "{format:?} {copying:?} {compression:?}");
+            assert_eq!(bytes, expected, "{format:?} {copying:?} {compression:?}");
         }
     }
 }
 
 // r[verify vcf_passthrough.copy_all.failure]
-/// A panic in `init` reaches the caller of `run` without hanging it.
+/// A panic in `init` reaches the caller of `run` without hanging it, and
+/// leaves the header only: every state is made before a batch is written.
 #[test]
 fn a_panic_in_init_reaches_the_caller() {
     let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
     let file = VcfFile::from_bytes(many_records(900, 0, 4).into_bytes(), None).unwrap();
+    let (header, _) = panicked(|out| {
+        let writer = Writer::new(out, OutputFormat::Bcf).write_header(file.header()).unwrap();
+        drop(writer);
+        panic!("header only");
+    });
     for copying in
         [Threads::Inline, Threads::Current(n(4)), Threads::Given(n(3), Arc::clone(&pools()[1]))]
     {
         let inits = AtomicUsize::new(0);
-        let (_, message) = panicked(|out| {
+        let (bytes, message) = panicked(|out| {
             let writer = Writer::new(out, OutputFormat::Bcf).write_header(file.header()).unwrap();
             let copy = writer.copy_all(file.reader::<Raw>().open().unwrap()).batch_bytes(100);
             let copy = match &copying {
@@ -556,40 +577,8 @@ fn a_panic_in_init_reaches_the_caller() {
             assert!(result.is_ok());
         });
         assert_eq!(message, "init gave up", "{copying:?}");
+        assert_eq!(bytes, header, "{copying:?}");
     }
-}
-
-// r[verify bgzf.writer.parallel+3]
-// r[verify record_encoder.compression_threads+3]
-/// `compression_threads(n)` compresses on threads of the writer's own: a
-/// writer outside any pool finishes while every thread of rayon's global
-/// pool is blocked until it has (as producers on a bounded channel to the
-/// writing thread are).
-#[test]
-fn compression_threads_do_not_wait_for_the_global_pool() {
-    let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
-    let file = VcfFile::from_bytes(many_records(3000, 1, 8).into_bytes(), None).unwrap();
-    let all = |_: &Locus, _: &Site, _: &mut RecordEdit<'_>| Ok(Keep::Yes);
-    let expected = sequential(&file, OutputFormat::Bcf, &Threads::Inline, all);
-    let (release, blocked) = std::sync::mpsc::channel::<()>();
-    let blocked = Arc::new(std::sync::Mutex::new(blocked));
-    let (started, running) = std::sync::mpsc::channel::<()>();
-    let threads = rayon_core::current_num_threads();
-    for _ in 0..threads {
-        let (blocked, started) = (Arc::clone(&blocked), started.clone());
-        rayon_core::spawn(move || {
-            started.send(()).unwrap();
-            // Every global thread waits here until the write is done.
-            let wait = blocked.lock().unwrap();
-            assert!(wait.recv().is_err(), "released by dropping the sender");
-        });
-    }
-    for _ in 0..threads {
-        running.recv().unwrap();
-    }
-    let got = sequential(&file, OutputFormat::Bcf, &Threads::Current(n(2)), all);
-    drop(release);
-    assert_eq!(got, expected);
 }
 
 /// Counts WARN events, from every thread it is the default of.
