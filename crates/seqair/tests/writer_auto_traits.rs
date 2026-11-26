@@ -1,20 +1,56 @@
-//! The writers keep their auto traits whatever they compress on: a pool a
-//! writer holds (`compression_threads_in`) takes none of them away. A VCF
-//! `Writer` keeps the record it copies, whose views use `RefCell`s, so it
-//! is neither `Sync` nor `RefUnwindSafe`.
+//! The writers keep the auto traits seqair 0.11.0 gave them, whatever
+//! they compress on and whatever record they keep for a copy: a held pool
+//! (`compression_threads_in`) and a stored copy take none away. A
+//! `RecordEdit` borrows the writer's output as a `dyn Write`, so it is
+//! `Unpin` only, as in 0.11.0.
 
 use seqair::bam::{BamWriter, BamWriterBuilder, ToWriter};
-use seqair::vcf::{Ready, Writer};
+use seqair::vcf::{Ready, RecordEdit, Writer};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
-fn all<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
-fn owned<T: Send + Unpin + UnwindSafe>() {}
+/// Whether `$t` implements `$tr`: the inherent constant where it does,
+/// the blanket trait's otherwise.
+macro_rules! has {
+    ($t:ty, $tr:path) => {{
+        #[allow(dead_code, reason = "used only where `$t` lacks `$tr`")]
+        trait No {
+            const V: bool = false;
+        }
+        impl<T: ?Sized> No for T {}
+        struct W<T: ?Sized>(std::marker::PhantomData<T>);
+        #[allow(dead_code, reason = "used only where `$t` has `$tr`")]
+        impl<T: ?Sized + $tr> W<T> {
+            const V: bool = true;
+        }
+        <W<$t>>::V
+    }};
+}
+
+/// `(Send, Sync, Unpin, UnwindSafe, RefUnwindSafe)` of `$t`.
+macro_rules! traits {
+    ($t:ty) => {
+        (
+            has!($t, Send),
+            has!($t, Sync),
+            has!($t, Unpin),
+            has!($t, UnwindSafe),
+            has!($t, RefUnwindSafe),
+        )
+    };
+}
+
+const ALL: (bool, bool, bool, bool, bool) = (true, true, true, true, true);
 
 // r[verify bgzf.writer.parallel+3]
+// r[verify vcf_passthrough.raw]
+/// Probed against the published 0.11.0.
 #[test]
-fn writers_keep_their_auto_traits() {
-    owned::<Writer<Vec<u8>>>();
-    owned::<Writer<Vec<u8>, Ready>>();
-    all::<BamWriterBuilder<'static, ToWriter<Vec<u8>>>>();
-    all::<BamWriter<Vec<u8>>>();
+fn writers_keep_the_auto_traits_of_0_11_0() {
+    assert_eq!(traits!(Writer<Vec<u8>>), ALL);
+    assert_eq!(traits!(Writer<Vec<u8>, Ready>), ALL);
+    assert_eq!(traits!(Writer<std::fs::File>), ALL);
+    assert_eq!(traits!(Writer<std::fs::File, Ready>), ALL);
+    assert_eq!(traits!(RecordEdit<'static>), (false, false, true, false, false));
+    assert_eq!(traits!(BamWriterBuilder<'static, ToWriter<Vec<u8>>>), ALL);
+    assert_eq!(traits!(BamWriter<Vec<u8>>), ALL);
 }
