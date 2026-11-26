@@ -268,26 +268,8 @@ impl<'a> RawRecord<'a> {
     /// A VCF text record's span: POS, which the reader parsed into `at`
     /// already, and the length htslib computes.
     #[inline(never)]
-    fn text_span(
-        &self,
-        TextRecord { line, cols }: TextRecord<'a>,
-    ) -> Result<(VcfPos, VcfPos), VcfReadError> {
-        self.at
-            .pos
-            .ok_or_else(|| RecordError::Text {
-                part: RecordPart::Pos,
-                source: TextValueError::invalid_integer(cols.col(line, Col::Pos)),
-            })
-            .and_then(|pos0| {
-                let rlen = RlenColumns {
-                    reference: cols.col(line, Col::Ref),
-                    alt: cols.col(line, Col::Alt),
-                    info: cols.col(line, Col::Info),
-                    format: cols.rest(line),
-                };
-                span_of(pos0, text_rlen(&rlen, self.file, self.contig, pos0))
-            })
-            .map_err(|e| self.error(e))
+    fn text_span(&self, text: TextRecord<'a>) -> Result<(VcfPos, VcfPos), VcfReadError> {
+        text_span(self.file, self.contig, self.at.pos, text).map_err(|e| self.error(e))
     }
 
     /// The ID, REF, ALT, QUAL and FILTER columns; needs [`Sections::SITE`].
@@ -430,6 +412,27 @@ impl<'a> RawRecord<'a> {
             }
         }
     }
+}
+
+/// The span of the VCF text record `text` on `contig`, whose POS the reader
+/// parsed to the 0-based `pos` (`None`: not a number).
+pub(crate) fn text_span(
+    file: &FileShared,
+    contig: &ContigId,
+    pos: Option<i64>,
+    TextRecord { line, cols }: TextRecord<'_>,
+) -> Result<(VcfPos, VcfPos), RecordError> {
+    let pos0 = pos.ok_or_else(|| RecordError::Text {
+        part: RecordPart::Pos,
+        source: TextValueError::invalid_integer(cols.col(line, Col::Pos)),
+    })?;
+    let rlen = RlenColumns {
+        reference: cols.col(line, Col::Ref),
+        alt: cols.col(line, Col::Alt),
+        info: cols.col(line, Col::Info),
+        format: cols.rest(line),
+    };
+    span_of(pos0, text_rlen(&rlen, file, contig, pos0))
 }
 
 /// Column `n` of the TAB-separated `columns`, scanning no further.

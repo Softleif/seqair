@@ -1,4 +1,4 @@
-//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+4]`).
+//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+5]`).
 
 use super::error::VcfReadError;
 use super::fields::{Fields, PlanContext, PlanError, Sections};
@@ -9,7 +9,7 @@ use super::samples::Samples;
 use super::site::Site;
 use crate::vcf::header::HeaderId;
 
-// r[impl vcf_fields.full_record+4]
+// r[impl vcf_fields.full_record+5]
 /// Every part of a record, plus its bytes as stored and its header's id,
 /// which [`Writer::copy_record`](crate::vcf::Writer::copy_record) checks.
 #[derive(Clone)]
@@ -53,7 +53,7 @@ impl FullRecord {
 
     /// The record as stored: for BCF, `l_shared`, `l_indiv` and both
     /// sections; for VCF text, the line. For comparing what files hold: a
-    /// copy re-encodes the values instead.
+    /// copy writes the values again, by the writer's rules.
     pub fn raw_bytes(&self) -> &[u8] {
         &self.bytes
     }
