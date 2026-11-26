@@ -51,8 +51,20 @@ pub(crate) enum Workers {
     Inline,
     /// On a rayon pool — the reading thread's (else the global one) when
     /// `pool` is `None` — with at most `n` batches in flight.
-    Threads { n: NonZeroU8, pool: Option<Arc<ThreadPool>> },
+    Threads { n: NonZeroU8, pool: Option<SharedPool> },
 }
+
+/// A caller's rayon pool, held by a reader or writer that runs jobs on it.
+///
+/// `ThreadPool` is not unwind-safe, and holding one would take
+/// `UnwindSafe` and `RefUnwindSafe` from every reader and writer configured
+/// with a pool; nothing of the pool that a panic could leave half-updated
+/// is read by them, so this asserts both.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedPool(pub(crate) Arc<ThreadPool>);
+
+impl std::panic::UnwindSafe for SharedPool {}
+impl std::panic::RefUnwindSafe for SharedPool {}
 
 impl<R: Read> BgzfStreamBuilder<R> {
     // r[impl bgzf.stream.current_pool]
@@ -72,7 +84,7 @@ impl<R: Read> BgzfStreamBuilder<R> {
     /// other work (rastair's pileup workers, say).
     #[must_use]
     pub fn threads_in(mut self, n: NonZeroU8, pool: impl Into<Arc<ThreadPool>>) -> Self {
-        self.workers = Workers::Threads { n, pool: Some(pool.into()) };
+        self.workers = Workers::Threads { n, pool: Some(SharedPool(pool.into())) };
         self
     }
 
@@ -183,7 +195,10 @@ impl Workers {
     pub(crate) fn count(n: usize, pool: Option<Arc<ThreadPool>>) -> Self {
         match std::num::NonZeroUsize::new(n) {
             None => Self::Inline,
-            Some(n) => Self::Threads { n: NonZeroU8::try_from(n).unwrap_or(NonZeroU8::MAX), pool },
+            Some(n) => Self::Threads {
+                n: NonZeroU8::try_from(n).unwrap_or(NonZeroU8::MAX),
+                pool: pool.map(SharedPool),
+            },
         }
     }
 
@@ -193,7 +208,7 @@ impl Workers {
         match self {
             Self::Inline => None,
             Self::Threads { n, pool } => Some((
-                pool.map_or(Pool::Current, Pool::Given),
+                pool.map_or(Pool::Current, |shared| Pool::Given(shared.0)),
                 std::num::NonZeroUsize::from(n).get(),
             )),
         }

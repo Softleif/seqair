@@ -14,7 +14,7 @@ use super::raw::{BcfRecord, Col, Fixed, RawRecord, Repr, TextCols, TextRecord, p
 use super::region::{Match, Region};
 use super::rlen::{RlenColumns, text_rlen};
 use super::site::{SiteParts, bcf_info_start};
-use crate::bam::bgzf::{BgzfError, BgzfStream, VirtualOffset, Workers};
+use crate::bam::bgzf::{BgzfError, BgzfStream, SharedPool, VirtualOffset, Workers};
 use crate::io::text_scan::find_byte;
 use crate::vcf::header::VcfHeader;
 use crate::vcf::record_encoder::ContigId;
@@ -71,7 +71,7 @@ impl<'f, F: Fields> ReaderBuilder<'f, F> {
     /// Decompress with up to `n` (at most 255) batches in flight on `pool`,
     /// so many readers can share a bounded set of threads.
     pub fn threads_in(mut self, n: NonZeroUsize, pool: impl Into<Arc<ThreadPool>>) -> Self {
-        self.workers = Workers::Threads { n: batches(n), pool: Some(pool.into()) };
+        self.workers = Workers::Threads { n: batches(n), pool: Some(SharedPool(pool.into())) };
         self
     }
 
