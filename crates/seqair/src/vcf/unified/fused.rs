@@ -704,8 +704,8 @@ fn ids(id: &str) -> Option<SmallVec<&str, 2>> {
 enum Field<'k> {
     /// Written as output field `out`, unless the caller's edits say otherwise.
     Kept { out: u32, name: &'k str, shape: Shape },
-    /// Left out of every copy; read, as `shape`.
-    Dropped { shape: Shape },
+    /// Left out of every copy; read, as `shape`, and logged of as `name`.
+    Dropped { name: &'k str, shape: Shape },
 }
 
 impl<'k> Field<'k> {
@@ -714,7 +714,7 @@ impl<'k> Field<'k> {
             Action::Copy { id, shape } => {
                 Some(Self::Kept { out: id.dict_idx(), name: id.name(), shape: *shape })
             }
-            Action::Drop { shape } => Some(Self::Dropped { shape: *shape }),
+            Action::Drop { name, shape } => Some(Self::Dropped { name, shape: *shape }),
             Action::ByName => None,
         }
     }
@@ -952,7 +952,9 @@ impl<'a> Walk<'a> {
                                     },
                                     value,
                                 ),
-                                None => each(Field::Dropped { shape: Shape::Str }, value),
+                                None => {
+                                    each(Field::Dropped { name: name()?, shape: Shape::Str }, value)
+                                }
                             },
                         }
                     };
@@ -1358,8 +1360,8 @@ fn text<'d, E: Splice<'d>>(
     walk.info(|field, value| {
         let (out, name, shape) = match field {
             Field::Kept { out, name, shape } => (out, name, shape),
-            Field::Dropped { shape } => {
-                let reads = Reads { file, name: "" };
+            Field::Dropped { name, shape } => {
+                let reads = Reads { file, name };
                 return text_value_of(unwritten, value, shape, b';', parsed, reads, refused);
             }
         };
@@ -1539,8 +1541,8 @@ fn binary<'d, E: Splice<'d>>(
     walk.info(|field, value| {
         let (out, name, shape) = match field {
             Field::Kept { out, name, shape } => (out, name, shape),
-            Field::Dropped { shape } => {
-                let reads = Reads { file, name: "" };
+            Field::Dropped { name, shape } => {
+                let reads = Reads { file, name };
                 return binary_value(unwritten, value, shape, parsed, reads, refused);
             }
         };
@@ -2805,6 +2807,39 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
             let got = copy_with(&map, raw, format, &[], false);
             assert!(got.written.is_ok(), "{:?}", got.written);
             assert_same(&got, &copy_with(&map, raw, format, &[], true), &format);
+        }
+    }
+
+    // r[verify vcf_values.text_numbers+2]
+    /// A VCF text integer in BCF's reserved band, in an INFO field the
+    /// output removed, is warned of with the field's name, as a reader
+    /// warns of it.
+    #[test]
+    fn a_reserved_integer_of_a_removed_field_is_warned_of_by_name() {
+        use crate::vcf::reader::rlen::tests::Warnings;
+        let header = HEADER.replace(
+            "##contig=",
+            "##INFO=<ID=XI,Number=1,Type=Integer,Description=\"x\">\n##contig=",
+        );
+        let text = format!(
+            "{header}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr1\t10\t.\tA\tG\t.\tPASS\tDP=1;XI=-2147483648\n"
+        );
+        for format in FORMATS {
+            // A new file: the warning is logged once per file.
+            let file = text_file(&text);
+            let mut b = file.header().to_builder();
+            b.remove_info("XI");
+            let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
+            let raw = &records(&file)[0];
+            let warnings = std::sync::Arc::new(Warnings::default());
+            let written = tracing::subscriber::with_default(warnings.clone(), || {
+                copy_with(&map, raw, format, &[], false).written
+            });
+            assert!(written.is_ok(), "{written:?}");
+            let warnings = warnings.0.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("field=\"XI\""), "{warnings:?}");
         }
     }
 
