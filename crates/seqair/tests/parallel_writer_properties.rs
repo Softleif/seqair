@@ -154,7 +154,7 @@ fn write_bam(
     (std::fs::read(file.path()).unwrap(), bai)
 }
 
-// r[verify bam_writer.multithreaded_compression]
+// r[verify bam_writer.multithreaded_compression+2]
 // r[verify bgzf.writer.parallel.identical_output]
 // r[verify bgzf.writer.parallel.index_offsets]
 #[hegel::test(test_cases = crate::pinned::cases(30))]
@@ -260,7 +260,7 @@ fn write_vcf(
     (data, csi)
 }
 
-// r[verify record_encoder.compression_threads]
+// r[verify record_encoder.compression_threads+2]
 // r[verify bgzf.writer.parallel.identical_output]
 // r[verify bgzf.writer.parallel.index_offsets]
 #[hegel::test(test_cases = crate::pinned::cases(30))]
@@ -335,7 +335,7 @@ fn compression_level_reaches_the_bgzf_stream() {
 }
 
 // r[verify record_encoder.compression_level]
-// r[verify record_encoder.compression_threads]
+// r[verify record_encoder.compression_threads+2]
 /// Plain VCF is not compressed; asking for a level or threads changes nothing.
 #[test]
 fn plain_vcf_ignores_compression_settings() {

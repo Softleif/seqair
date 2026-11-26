@@ -19,13 +19,13 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use super::bgzf::{BgzfError, VirtualOffset};
+use super::bgzf::{BgzfError, Pool, VirtualOffset, Workers};
 use crate::io::IndexBuilder;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::sync::{Mutex, mpsc};
 use tracing::warn;
 
 // r[impl bgzf.writer.compression_level]
@@ -357,13 +357,6 @@ impl<W: Write> Drop for BgzfWriter<W> {
 
 // ── Parallel compression ────────────────────────────────────────────────
 
-/// A block handed to a compression worker, with the buffer to compress it into.
-struct Job {
-    index: u64,
-    data: Vec<u8>,
-    block: Vec<u8>,
-}
-
 /// A worker's answer: both buffers come back so the writer can reuse them.
 struct Done {
     index: u64,
@@ -372,13 +365,34 @@ struct Done {
     len: Result<usize, BgzfError>,
 }
 
-// r[impl bgzf.writer.parallel]
+thread_local! {
+    /// Each pool thread's compressor and its level, kept between blocks.
+    static COMPRESSOR: RefCell<Option<(CompressionLevel, libdeflater::Compressor)>> =
+        const { RefCell::new(None) };
+}
+
+/// Compress `data` into `block` with this thread's compressor at `level`.
+fn compress_on_pool_thread(
+    level: CompressionLevel,
+    data: &[u8],
+    block: &mut [u8],
+) -> Result<usize, BgzfError> {
+    COMPRESSOR.with_borrow_mut(|kept| {
+        let compressor = match kept {
+            Some((at, compressor)) if *at == level => compressor,
+            _ => &mut kept.insert((level, libdeflater::Compressor::new(level.libdeflate()))).1,
+        };
+        compress_block(compressor, data, block)
+    })
+}
+
+// r[impl bgzf.writer.parallel+2]
 // r[impl bgzf.writer.parallel.identical_output]
-/// BGZF writer that compresses blocks on `threads` worker threads and writes
+/// BGZF writer that compresses blocks as jobs on a rayon pool and writes
 /// them to the inner stream in order, from the calling thread.
 ///
 /// Blocks are cut exactly where [`BgzfWriter`] cuts them — the cuts depend on
-/// uncompressed sizes only — and every worker compresses at the same level, so
+/// uncompressed sizes only — and every job compresses at the same level, so
 /// the output is byte-identical to the serial writer's.
 ///
 /// A block's file offset is only known once every block before it has been
@@ -390,14 +404,16 @@ struct Done {
 pub(crate) struct ParallelBgzfWriter<W: Write> {
     inner: Option<W>,
     buf: Vec<u8>,
-    // The channels and thread handles are wrapped in `AssertUnwindSafe` so the
-    // writers keep the auto traits they had before the pool existed; nothing a
-    // panic could leave half-updated lives in them.
-    jobs: AssertUnwindSafe<Option<mpsc::SyncSender<Job>>>,
+    level: CompressionLevel,
+    // The pool and the channel are wrapped in `AssertUnwindSafe` so the
+    // writers keep the auto traits they have without a pool; nothing a panic
+    // could leave half-updated lives in them.
+    pool: AssertUnwindSafe<Pool>,
+    /// Cloned into every job, which answers on it.
+    reply: AssertUnwindSafe<mpsc::Sender<Done>>,
     /// Behind a `Mutex` only so the writer stays `Sync`, as the serial one is;
     /// just the owning thread ever locks it.
     done: AssertUnwindSafe<Mutex<mpsc::Receiver<Done>>>,
-    workers: AssertUnwindSafe<Vec<thread::JoinHandle<()>>>,
     /// Compressed blocks that arrived before an earlier one; slot `i` holds
     /// block `next_write + i`.
     ready: VecDeque<Option<(Vec<u8>, usize)>>,
@@ -420,37 +436,22 @@ pub(crate) struct ParallelBgzfWriter<W: Write> {
 }
 
 impl<W: Write> ParallelBgzfWriter<W> {
-    /// Start `threads` (≥ 1) compression workers at `level`.
-    pub(crate) fn new(
-        inner: W,
-        level: CompressionLevel,
-        threads: usize,
-    ) -> Result<Self, BgzfError> {
-        let threads = threads.max(1);
-        let lvl = level.libdeflate();
-        let block_len = max_block_len(&mut libdeflater::Compressor::new(lvl));
-        // Enough blocks queued that no worker waits while the writer thread
-        // is busy writing, without holding more than a few MiB.
-        let max_in_flight = u64::try_from(threads.saturating_mul(4)).unwrap_or(u64::MAX);
-        let (job_tx, job_rx) = mpsc::sync_channel::<Job>(threads.saturating_mul(4));
-        let (done_tx, done_rx) = mpsc::channel::<Done>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        let mut workers = Vec::with_capacity(threads);
-        for i in 0..threads {
-            let jobs = Arc::clone(&job_rx);
-            let done = done_tx.clone();
-            let handle = thread::Builder::new()
-                .name(format!("seqair-bgzf-{i}"))
-                .spawn(move || compress_worker(lvl, &jobs, &done))
-                .map_err(|source| BgzfError::ThreadSpawn { source })?;
-            workers.push(handle);
-        }
-        Ok(Self {
+    /// Compress at `level` on `pool`, with up to a small multiple of
+    /// `threads` (≥ 1) blocks in flight. Starts nothing: the pool's threads
+    /// are its own.
+    pub(crate) fn new(inner: W, level: CompressionLevel, pool: Pool, threads: usize) -> Self {
+        let block_len = max_block_len(&mut libdeflater::Compressor::new(level.libdeflate()));
+        // Enough blocks queued that no job waits while the writer thread is
+        // busy writing, without holding more than a few MiB.
+        let max_in_flight = u64::try_from(threads.max(1).saturating_mul(4)).unwrap_or(u64::MAX);
+        let (reply, done) = mpsc::channel::<Done>();
+        Self {
             inner: Some(inner),
             buf: Vec::with_capacity(MAX_UNCOMPRESSED_SIZE),
-            jobs: AssertUnwindSafe(Some(job_tx)),
-            done: AssertUnwindSafe(Mutex::new(done_rx)),
-            workers: AssertUnwindSafe(workers),
+            level,
+            pool: AssertUnwindSafe(pool),
+            reply: AssertUnwindSafe(reply),
+            done: AssertUnwindSafe(Mutex::new(done)),
             ready: VecDeque::new(),
             next_submit: 0,
             next_write: 0,
@@ -461,7 +462,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
             written: 0,
             block_starts: Vec::new(),
             failed: false,
-        })
+        }
     }
 
     /// The position after the last byte written, as an index offset: the
@@ -504,7 +505,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
         }
     }
 
-    /// Hand the buffer to a worker, then write whatever has come back in order.
+    /// Hand the buffer to a job, then write whatever has come back in order.
     fn flush_block(&mut self) -> Result<(), BgzfError> {
         if self.buf.is_empty() {
             return Ok(());
@@ -515,10 +516,17 @@ impl<W: Write> ParallelBgzfWriter<W> {
         let fresh =
             self.spare_data.pop().unwrap_or_else(|| Vec::with_capacity(MAX_UNCOMPRESSED_SIZE));
         let data = std::mem::replace(&mut self.buf, fresh);
-        let block = self.spare_blocks.pop().unwrap_or_else(|| vec![0; self.block_len]);
-        let jobs = self.jobs.as_ref().ok_or(BgzfError::AlreadyFinished)?;
-        jobs.send(Job { index: self.next_submit, data, block })
-            .map_err(|_| BgzfError::CompressionWorkerLost)?;
+        let mut block = self.spare_blocks.pop().unwrap_or_else(|| vec![0; self.block_len]);
+        let (index, level, reply) = (self.next_submit, self.level, self.reply.clone());
+        self.pool.spawn(move || {
+            // A panic here must not leave the writer waiting for this block forever.
+            let len = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                compress_on_pool_thread(level, &data, &mut block)
+            }))
+            .unwrap_or(Err(BgzfError::CompressionWorkerLost));
+            // A failed send means the writer is gone; nobody wants the block.
+            if reply.send(Done { index, data, block, len }).is_err() {}
+        });
         self.next_submit = self.next_submit.saturating_add(1);
         self.pump(false)
     }
@@ -543,7 +551,8 @@ impl<W: Write> ParallelBgzfWriter<W> {
             let wait = if all { outstanding > 0 } else { outstanding >= self.max_in_flight };
             let rx = self.done.get_mut().map_err(|_| BgzfError::CompressionWorkerLost)?;
             let done = if wait {
-                rx.recv().map_err(|_| BgzfError::CompressionWorkerLost)?
+                // r[impl bgzf.writer.parallel+2]
+                self.pool.wait(rx).map_err(|_| BgzfError::CompressionWorkerLost)?
             } else {
                 match rx.try_recv() {
                     Ok(done) => done,
@@ -615,7 +624,6 @@ impl<W: Write> ParallelBgzfWriter<W> {
         let mut w = self.inner.take().ok_or(BgzfError::AlreadyFinished)?;
         w.write_all(&EOF_BLOCK).map_err(|source| BgzfError::WriteFailed { source })?;
         w.flush().map_err(|source| BgzfError::WriteFailed { source })?;
-        self.shutdown();
         Ok(w)
     }
 
@@ -624,19 +632,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
         if !self.buf.is_empty() || self.next_submit != 0 {
             return Err(BgzfError::AlreadyFinished);
         }
-        let inner = self.inner.take().ok_or(BgzfError::AlreadyFinished)?;
-        self.shutdown();
-        Ok(inner)
-    }
-
-    /// Close the job queue and wait for the workers to exit.
-    fn shutdown(&mut self) {
-        *self.jobs = None;
-        for worker in self.workers.drain(..) {
-            if worker.join().is_err() {
-                warn!("BGZF compression worker panicked");
-            }
-        }
+        self.inner.take().ok_or(BgzfError::AlreadyFinished)
     }
 }
 
@@ -648,30 +644,6 @@ impl<W: Write> Drop for ParallelBgzfWriter<W> {
             && let Err(e) = self.flush_block().and_then(|()| self.pump(true))
         {
             warn!("ParallelBgzfWriter::drop: failed to flush buffered blocks: {e}");
-        }
-        self.shutdown();
-    }
-}
-
-fn compress_worker(
-    level: libdeflater::CompressionLvl,
-    jobs: &Mutex<mpsc::Receiver<Job>>,
-    done: &mpsc::Sender<Done>,
-) {
-    let mut compressor = libdeflater::Compressor::new(level);
-    loop {
-        let job = match jobs.lock() {
-            Ok(rx) => rx.recv(),
-            Err(_) => return,
-        };
-        let Ok(Job { index, data, mut block }) = job else { return };
-        // A panic here must not leave the writer waiting for this block forever.
-        let len = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            compress_block(&mut compressor, &data, &mut block)
-        }))
-        .unwrap_or(Err(BgzfError::CompressionWorkerLost));
-        if done.send(Done { index, data, block, len }).is_err() {
-            return;
         }
     }
 }
@@ -688,31 +660,25 @@ pub(crate) enum BgzfSink<W: Write> {
 }
 
 impl<W: Write> BgzfSink<W> {
-    /// Serial for `threads == 0`, else a pool of `threads` workers.
-    pub(crate) fn new(
-        inner: W,
-        level: CompressionLevel,
-        threads: usize,
-    ) -> Result<Self, BgzfError> {
-        if threads == 0 {
-            Ok(Self::Serial(BgzfWriter::with_compression_level(inner, level)))
-        } else {
-            ParallelBgzfWriter::new(inner, level, threads).map(Self::Parallel)
+    /// Serial for [`Workers::Inline`], else on the pool `workers` names.
+    pub(crate) fn new(inner: W, level: CompressionLevel, workers: Workers) -> Self {
+        match workers.pool() {
+            None => Self::Serial(BgzfWriter::with_compression_level(inner, level)),
+            Some((pool, n)) => Self::Parallel(ParallelBgzfWriter::new(inner, level, pool, n)),
         }
     }
 
-    /// The same stream at `level` with `threads` workers, before anything is
-    /// written.
+    /// The same stream at `level` on `workers`, before anything is written.
     pub(crate) fn with_compression(
         self,
         level: CompressionLevel,
-        threads: usize,
+        workers: Workers,
     ) -> Result<Self, BgzfError> {
         let inner = match self {
             Self::Serial(w) => w.into_unwritten_inner()?,
             Self::Parallel(w) => w.into_unwritten_inner()?,
         };
-        Self::new(inner, level, threads)
+        Ok(Self::new(inner, level, workers))
     }
 
     #[expect(
@@ -1133,7 +1099,7 @@ mod tests {
         assert_eq!(CompressionLevel::default(), CompressionLevel::Level6);
     }
 
-    // r[verify bgzf.writer.parallel]
+    // r[verify bgzf.writer.parallel+2]
     // r[verify bgzf.writer.parallel.identical_output]
     // r[verify bgzf.writer.parallel.index_offsets]
     /// The parallel writer produces the serial writer's bytes, and every index
@@ -1150,7 +1116,7 @@ mod tests {
         ]));
 
         let mut serial = BgzfWriter::with_compression_level(Vec::new(), level);
-        let mut parallel = ParallelBgzfWriter::new(Vec::new(), level, threads).unwrap();
+        let mut parallel = ParallelBgzfWriter::new(Vec::new(), level, Pool::Current, threads);
         let mut expected = vec![serial.virtual_offset()];
         let mut logical = vec![parallel.index_offset()];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -1177,7 +1143,7 @@ mod tests {
         assert_eq!(parallel_bytes, serial_bytes, "parallel output is byte-identical");
     }
 
-    // r[verify bgzf.writer.parallel]
+    // r[verify bgzf.writer.parallel+2]
     /// Dropping the parallel writer without `finish` still writes every block.
     #[test]
     fn parallel_writer_drop_flushes() {
@@ -1190,7 +1156,7 @@ mod tests {
         let mut sink = Vec::new();
         {
             let mut parallel =
-                ParallelBgzfWriter::new(&mut sink, CompressionLevel::Level6, 3).unwrap();
+                ParallelBgzfWriter::new(&mut sink, CompressionLevel::Level6, Pool::Current, 3);
             parallel.write_all(&data).unwrap();
         }
         assert_eq!(sink, expected);
@@ -1208,14 +1174,14 @@ mod tests {
         }
     }
 
-    // r[verify bgzf.writer.parallel]
+    // r[verify bgzf.writer.parallel+2]
     /// A failed block stops the stream for good: later calls fail instead of
     /// waiting for a block that will never be written, and drop returns.
     #[test]
     fn parallel_writer_fails_fast_after_an_error() {
         let data = vec![7u8; 1_000_000];
         let mut parallel =
-            ParallelBgzfWriter::new(BrokenSink, CompressionLevel::Level6, 2).unwrap();
+            ParallelBgzfWriter::new(BrokenSink, CompressionLevel::Level6, Pool::Current, 2);
         let first = parallel.write_all(&data).and_then(|()| parallel.flush_block());
         let err = first.and_then(|()| parallel.pump(true));
         assert!(matches!(err, Err(BgzfError::WriteFailed { .. })), "{err:?}");

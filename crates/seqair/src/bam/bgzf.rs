@@ -8,7 +8,6 @@ use std::{
 use tracing::instrument;
 
 pub mod stream;
-#[cfg(feature = "cram")]
 pub(crate) use stream::Pool;
 pub(crate) use stream::Workers;
 pub use stream::{BgzfStream, BgzfStreamBuilder, EofMarker};
@@ -97,12 +96,13 @@ pub enum BgzfError {
     #[error("BgzfWriter already finished")]
     AlreadyFinished,
 
-    // r[impl bgzf.writer.parallel]
+    /// Kept for matches written against it: compression runs on rayon
+    /// pools, which seqair's writers never start, so none returns it.
     #[error("could not start a BGZF compression thread")]
     ThreadSpawn { source: std::io::Error },
 
-    // r[impl bgzf.writer.parallel]
-    #[error("a BGZF compression worker stopped before finishing its block")]
+    // r[impl bgzf.writer.parallel+2]
+    #[error("a BGZF compression job ended before finishing its block")]
     CompressionWorkerLost,
 
     // Last, so no earlier variant's discriminant moves.
