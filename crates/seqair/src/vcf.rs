@@ -193,8 +193,8 @@ pub(crate) mod writer;
 
 pub use alleles::Alleles;
 pub use error::{
-    AllelesError, FieldMapError, KeyError, KeyKind, MetaLineError, RecordIdProblem, ReservedMarker,
-    VcfEncodeError, VcfError, VcfHeaderError,
+    AllelesError, AtRecord, FieldMapError, KeyError, KeyKind, MetaLineError, RecordIdProblem,
+    ReservedMarker, VcfEncodeError, VcfError, VcfHeaderError,
 };
 pub use passthrough::FieldMap;
 // The builder's `Samples` phase stays at `header::Samples`: `vcf::Samples` is

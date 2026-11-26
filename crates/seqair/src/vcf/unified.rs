@@ -109,6 +109,14 @@ mod phase {
             Ok(())
         }
 
+        /// What an encode's error becomes: a copy names its record.
+        fn located(_: &RecordEncoder<'_, Self>, error: VcfError) -> VcfError
+        where
+            Self: Sized,
+        {
+            error
+        }
+
         /// Whether the record takes FORMAT field `id`: a state whose record
         /// holds fields besides the encoded ones counts them too.
         fn format_room(enc: &mut RecordEncoder<'_, Self>, id: &FieldId) -> Result<(), VcfError>
@@ -139,6 +147,11 @@ mod phase {
         /// The stored record's GT ploidies, unless the caller removed GT.
         fn ploidies(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
             super::fused::stored_ploidies(enc)
+        }
+
+        // r[impl vcf_passthrough.error_position]
+        fn located(enc: &RecordEncoder<'_, Self>, error: VcfError) -> VcfError {
+            enc.located(error)
         }
 
         /// The stored FORMAT fields the edits keep count with the encoded.
@@ -1730,12 +1743,24 @@ fn nth_colon_field(buf: &[u8], n: usize) -> (usize, usize) {
 
 // ── Filtered: InfoEncoder ──────────────────────────────────────────────
 
+/// Trait methods that run the inherent `put_*` of the same arguments,
+/// their errors handed to the record state's
+/// [`located`](phase::Hooks::located).
+macro_rules! located {
+    ($($name:ident => $put:ident($($arg:ident: $ty:ty),*);)*) => {$(
+        fn $name(&mut self, $($arg: $ty),*) -> Result<(), VcfError> {
+            let result = self.$put($($arg),*);
+            result.map_err(|e| S::located(self, e))
+        }
+    )*};
+}
+
 // r[impl record_encoder.info_encoder+2]
 // r[impl record_encoder.bcf_encoding]
 // r[impl record_encoder.vcf_encoding]
-impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
+impl<S: InfoPhase> RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_int(&mut self, id: &FieldId, value: i32) -> Result<(), VcfError> {
+    fn put_info_int(&mut self, id: &FieldId, value: i32) -> Result<(), VcfError> {
         self.begin_field(id)?;
         reject_reserved_ints(id.name(), [value])?;
         // r[impl record_encoder.rlen]
@@ -1766,7 +1791,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_float(&mut self, id: &FieldId, value: f32) -> Result<(), VcfError> {
+    fn put_info_float(&mut self, id: &FieldId, value: f32) -> Result<(), VcfError> {
         self.begin_field(id)?;
         reject_reserved_floats(id.name(), [value])?;
         match &mut self.inner {
@@ -1793,7 +1818,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_ints(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
+    fn put_info_ints(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_ints(id.name(), values.iter().copied())?;
@@ -1827,7 +1852,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_floats(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
+    fn put_info_floats(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_floats(id.name(), values.iter().copied())?;
@@ -1856,7 +1881,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         }
         Ok(())
     }
-    fn info_flag(&mut self, id: &FieldId) -> Result<(), VcfError> {
+    fn put_info_flag(&mut self, id: &FieldId) -> Result<(), VcfError> {
         self.begin_field(id)?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -1875,11 +1900,11 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         }
         Ok(())
     }
-    fn info_string(&mut self, id: &FieldId, value: &str) -> Result<(), VcfError> {
+    fn put_info_string(&mut self, id: &FieldId, value: &str) -> Result<(), VcfError> {
         self.info_str(id, value.as_bytes(), Escape::Percent)
     }
     // r[impl record_encoder.string_list]
-    fn info_strings(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
+    fn put_info_strings(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         let mut joined = Vec::new();
@@ -1892,7 +1917,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         self.info_str(id, if values.is_empty() { b"." } else { &joined }, Escape::Encoded)
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_int_opts(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
+    fn put_info_int_opts(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_ints(id.name(), values.iter().filter_map(|v| *v))?;
@@ -1920,7 +1945,11 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
     // r[impl vcf_passthrough.opt_arrays]
     // r[impl record_encoder.reserved_rejection+2]
-    fn info_float_opts(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError> {
+    fn put_info_float_opts(
+        &mut self,
+        id: &FieldId,
+        values: &[Option<f32>],
+    ) -> Result<(), VcfError> {
         self.begin_field(id)?;
         id.check_count(self.n_allele_count(), None, values.len())?;
         reject_reserved_floats(id.name(), values.iter().filter_map(|v| *v))?;
@@ -1943,6 +1972,21 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.info_state_queries]
+}
+
+// r[impl vcf_passthrough.error_position]
+impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
+    located! {
+        info_int => put_info_int(id: &FieldId, value: i32);
+        info_float => put_info_float(id: &FieldId, value: f32);
+        info_ints => put_info_ints(id: &FieldId, values: &[i32]);
+        info_floats => put_info_floats(id: &FieldId, values: &[f32]);
+        info_flag => put_info_flag(id: &FieldId);
+        info_string => put_info_string(id: &FieldId, value: &str);
+        info_strings => put_info_strings(id: &FieldId, values: &[&str]);
+        info_int_opts => put_info_int_opts(id: &FieldId, values: &[Option<i32>]);
+        info_float_opts => put_info_float_opts(id: &FieldId, values: &[Option<f32>]);
+    }
     fn n_allele(&self) -> usize {
         match &self.inner {
             EncoderInner::Bcf(e) => e.n_allele as usize,
@@ -2101,9 +2145,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
 // return `SampleCountMismatch` for the same condition; the `debug_assert`s catch
 // direct (untyped) trait calls that bypass that check.
 #[allow(clippy::indexing_slicing, reason = "i < values.len() == n_samples() == sample_bufs.len()")]
-impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
+impl<S: FormatPhase> RecordEncoder<'_, S> {
     // r[impl record_encoder.mixed_ploidy]
-    fn format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError> {
+    fn put_format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(gts.len(), self.n_samples(), "one GT per sample");
@@ -2136,7 +2180,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
+    fn put_format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
@@ -2174,7 +2218,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_float(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
+    fn put_format_float(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
@@ -2209,7 +2253,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.format_scalar_opt]
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_int_opt(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
+    fn put_format_int_opt(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
@@ -2253,7 +2297,11 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.format_scalar_opt]
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_float_opt(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError> {
+    fn put_format_float_opt(
+        &mut self,
+        id: &FieldId,
+        values: &[Option<f32>],
+    ) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
@@ -2289,7 +2337,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError> {
+    fn put_format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
@@ -2328,7 +2376,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError> {
+    fn put_format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError> {
         self.begin_field(id)?;
         S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
@@ -2360,7 +2408,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         Ok(())
     }
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_float_opts(
+    fn put_format_float_opts(
         &mut self,
         id: &FieldId,
         per_sample: &[&[Option<f32>]],
@@ -2398,7 +2446,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     }
     // r[impl vcf_passthrough.opt_arrays]
     // r[impl record_encoder.reserved_rejection+2]
-    fn format_int_opts(
+    fn put_format_int_opts(
         &mut self,
         id: &FieldId,
         per_sample: &[&[Option<i32>]],
@@ -2439,10 +2487,26 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         }
         Ok(())
     }
-    fn format_string(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
+    fn put_format_string(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
         self.format_str(id, values, Escape::Percent)
     }
     // r[impl record_encoder.format_state_queries]
+}
+
+// r[impl vcf_passthrough.error_position]
+impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
+    located! {
+        format_gt => put_format_gt(id: &FieldId, gts: &[Genotype]);
+        format_int => put_format_int(id: &FieldId, values: &[i32]);
+        format_float => put_format_float(id: &FieldId, values: &[f32]);
+        format_int_opt => put_format_int_opt(id: &FieldId, values: &[Option<i32>]);
+        format_float_opt => put_format_float_opt(id: &FieldId, values: &[Option<f32>]);
+        format_ints => put_format_ints(id: &FieldId, per_sample: &[&[i32]]);
+        format_floats => put_format_floats(id: &FieldId, per_sample: &[&[f32]]);
+        format_float_opts => put_format_float_opts(id: &FieldId, per_sample: &[&[Option<f32>]]);
+        format_int_opts => put_format_int_opts(id: &FieldId, per_sample: &[&[Option<i32>]]);
+        format_string => put_format_string(id: &FieldId, values: &[&str]);
+    }
     fn n_allele(&self) -> usize {
         match &self.inner {
             EncoderInner::Bcf(e) => e.n_allele as usize,
@@ -2560,7 +2624,8 @@ impl RecordEncoder<'_, Edit> {
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
     /// stored record's INFO keys fail to be read with.
     pub fn remove_info<V>(&mut self, key: &InfoKey<V>) -> Result<bool, VcfError> {
-        self.remove_info_id(&key.0)
+        let removed = self.remove_info_id(&key.0);
+        removed.map_err(|e| self.located(e))
     }
 
     pub(crate) fn remove_info_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
@@ -2588,7 +2653,8 @@ impl RecordEncoder<'_, Edit> {
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
     /// stored record's FORMAT keys fail to be read with.
     pub fn remove_format<V>(&mut self, key: &FormatKey<V>) -> Result<bool, VcfError> {
-        self.remove_format_id(&key.0)
+        let removed = self.remove_format_id(&key.0);
+        removed.map_err(|e| self.located(e))
     }
 
     pub(crate) fn remove_format_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
@@ -2614,7 +2680,18 @@ impl RecordEncoder<'_, Edit> {
     /// malformed value is [`VcfError::Read`]. Nothing of a failed record is
     /// written, and the writer takes the next one.
     pub fn emit(mut self) -> Result<(), VcfError> {
-        fused::transfer(&mut self)
+        let written = fused::transfer(&mut self);
+        written.map_err(|e| self.located(e))
+    }
+
+    // r[impl vcf_passthrough.error_position]
+    /// `error`, naming the record this copies.
+    #[cold]
+    fn located(&self, error: VcfError) -> VcfError {
+        match &self.record.pending.record {
+            Some(kept) => error.at_record(|| kept.place()),
+            None => error,
+        }
     }
 
     /// The allele count of a stored record, for the encoder's state queries.

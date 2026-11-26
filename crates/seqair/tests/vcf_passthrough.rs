@@ -332,7 +332,10 @@ fn a_record_at_the_telomere_is_refused() {
     let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
     let map = FieldMap::new(&file, file.header()).unwrap();
     let err = copy_with(&file, &map, OutputFormat::Vcf, |_, _| {}).unwrap_err();
-    assert!(matches!(&err, VcfError::TelomereRecord { contig } if contig == "chr1"), "{err:?}");
+    assert!(
+        matches!(err.without_record(), VcfError::TelomereRecord { contig } if contig == "chr1"),
+        "{err:?}"
+    );
 }
 
 // r[verify vcf_header.lineage+2]
@@ -572,7 +575,7 @@ fn undeclared_keys_fail_are_dropped_or_declared() {
     let map = FieldMap::new(&file, file.header()).unwrap();
     let err = copy_with(&file, &map, OutputFormat::Vcf, |_, _| {}).unwrap_err();
     assert!(
-        matches!(&err, VcfError::UndeclaredField { kind: KeyKind::Filter, name } if name == "foo"),
+        matches!(err.without_record(), VcfError::UndeclaredField { kind: KeyKind::Filter, name } if name == "foo"),
         "{err:?}"
     );
 
@@ -603,7 +606,7 @@ fn undeclared_keys_fail_are_dropped_or_declared() {
     let map = FieldMap::new(&file, &b.build().unwrap()).unwrap().drop_undeclared();
     let err = copy_with(&file, &map, OutputFormat::Vcf, |_, _| {}).unwrap_err();
     assert!(
-        matches!(&err, VcfError::FieldMap(FieldMapError::Incompatible { name, .. }) if name == "TRID"),
+        matches!(err.without_record(), VcfError::FieldMap(FieldMapError::Incompatible { name, .. }) if name == "TRID"),
         "{err:?}"
     );
 }
@@ -634,7 +637,7 @@ fn a_record_failing_only_dropped_filters_is_refused() {
         }
         let err = copy(&file, &b.build().unwrap()).unwrap_err();
         assert!(
-            matches!(&err, VcfError::UndeclaredField { kind: KeyKind::Filter, name: n } if n == name),
+            matches!(err.without_record(), VcfError::UndeclaredField { kind: KeyKind::Filter, name: n } if n == name),
             "{err:?}"
         );
     };
@@ -841,8 +844,8 @@ fn removing_gt_checks_number_g_against_the_new_ploidy() {
     let file = VcfFile::from_bytes(text.as_bytes().to_vec(), None).unwrap();
     let gt: FormatGt = file.header().format_key("GT").unwrap();
     let pl: seqair::vcf::FormatInts = file.header().format_key("PL").unwrap();
-    let count = |e: VcfError| match e {
-        VcfError::CountMismatch { expected, found, .. } => (expected, found),
+    let count = |e: VcfError| match e.without_record() {
+        &VcfError::CountMismatch { expected, found, .. } => (expected, found),
         e => panic!("{e:?}"),
     };
     let map = FieldMap::new(&file, file.header()).unwrap();
@@ -981,7 +984,10 @@ fn a_raw_record_on_an_undeclared_contig_is_refused() {
     let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
     let map = FieldMap::new(&file, file.header()).unwrap();
     let err = copied::<Raw>(&file, &map, OutputFormat::Bcf).unwrap_err();
-    assert!(matches!(&err, VcfError::UndeclaredContig { name } if name == "chrX"), "{err:?}");
+    assert!(
+        matches!(err.without_record(), VcfError::UndeclaredContig { name } if name == "chrX"),
+        "{err:?}"
+    );
     let full = copied::<FullRecord>(&file, &map, OutputFormat::Bcf).unwrap_err();
     assert_eq!(err.to_string(), full.to_string());
 }

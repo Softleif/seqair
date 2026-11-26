@@ -139,13 +139,23 @@ impl<W: Write> Writer<W, Ready> {
         }
     }
 
-    /// Write the records `job` copied, in order, as their `emit`s would
-    /// have. A garbled chunk names the contig of the record it lost track
-    /// of, or with none to name, `batch`'s: where its batch starts.
-    fn append(&mut self, job: &mut Job, batch: &ContigId) -> Result<(), VcfError> {
+    /// Write the records `job` copied of `records`, in order, as their
+    /// `emit`s would have. A garbled chunk names the contig of the record
+    /// it lost track of, or with none to name, `batch`'s: where its batch
+    /// starts.
+    fn append<R: Copied>(
+        &mut self,
+        job: &mut Job,
+        records: &[R],
+        batch: &ContigId,
+    ) -> Result<(), VcfError> {
         match job.inner.output().replay(&mut self.inner.output().out()) {
             Ok(()) => Ok(()),
-            Err(Replay::Write(e)) => Err(e),
+            // r[impl vcf_passthrough.error_position]
+            Err(Replay::Write(record, e)) => Err(match records.get(record) {
+                Some(record) => e.at_record(|| record.parts().1.place()),
+                None => e,
+            }),
             Err(Replay::Garbled(tid)) => {
                 let header = self.record.implicit.output();
                 let named = tid.and_then(|tid| {
@@ -202,7 +212,7 @@ impl<W: Write, R: Copied> CopyAll<W, R> {
     }
 
     // r[impl vcf_passthrough.copy_all]
-    // r[impl vcf_passthrough.copy_all.failure]
+    // r[impl vcf_passthrough.copy_all.failure+2]
     /// Copy every record, handing each copy to `each` with the record's
     /// components and a state from `init`: [`Keep::Yes`] writes it, with
     /// the edits `each` made, [`Keep::No`] leaves it out. Then finish the
@@ -218,7 +228,9 @@ impl<W: Write, R: Copied> CopyAll<W, R> {
     /// # Errors
     /// The first error in record order: reading, what
     /// [`copy_record`](Writer::copy_record) and `emit` fail with, what
-    /// `each` returns, writing. The records before it are written and none
+    /// `each` returns, writing. An error about a record names it, as
+    /// `copy_record`'s do, and so does every error `each` returns
+    /// ([`VcfError::record_at`]). The records before it are written and none
     /// after; the writer is dropped unfinished, so the output has no BGZF
     /// EOF marker and no index. A panic in `each` reaches the caller once
     /// the jobs in flight have ended, the records before it written (as far
@@ -268,7 +280,9 @@ where
         let (decided, raw) = record.parts();
         let mut edit = writer.copy_record(raw)?;
         let state = state.get_or_insert_with(init);
-        if each(state, decided, &mut edit)? == Keep::Yes {
+        // r[impl vcf_passthrough.error_position]
+        let keep = each(state, decided, &mut edit).map_err(|e| e.naming(|| raw.place()))?;
+        if keep == Keep::Yes {
             edit.emit()?;
         }
     }
@@ -289,10 +303,14 @@ impl<S> Worker<S> {
         E: Fn(&mut S, &R::Decided, &mut RecordEdit<'_>) -> Result<Keep, VcfError>,
     {
         self.job.inner.output().clear();
-        for record in records {
+        for (i, record) in records.iter().enumerate() {
             let (decided, raw) = record.parts();
+            self.job.inner.output().current = i;
             let mut edit = self.job.encoding().copy_record_with(map, raw)?;
-            if each(&mut self.state, decided, &mut edit)? == Keep::Yes {
+            // r[impl vcf_passthrough.error_position]
+            let keep =
+                each(&mut self.state, decided, &mut edit).map_err(|e| e.naming(|| raw.place()))?;
+            if keep == Keep::Yes {
                 edit.emit()?;
             }
         }
@@ -336,7 +354,7 @@ struct Threaded<'c, I, E> {
 
 impl<'c, I, E> Threaded<'c, I, E> {
     // r[impl vcf_passthrough.copy_all.threads]
-    // r[impl vcf_passthrough.copy_all.failure]
+    // r[impl vcf_passthrough.copy_all.failure+2]
     /// Read batches and hand them to jobs, and write the copies back in
     /// order, until the reader ends or something fails.
     fn run<'s, W, R, S>(
@@ -408,7 +426,7 @@ impl<'c, I, E> Threaded<'c, I, E> {
                 // panicked outside `catch_unwind`, which the scope raises.
                 resume_unwind(Box::new("a copy_all job ended without its records"));
             };
-            let appended = writer.append(&mut worker.job, &contig);
+            let appended = writer.append(&mut worker.job, batch.as_slice(), &contig);
             if appended.is_err() || result.is_err() || panic.is_some() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
@@ -463,9 +481,11 @@ fn read_batch<R: Copied>(
     (n, Input::More)
 }
 
-/// A record a job copied: its length in the chunk and its span.
+/// A record a job copied: its index in the batch, its length in the chunk
+/// and its span.
 #[derive(Debug, Clone, Copy)]
 struct Placed {
+    record: usize,
     len: usize,
     tid: u32,
     beg: u64,
@@ -477,6 +497,8 @@ struct Placed {
 pub(crate) struct Chunk {
     bytes: Vec<u8>,
     records: Vec<Placed>,
+    /// The index in the batch of the record being copied.
+    current: usize,
 }
 
 impl RecordOut for Chunk {
@@ -492,7 +514,7 @@ impl Chunk {
             self.bytes.extend_from_slice(part);
         }
         let len = self.bytes.len().saturating_sub(start);
-        self.records.push(Placed { len, tid, beg, end });
+        self.records.push(Placed { record: self.current, len, tid, beg, end });
     }
 
     fn clear(&mut self) {
@@ -505,9 +527,9 @@ impl Chunk {
     /// over, are a bug in seqair; a record cut short is not written.
     fn replay(&self, out: &mut Out<'_>) -> Result<(), Replay> {
         let mut rest = self.bytes.as_slice();
-        for &Placed { len, tid, beg, end } in &self.records {
-            let (record, after) = rest.split_at_checked(len).ok_or(Replay::Garbled(Some(tid)))?;
-            out.record(&[record], tid, beg, end).map_err(Replay::Write)?;
+        for &Placed { record, len, tid, beg, end } in &self.records {
+            let (bytes, after) = rest.split_at_checked(len).ok_or(Replay::Garbled(Some(tid)))?;
+            out.record(&[bytes], tid, beg, end).map_err(|e| Replay::Write(record, e))?;
             rest = after;
         }
         if rest.is_empty() {
@@ -521,7 +543,8 @@ impl Chunk {
 /// Why a chunk was not written whole.
 #[derive(Debug)]
 enum Replay {
-    Write(VcfError),
+    /// Writing the record of this index in the batch failed.
+    Write(usize, VcfError),
     /// A bug in seqair: the chunk's bytes and records disagree, after the
     /// record of this contig tid, if any.
     Garbled(Option<u32>),
@@ -534,8 +557,9 @@ mod tests {
     use crate::vcf::encoder::Out;
 
     fn replayed(bytes: &[u8], lens: &[usize]) -> (Result<(), Replay>, Vec<u8>) {
-        let records = lens.iter().map(|&len| Placed { len, tid: 7, beg: 0, end: 1 }).collect();
-        let chunk = Chunk { bytes: bytes.to_vec(), records };
+        let records =
+            lens.iter().map(|&len| Placed { record: 0, len, tid: 7, beg: 0, end: 1 }).collect();
+        let chunk = Chunk { bytes: bytes.to_vec(), records, current: 0 };
         let mut out = Vec::new();
         let result = chunk.replay(&mut Out::Plain(&mut out));
         (result, out)

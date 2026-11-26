@@ -643,6 +643,11 @@ impl<W: Write> Writer<W, Ready> {
     /// count reads the GT values. Each fails
     /// with what it cannot read; one that succeeds says nothing of the
     /// rest of the record, which `emit` may still refuse.
+    ///
+    /// Every error about the record (all but those about the map, the
+    /// writer and the output's I/O) names it, wrapped in
+    /// [`VcfError::AtRecord`]: [`VcfError::record_at`] says where it is,
+    /// and [`VcfError::without_record`] is the error to match on.
     pub fn copy_record_with(
         &mut self,
         map: &FieldMap,
@@ -723,9 +728,11 @@ impl<'a, O: RecordOut> Encoding<'a, O> {
             }
             StoredBytes::Text { .. } => located.pos == Some(-1),
         };
-        let contig = map.contig(contig)?;
+        // r[impl vcf_passthrough.error_position]
+        let named = |e: VcfError| e.at_record(|| at.place(file));
+        let contig = map.contig(contig).map_err(named)?;
         if telomere {
-            return Err(VcfError::TelomereRecord { contig: contig.name().clone() });
+            return Err(named(VcfError::TelomereRecord { contig: contig.name().clone() }));
         }
         let n_allele = super::unified::stored_allele_count(&located);
         edit.expect_alleles(n_allele);

@@ -2,7 +2,7 @@
 //! (`r[vcf_passthrough.raw]`), and [`CopySource`], what a
 //! [`Writer`](crate::vcf::Writer) copies from.
 
-use super::error::{RecordAt, RecordError, VcfReadError};
+use super::error::{RecordAt, RecordError, RecordPlace, VcfReadError};
 use super::fields::{Fields, PlanContext, PlanError, Sections};
 use super::file::FileShared;
 use super::full::FullRecord;
@@ -144,6 +144,11 @@ impl Kept {
         self.at = at;
     }
 
+    /// Where the record was read, for an error of copying it.
+    pub(crate) fn place(&self) -> RecordPlace {
+        self.at.place(&self.file)
+    }
+
     /// The text line's columns, found once.
     fn find_cols(&mut self) -> Result<(), RecordError> {
         if !self.located {
@@ -223,6 +228,11 @@ impl Raw {
 
     pub(crate) fn at(&self) -> RecordAt {
         self.kept.at
+    }
+
+    /// Where the record was read, for an error of copying it.
+    pub(crate) fn place(&self) -> RecordPlace {
+        self.kept.place()
     }
 
     /// The record's contig, start and end.

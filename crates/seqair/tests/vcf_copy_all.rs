@@ -269,7 +269,7 @@ fn copy_all_from_a_pool_thread_does_not_deadlock() {
     }
 }
 
-// r[verify vcf_passthrough.copy_all.failure]
+// r[verify vcf_passthrough.copy_all.failure+2]
 /// An error `each` returns for one record ends the copy with that error,
 /// the records before it written as the loop that stops there writes them
 /// (what the dropped writer leaves, the same bytes), whatever the threads.
@@ -297,9 +297,13 @@ fn an_error_ends_the_copy_where_the_loop_ends() {
         Threads::Given(n(8), Arc::clone(&pools()[0])),
     ];
     for format in FORMATS {
-        let expected = sequential(&file, format, &Threads::Inline, failing);
-        assert!(expected.end.is_err());
+        let mut expected = sequential(&file, format, &Threads::Inline, failing);
         assert!(!expected.bytes.is_empty(), "the records before it are written");
+        // r[verify vcf_passthrough.error_position]
+        // `copy_all` names the record `each` failed on; the loop above is
+        // the caller's own, which names nothing.
+        let (chrom, pos) = (fail_at.contig().name(), fail_at.start());
+        expected.end = Err(format!("{chrom}:{pos}: {}", expected.end.unwrap_err()));
         for copying in &threads {
             for compressing in [&Threads::Inline, copying] {
                 let got = parallel(&file, format, compressing, copying, Some(300), failing);
@@ -309,7 +313,7 @@ fn an_error_ends_the_copy_where_the_loop_ends() {
     }
 }
 
-// r[verify vcf_passthrough.copy_all.failure]
+// r[verify vcf_passthrough.copy_all.failure+2]
 /// A read error part-way through the input ends the copy as it ends the
 /// loop: the records read before it written, and its error returned.
 #[test]
@@ -344,7 +348,7 @@ fn panicked(copy: impl FnOnce(&mut Vec<u8>)) -> (Vec<u8>, String) {
     (bytes, message)
 }
 
-// r[verify vcf_passthrough.copy_all.failure]
+// r[verify vcf_passthrough.copy_all.failure+2]
 /// A panic in `each` at one record reaches the caller of `run` without
 /// hanging it, the records before it written as the loop that panics there
 /// writes them, compressing inline or on threads (whose writer is dropped
@@ -403,7 +407,7 @@ fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
     }
 }
 
-// r[verify vcf_passthrough.copy_all.failure]
+// r[verify vcf_passthrough.copy_all.failure+2]
 /// A panic in `init` reaches the caller of `run` without hanging it, and
 /// leaves the header only: every state is made before a batch is written.
 #[test]

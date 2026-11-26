@@ -1741,7 +1741,9 @@ mod tests {
     use super::{Edit, RecordEncoder, VcfError};
     use super::{Escape, reserved_float};
     use crate::vcf::reader::bcf_value::{TypedValue, read_typed_int};
-    use crate::vcf::record_encoder::{FieldId, FormatEncoder, InfoEncoder, InfoInt};
+    use crate::vcf::record_encoder::{
+        FieldId, Flag, FormatEncoder, FormatKey, InfoEncoder, InfoInt, InfoKey,
+    };
     use crate::vcf::unified::Reencoded;
     use crate::vcf::{
         Alleles, Any, FieldMap, FullRecord, Genotype, OutputFormat, Pos1, Raw, VcfFile, VcfHeader,
@@ -1749,6 +1751,7 @@ mod tests {
     };
     use hegel::prelude::*;
     use seqair_types::Base;
+    use std::marker::PhantomData;
 
     #[allow(
         clippy::unwrap_used,
@@ -1883,10 +1886,10 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
 
     impl Edited for RecordEncoder<'_, Edit> {
         fn drop_info(&mut self, id: &FieldId) -> Result<bool, VcfError> {
-            self.remove_info_id(id)
+            self.remove_info(&InfoKey::<Flag>(id.clone(), PhantomData))
         }
         fn drop_format(&mut self, id: &FieldId) -> Result<bool, VcfError> {
-            self.remove_format_id(id)
+            self.remove_format(&FormatKey::<Flag>(id.clone(), PhantomData))
         }
         fn format_strings(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError> {
             self.format_string(id, values)
@@ -2009,8 +2012,17 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
                 let n_allele = edit(&mut copy);
                 step.emit.then(|| copy.emit().map(|()| n_allele))
             };
-            let ops = results.into_iter().map(|r| r.map_err(|e| e.to_string())).collect();
-            done.push(Done { ops, emitted: emitted.map(|r| r.map_err(|e| e.to_string())) });
+            // r[verify vcf_passthrough.error_position]
+            // Every error of the transfer names the record; the oracle's
+            // did not, so the two are compared past it.
+            let text = |e: VcfError| {
+                if !oracle {
+                    assert_eq!(e.record_at(), Some(&step.raw.place()), "{e}");
+                }
+                e.without_record().to_string()
+            };
+            let ops = results.into_iter().map(|r| r.map_err(text)).collect();
+            done.push(Done { ops, emitted: emitted.map(|r| r.map_err(text)) });
         }
         let mut index = Vec::new();
         if let Some(coordinates) = writer.finish().unwrap().1 {
