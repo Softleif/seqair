@@ -1877,7 +1877,7 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
 
     /// Apply `op` with the keys of `header`; whether a removal found its
     /// field. An edit of a field `header` does not declare is none.
-    fn apply<E: Edited>(copy: &mut E, header: &VcfHeader, op: &Op) -> Result<bool, VcfError> {
+    fn apply(copy: &mut dyn Edited, header: &VcfHeader, op: &Op) -> Result<bool, VcfError> {
         let (info, format) = match op {
             Op::InfoInts(name, _)
             | Op::InfoFloats(name, _)
@@ -1924,6 +1924,89 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         written: Result<(usize, Vec<u8>, Vec<u8>), String>,
     }
 
+    /// One record copied through a writer: its edits, and whether the
+    /// copy is emitted or dropped.
+    struct Step<'r> {
+        raw: &'r Raw,
+        ops: &'r [Op],
+        emit: bool,
+    }
+
+    /// What became of one record of several: each edit's result, and the
+    /// allele count reported before `emit` or `emit`'s error; `None` for a
+    /// copy dropped. A copy `copy_record` refuses is an error either way.
+    #[derive(Debug, PartialEq)]
+    struct Done {
+        ops: Vec<Result<bool, String>>,
+        emitted: Option<Result<usize, String>>,
+    }
+
+    /// Copy every step's record through `map` into one writer of `format`;
+    /// `oracle`: by encoding each whole and editing that, as before the
+    /// transfer. What became of each, and the file and index written after
+    /// the header.
+    fn copy_steps(
+        map: &FieldMap,
+        steps: &[Step<'_>],
+        format: OutputFormat,
+        oracle: bool,
+    ) -> (Vec<Done>, Vec<u8>, Vec<u8>) {
+        let header = map.output();
+        let mut out = Vec::new();
+        let mut writer = Writer::new(&mut out, format).write_header(header).unwrap();
+        let mut done = Vec::new();
+        for step in steps {
+            let mut results = Vec::new();
+            let mut edit = |copy: &mut dyn EditedCopy| {
+                results.extend(step.ops.iter().map(|op| apply(copy.edited(), header, op)));
+                copy.n_allele()
+            };
+            // What `copy_record` refuses before it reads a field, it refuses
+            // before the oracle reads one too.
+            let refused = writer.copy_record_with(map, step.raw).err();
+            let emitted = if let Some(refused) = refused {
+                Some(Err(refused))
+            } else if oracle {
+                match crate::vcf::passthrough::oracle::copy(&mut writer, map, step.raw) {
+                    Err(error) => Some(Err(error)),
+                    Ok(mut copy) => {
+                        let n_allele = edit(&mut copy);
+                        step.emit.then(|| copy.emit().map(|()| n_allele))
+                    }
+                }
+            } else {
+                let mut copy = writer.copy_record_with(map, step.raw).unwrap();
+                let n_allele = edit(&mut copy);
+                step.emit.then(|| copy.emit().map(|()| n_allele))
+            };
+            let ops = results.into_iter().map(|r| r.map_err(|e| e.to_string())).collect();
+            done.push(Done { ops, emitted: emitted.map(|r| r.map_err(|e| e.to_string())) });
+        }
+        let mut index = Vec::new();
+        if let Some(coordinates) = writer.finish().unwrap().1 {
+            coordinates.write(&mut index).unwrap();
+        }
+        (done, out, index)
+    }
+
+    /// A copy the steps edit, whichever way it was made.
+    trait EditedCopy {
+        fn edited(&mut self) -> &mut dyn Edited;
+        fn n_allele(&self) -> usize;
+    }
+
+    impl<S> EditedCopy for RecordEncoder<'_, S>
+    where
+        Self: Edited,
+    {
+        fn edited(&mut self) -> &mut dyn Edited {
+            self
+        }
+        fn n_allele(&self) -> usize {
+            InfoEncoder::n_allele(self)
+        }
+    }
+
     /// Copy `raw` through `map` into `format` with `ops`; `oracle`: by
     /// encoding it whole and editing that, as before the transfer.
     fn copy_with(
@@ -1933,36 +2016,10 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         ops: &[Op],
         oracle: bool,
     ) -> Outcome {
-        let header = map.output();
-        let mut out = Vec::new();
-        let mut writer = Writer::new(&mut out, format).write_header(header).unwrap();
-        let mut results = Vec::new();
-        // What `copy_record` refuses before it reads a field, it refuses
-        // before the oracle reads one too.
-        let refused = writer.copy_record_with(map, raw).err();
-        let emitted = if let Some(refused) = refused {
-            Err(refused)
-        } else if oracle {
-            crate::vcf::passthrough::oracle::copy(&mut writer, map, raw).and_then(|mut copy| {
-                results.extend(ops.iter().map(|op| apply(&mut copy, header, op)));
-                let n_allele = InfoEncoder::n_allele(&copy);
-                copy.emit().map(|()| n_allele)
-            })
-        } else {
-            writer.copy_record_with(map, raw).and_then(|mut copy| {
-                results.extend(ops.iter().map(|op| apply(&mut copy, header, op)));
-                let n_allele = InfoEncoder::n_allele(&copy);
-                copy.emit().map(|()| n_allele)
-            })
-        };
-        let mut index = Vec::new();
-        if let Some(coordinates) = writer.finish().unwrap().1 {
-            coordinates.write(&mut index).unwrap();
-        }
-        Outcome {
-            ops: results.into_iter().map(|r| r.map_err(|e| e.to_string())).collect(),
-            written: emitted.map(|n_allele| (n_allele, out, index)).map_err(|e| e.to_string()),
-        }
+        let (mut done, out, index) =
+            copy_steps(map, &[Step { raw, ops, emit: true }], format, oracle);
+        let done = done.pop().unwrap();
+        Outcome { ops: done.ops, written: done.emitted.unwrap().map(|n| (n, out, index)) }
     }
 
     /// Hold the transfer's outcome to the oracle's. The oracle reads the
@@ -2149,21 +2206,71 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
         names
     }
 
+    /// [`edited_text`]'s header with INFO NEW before DP and FORMAT NF
+    /// before DP, for an output that declares fields the input does not:
+    /// every field after them takes another dictionary index.
+    fn added_header() -> VcfFile {
+        let text = edited_text();
+        let (header, _) = split_header(&text);
+        text_file(
+            &header
+                .replace(
+                    "##INFO=<ID=DP,",
+                    "##INFO=<ID=NEW,Number=1,Type=Integer,Description=\"n\">\n##INFO=<ID=DP,",
+                )
+                .replace(
+                    "##FORMAT=<ID=DP,",
+                    "##FORMAT=<ID=NF,Number=.,Type=Float,Description=\"n\">\n##FORMAT=<ID=DP,",
+                ),
+        )
+    }
+
+    /// Hold what became of each record of the transfer's copy to the
+    /// oracle's, and the files they wrote. The oracle reads a whole record
+    /// before the first edit and fails there; the transfer reads it when it
+    /// writes, so for a record the oracle cannot encode only an emitted
+    /// copy's error has to be the same.
+    #[track_caller]
+    fn assert_same_steps(
+        steps: &[Step<'_>],
+        got: &(Vec<Done>, Vec<u8>, Vec<u8>),
+        oracle: &(Vec<Done>, Vec<u8>, Vec<u8>),
+        context: &dyn std::fmt::Debug,
+    ) {
+        for ((step, got), oracle) in steps.iter().zip(&got.0).zip(&oracle.0) {
+            if oracle.ops.is_empty() && matches!(oracle.emitted, Some(Err(_))) {
+                if step.emit {
+                    assert_eq!(got.emitted, oracle.emitted, "{context:?}");
+                }
+            } else {
+                assert_eq!(got, oracle, "{context:?}");
+            }
+        }
+        assert_eq!((&got.1, &got.2), (&oracle.1, &oracle.2), "{context:?}");
+    }
+
     // r[verify vcf_passthrough.edit+4]
     // r[verify vcf_passthrough.edit.remove+2]
+    // r[verify vcf_passthrough.edit.emit]
     // r[verify vcf_passthrough.transfer+3]
     /// Any sequence of edits (encode, encode again, remove, remove and
     /// encode again, a new genotype, fields counted by `A`, `R` and `G`,
-    /// the fields a record's length depends on) of a stored record, VCF
-    /// text or BCF, under a map that keeps every field or one that drops
-    /// some, gives what the same edits of the record encoded whole gave:
-    /// every edit's result, the record's bytes in every format, and its
-    /// index entry.
+    /// the fields a record's length depends on) of stored records, VCF
+    /// text or BCF, copied in turn through one writer, some dropped
+    /// without `emit`, under a map that keeps every field, one that drops
+    /// some, or one to an output that declares fields the input does not,
+    /// gives what the same edits of the records encoded whole gave: every
+    /// edit's result, the records' bytes in every format, and the index.
     #[hegel::test(test_cases = crate::pinned::cases(400))]
     fn edits_of_a_stored_record_are_edits_of_the_encoded_one(tc: TestCase) {
         let text = edited_text();
         let file = if tc.draw(gs::booleans()) { text_file(&text) } else { bcf_of(&text) };
-        let mut b = file.header().to_builder();
+        let added = added_header();
+        let mut b = if tc.draw(gs::booleans()) {
+            added.header().to_builder()
+        } else {
+            file.header().to_builder()
+        };
         if tc.draw(gs::booleans()) {
             b.remove_filter("q10");
             b.remove_info("AF");
@@ -2173,13 +2280,36 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
         }
         let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
         let records = records(&file);
-        let raw = &records[tc.draw(gs::integers::<usize>().max_value(records.len() - 1))];
-        let ops = ops(&tc, 3, &edited_names());
+        let mut names = edited_names();
+        names.info_ints.push("NEW");
+        names.format_floats.push("NF");
+        // Records in file order, which an index takes, and at least one.
+        let chosen: Vec<&Raw> = records.iter().filter(|_| tc.draw(gs::booleans())).collect();
+        let chosen = if chosen.is_empty() {
+            vec![&records[tc.draw(gs::integers::<usize>().max_value(records.len() - 1))]]
+        } else {
+            chosen
+        };
+        let edits: Vec<(Vec<Op>, bool)> = chosen
+            .iter()
+            .map(|_| (ops(&tc, 3, &names), tc.draw(gs::integers::<u8>().max_value(3)) > 0))
+            .collect();
+        let steps: Vec<Step<'_>> = chosen
+            .iter()
+            .zip(&edits)
+            .map(|(raw, (ops, emit))| Step { raw, ops, emit: *emit })
+            .collect();
         for format in FORMATS {
-            assert_same(
-                &copy_with(&map, raw, format, &ops, false),
-                &copy_with(&map, raw, format, &ops, true),
-                &(format, raw.raw_bytes().escape_ascii().to_string(), &ops),
+            let context = || {
+                let records: Vec<String> =
+                    steps.iter().map(|s| s.raw.raw_bytes().escape_ascii().to_string()).collect();
+                (format, records, &edits)
+            };
+            assert_same_steps(
+                &steps,
+                &copy_steps(&map, &steps, format, false),
+                &copy_steps(&map, &steps, format, true),
+                &context(),
             );
         }
     }
