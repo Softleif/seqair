@@ -1263,7 +1263,7 @@ fn opening_reads_no_block_past_the_header() {
     assert!(whole.reader::<Locus>().open().unwrap().next_record().unwrap().is_some());
 }
 
-// r[verify vcf_reader.formats]
+// r[verify vcf_reader.formats+2]
 #[test]
 fn formats_are_detected_and_refused_by_content() {
     let gzip = {
@@ -1412,7 +1412,7 @@ fn text_error(lines: &[&str]) -> (u64, Option<seqair::io::VirtualOffset>, Record
     }
 }
 
-// r[verify vcf_reader.formats]
+// r[verify vcf_reader.formats+2]
 // r[verify vcf_fields.site+2]
 // r[verify vcf_values.access+2]
 /// The fixed columns, INFO and FORMAT of hand-written lines: IDs, symbolic

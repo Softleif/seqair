@@ -502,7 +502,7 @@ impl<R: Read> BgzfStream<R> {
         Ok(())
     }
 
-    // r[impl bgzf.stream.virtual_offset]
+    // r[impl bgzf.stream.virtual_offset+2]
     /// The virtual offset of the next byte [`Self::fill`] returns, once it has
     /// returned bytes of the current batch: `None` before the first fill, after
     /// an error, and where the offset within a block would not fit 16 bits.
@@ -627,6 +627,9 @@ impl<R: Read> BgzfStream<R> {
             let mut blocks = Vec::with_capacity(size);
             let mut starts = Vec::with_capacity(size.saturating_add(1));
             let mut output = 0usize;
+            // Where the last data block ends: the batch's end is named by the
+            // frame there, even an empty one (the EOF marker) read after it.
+            let mut data_end = self.consumed;
             let mut tail = None;
             while blocks.len() < size {
                 let input = self.consumed;
@@ -637,6 +640,7 @@ impl<R: Read> BgzfStream<R> {
                         output = output.saturating_add(block.isize());
                         blocks.push(block);
                         last_was_empty = false;
+                        data_end = self.consumed;
                     }
                     Ok(Frame::Empty) => last_was_empty = true,
                     Ok(Frame::EndOfInput) => {
@@ -657,7 +661,8 @@ impl<R: Read> BgzfStream<R> {
                 self.input = Input::Open { last_was_empty };
             }
             if !blocks.is_empty() {
-                starts.push(BlockStart { input: self.consumed, output });
+                // r[impl bgzf.stream.virtual_offset+2]
+                starts.push(BlockStart { input: data_end, output });
                 let batch = self.dispatch(compressed, blocks);
                 self.pending.push_back(Queued { batch, starts });
             }

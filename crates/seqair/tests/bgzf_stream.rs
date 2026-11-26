@@ -628,7 +628,7 @@ fn with_threads<R: std::io::Read>(
     }
 }
 
-// r[verify bgzf.stream.virtual_offset]
+// r[verify bgzf.stream.virtual_offset+2]
 /// At any point of a stream, `virtual_offset()` is where the seekable reader,
 /// seeked there, reads the rest of the stream from: an independent decoding
 /// of the same offsets, whatever the block layout and thread count.
