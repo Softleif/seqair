@@ -210,7 +210,25 @@ impl FieldTracker {
 }
 
 impl FieldTracker {
-    // r[impl vcf_passthrough.edit.remove]
+    /// The fields written, in first-write order: each one's id and its
+    /// bytes' range in the buffer of `buf_len` bytes they were written to.
+    pub(crate) fn fields(
+        &self,
+        buf_len: usize,
+    ) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> + '_ {
+        let ends = self.entries.iter().skip(1).map(|e| e.1).chain([buf_len]);
+        self.entries.iter().zip(ends).map(|(&(id, start), end)| (id, start..end))
+    }
+
+    /// The range of field `dict_idx`'s bytes, if it was written.
+    pub(crate) fn range(&self, dict_idx: u32, buf_len: usize) -> Option<std::ops::Range<usize>> {
+        if !self.contains(dict_idx) {
+            return None;
+        }
+        self.fields(buf_len).find(|(id, _)| *id == dict_idx).map(|(_, range)| range)
+    }
+
+    // r[impl vcf_passthrough.edit.remove+2]
     /// Remove field `dict_idx` from `buf`, keeping the others in place;
     /// `false` if it was not written. `skip_sep`: VCF text, where every field
     /// but the first starts with `;`, so removing the first takes the next
@@ -224,12 +242,13 @@ impl FieldTracker {
         let next_sep = usize::from(skip_sep && idx == 0 && self.entries.len() > 1);
         let end = end.saturating_add(next_sep).min(buf.len());
         buf.drain(start..end);
-        self.adjust_after(idx, end.saturating_sub(start), 0);
         self.entries.remove(idx);
-        if next_sep == 1
-            && let Some(first) = self.entries.first_mut()
-        {
-            first.1 = start;
+        // Every later field moves up by what was removed. The one that is
+        // first now lost its `;` with it and starts where the removed one
+        // did: with nothing before the fields, one byte before its `;` was.
+        let removed = end.saturating_sub(start);
+        for entry in self.entries.iter_mut().skip(idx) {
+            entry.1 = entry.1.saturating_sub(removed).max(start);
         }
         true
     }
@@ -256,7 +275,7 @@ pub struct BcfRecordEncoder<'a> {
     pub(crate) rlen: i32,
     /// Where REF starts in `shared_buf`: the ID column is `24..alleles_start`.
     pub(crate) alleles_start: usize,
-    /// A passthrough edit (`r[vcf_passthrough.edit+3]`): replacing a field
+    /// A passthrough edit (`r[vcf_passthrough.edit+4]`): replacing a field
     /// is the point, so a duplicate is not warned of.
     pub(crate) editing: bool,
     // Dedup trackers (borrowed from WriterInner for cross-record reuse)
@@ -470,7 +489,49 @@ impl Alleles {
 mod tests {
     use super::*;
     use crate::vcf::alleles::Alleles;
+    use hegel::prelude::*;
     use seqair_types::Base;
+
+    // r[verify vcf_passthrough.edit.remove+2]
+    /// Text fields written `;`-joined after any prefix, also none (the
+    /// fields an edit of a copy encodes start their buffer), and removed in
+    /// any order: after each removal the tracker's ranges are where the
+    /// fields left are, the first without a `;`.
+    #[hegel::test]
+    fn removed_text_fields_leave_the_others_where_the_tracker_says(tc: TestCase) {
+        let prefix = tc.draw(gs::sampled_from(vec!["", "x", "chr1\t10\t"]));
+        let n = tc.draw(gs::integers::<u32>().min_value(1).max_value(6));
+        let mut buf = prefix.as_bytes().to_vec();
+        let mut tracker = FieldTracker::default();
+        let field = |id: u32| format!("K{id}={}", "v".repeat(id as usize % 3));
+        for id in 0..n {
+            let start = buf.len();
+            if id > 0 {
+                buf.push(b';');
+            }
+            buf.extend_from_slice(field(id).as_bytes());
+            assert!(tracker.commit(&mut buf, id, start, true));
+        }
+        let mut left: Vec<u32> = (0..n).collect();
+        while !left.is_empty() {
+            let id = left
+                .remove(tc.draw(gs::integers::<usize>().max_value(left.len().saturating_sub(1))));
+            assert!(tracker.remove(&mut buf, id, true));
+            assert!(!tracker.remove(&mut buf, id, true));
+            let expected: Vec<String> = left.iter().map(|&id| field(id)).collect();
+            assert_eq!(buf, format!("{prefix}{}", expected.join(";")).into_bytes());
+            let fields: Vec<(u32, String)> = tracker
+                .fields(buf.len())
+                .map(|(id, range)| (id, String::from_utf8(buf[range].to_vec()).unwrap()))
+                .collect();
+            let expected: Vec<(u32, String)> = left
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, format!("{}{}", if i > 0 { ";" } else { "" }, field(id))))
+                .collect();
+            assert_eq!(fields, expected);
+        }
+    }
 
     /// Create encoder with in-memory buffers for testing (no BGZF).
     fn test_encoder<'a>(
