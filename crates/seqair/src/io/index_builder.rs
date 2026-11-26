@@ -216,6 +216,27 @@ impl IndexBuilder {
         Self::new(n_refs, 14, 5, header_end_offset)
     }
 
+    // r[impl index_builder.sort_validation]
+    // r[impl index_builder.range_check]
+    /// Whether [`push`](Self::push) takes a record at `tid:beg-end`: a
+    /// writer asks before it writes the record, so one the index refuses
+    /// is not written either.
+    pub(crate) fn check(&self, tid: u32, beg: u64, end: u64) -> Result<(), IndexError> {
+        if self.n_no_coor > 0 {
+            return Err(IndexError::PlacedAfterUnplaced { tid });
+        }
+        let max = maxpos(self.min_shift, self.depth);
+        if beg > max || end > max {
+            return Err(IndexError::BeyondIndexRange { tid, beg, end, max });
+        }
+        if let Some(last_tid) = self.last_tid
+            && (tid < last_tid || (tid == last_tid && beg < self.last_coor))
+        {
+            return Err(IndexError::UnsortedInput { tid, pos: beg });
+        }
+        Ok(())
+    }
+
     // r[impl index_builder.single_pass]
     // r[impl index_builder.sort_validation]
     // r[impl index_builder.binning]
@@ -234,21 +255,13 @@ impl IndexBuilder {
         end: u64,
         offset: VirtualOffset,
     ) -> Result<(), IndexError> {
-        if self.n_no_coor > 0 {
-            return Err(IndexError::PlacedAfterUnplaced { tid });
-        }
-        // r[impl index_builder.range_check]
-        let max = maxpos(self.min_shift, self.depth);
-        if beg > max || end > max {
-            return Err(IndexError::BeyondIndexRange { tid, beg, end, max });
-        }
-        // Validate sort order
-        if let Some(last_tid) = self.last_tid
-            && (tid < last_tid || (tid == last_tid && beg < self.last_coor))
-        {
-            return Err(IndexError::UnsortedInput { tid, pos: beg });
-        }
+        self.check(tid, beg, end)?;
+        self.push_checked(tid, beg, end, offset);
+        Ok(())
+    }
 
+    /// [`push`](Self::push) of a record [`check`](Self::check) took.
+    pub(crate) fn push_checked(&mut self, tid: u32, beg: u64, end: u64, offset: VirtualOffset) {
         let bin = reg2bin(beg, end, self.min_shift, self.depth);
 
         if self.last_tid != Some(tid) {
@@ -301,8 +314,6 @@ impl IndexBuilder {
         self.last_tid = Some(tid);
         self.last_coor = beg;
         self.last_off = offset;
-
-        Ok(())
     }
 
     /// Register a placed-unmapped record (flag 0x4 set, `ref_id` >= 0).

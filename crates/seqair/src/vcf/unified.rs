@@ -2010,7 +2010,7 @@ impl<'a> RecordEncoder<'a, Filtered> {
         self.open_samples();
         self.into_state()
     }
-    // r[impl record_encoder.emit]
+    // r[impl record_encoder.emit+2]
     // r[impl record_encoder.emit_no_samples]
     pub fn emit(mut self) -> Result<(), VcfError> {
         emit_inner(&mut self.inner, self.record)
@@ -2528,7 +2528,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
 }
 
 impl<'a> RecordEncoder<'a, WithSamples> {
-    // r[impl record_encoder.emit]
+    // r[impl record_encoder.emit+2]
     pub fn emit(mut self) -> Result<(), VcfError> {
         emit_inner(&mut self.inner, self.record)
     }
