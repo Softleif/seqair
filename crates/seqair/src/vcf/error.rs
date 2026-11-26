@@ -373,13 +373,6 @@ pub enum VcfError {
     #[error("a record on {contig} was not copied, and no reason was found (a bug in seqair)")]
     NotTransferred { contig: SmolStr },
 
-    // r[impl vcf_passthrough.copy_all.failure]
-    /// A [`CopyAll`](crate::vcf::CopyAll) job ended without handing back
-    /// its batch. Only a panic ends one so, and the panic reaches the caller
-    /// instead of this.
-    #[error("a copy_all job ended without handing back its records")]
-    CopyJobLost,
-
     // r[impl vcf_passthrough.undeclared+2]
     #[error("{kind} {name} is declared by neither the input nor the output header")]
     UndeclaredField { kind: KeyKind, name: SmolStr },
