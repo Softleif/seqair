@@ -369,7 +369,7 @@ pub enum VcfError {
 
     // r[impl vcf_passthrough.transfer+3]
     /// A bug in seqair: the copy refused a record its checks find nothing
-    /// wrong with.
+    /// wrong with, or a `copy_all` job handed back its copies garbled.
     #[error("a record on {contig} was not copied, and no reason was found (a bug in seqair)")]
     NotTransferred { contig: SmolStr },
 

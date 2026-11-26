@@ -15,6 +15,7 @@ use crate::vcf::passthrough::FieldMap;
 use crate::vcf::reader::{Fields, Raw, Reader};
 use crate::vcf::{CoordinateIndex, VcfError};
 use rayon_core::ThreadPool;
+use seqair_types::SmolStr;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -139,7 +140,12 @@ impl<W: Write> Writer<W, Ready> {
 
     /// Write the records `job` copied, in order, as their `emit`s would have.
     fn append(&mut self, job: &mut Job) -> Result<(), VcfError> {
-        job.inner.output().replay(&mut self.inner.output().out())
+        let header = self.record.implicit.output();
+        let contig = |tid: u32| {
+            let name = header.and_then(|h| h.contig_map().name(usize::try_from(tid).ok()?));
+            SmolStr::from(name.unwrap_or_default())
+        };
+        job.inner.output().replay(&mut self.inner.output().out(), &contig)
     }
 }
 
@@ -193,10 +199,11 @@ impl<W: Write, R: Copied> CopyAll<W, R> {
     /// writer, as [`Writer::finish`].
     ///
     /// `init` runs on the calling thread, once per batch in flight (at most
-    /// a few times the threads asked for), and each state is reused for
-    /// the batches after: it sees the records of one batch at a time, in
-    /// order, and holds scratch, never what one record decides for another
-    /// (that needs the loop over `copy_record`).
+    /// a few times the threads asked for), all while the first batches are
+    /// queued, before any is written; each state is reused for the batches
+    /// after: it sees the records of one batch at a time, in order, and
+    /// holds scratch, never what one record decides for another (that needs
+    /// the loop over `copy_record`).
     ///
     /// # Errors
     /// The first error in record order: reading, what
@@ -204,8 +211,9 @@ impl<W: Write, R: Copied> CopyAll<W, R> {
     /// `each` returns, writing. The records before it are written and none
     /// after; the writer is dropped unfinished, so the output has no BGZF
     /// EOF marker and no index. A panic in `each` reaches the caller once
-    /// the jobs in flight have ended, the records before it written; one in
-    /// `init`, the batches before it.
+    /// the jobs in flight have ended, the records before it written (as far
+    /// as writing them succeeds: a failure to is dropped for the panic); one
+    /// in `init` leaves the header only.
     pub fn run<S, I, E>(self, init: I, each: E) -> Result<(W, Option<CoordinateIndex>), VcfError>
     where
         S: Send,
@@ -393,10 +401,12 @@ impl<'c, I, E> Threaded<'c, I, E> {
             if appended.is_err() || result.is_err() || panic.is_some() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
-            appended?;
+            // A panic reaches the caller even where writing the records
+            // before it failed: that error is dropped.
             if let Some(panic) = panic {
                 resume_unwind(panic);
             }
+            appended?;
             result?;
             spare_batches.push(batch);
             spare_workers.push(worker);
@@ -479,18 +489,22 @@ impl Chunk {
         self.records.clear();
     }
 
-    /// Write every record to `out`, in order.
-    fn replay(&self, out: &mut Out<'_>) -> Result<(), VcfError> {
+    /// Write every record to `out`, in order. `push` placed every byte the
+    /// chunk holds in a record, so a record past the end, or bytes left
+    /// over, are a bug in seqair, named by the contig `contig` names; a
+    /// record cut short is not written.
+    fn replay(&self, out: &mut Out<'_>, contig: &dyn Fn(u32) -> SmolStr) -> Result<(), VcfError> {
+        let garbled = |tid| VcfError::NotTransferred { contig: contig(tid) };
         let mut rest = self.bytes.as_slice();
         for &Placed { len, tid, beg, end } in &self.records {
-            // `push` placed every record it holds; short is a bug in seqair,
-            // and a record cut short is not written.
-            let Some((record, after)) = rest.split_at_checked(len) else {
-                return Err(VcfError::Io(std::io::ErrorKind::InvalidData.into()));
-            };
+            let (record, after) = rest.split_at_checked(len).ok_or_else(|| garbled(tid))?;
             out.record(&[record], tid, beg, end)?;
             rest = after;
         }
-        Ok(())
+        match self.records.last() {
+            Some(last) if !rest.is_empty() => Err(garbled(last.tid)),
+            None if !rest.is_empty() => Err(garbled(0)),
+            _ => Ok(()),
+        }
     }
 }
