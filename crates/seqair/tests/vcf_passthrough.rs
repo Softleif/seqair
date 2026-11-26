@@ -1190,13 +1190,14 @@ fn copies_are_the_bytes_seqair_0_11_wrote() {
 /// for the edits: replacing, appending, removing, removing and encoding
 /// again, GT with a `Number=G` field, END, fields only the output header
 /// declares, copies dropped between records, a record of 255 FORMAT
-/// fields). As in [`copies_are_the_bytes_seqair_0_11_wrote`], the
+/// fields, a VCF line of 256 that is never written, whatever an edit
+/// removes). As in [`copies_are_the_bytes_seqair_0_11_wrote`], the
 /// compressed digests hold the deflate implementation still too.
 #[test]
 fn edited_copies_are_the_bytes_seqair_0_11_wrote() {
     // Log and file of VCF text; file, CSI and TBI of BGZF VCF; log, file
     // and CSI of BCF. The same from VCF text and from BCF.
-    let pinned: [(&str, [u64; 8]); 9] = [
+    let pinned: [(&str, [u64; 8]); 10] = [
         (
             "replace",
             [
@@ -1314,12 +1315,25 @@ fn edited_copies_are_the_bytes_seqair_0_11_wrote() {
                 0x3fcf_2570_01f1_fad4,
             ],
         ),
+        (
+            "256 FORMAT fields",
+            [
+                0x3295_271d_1e5a_3056,
+                0x8267_0ee8_aff3_23f6,
+                0xceaa_77ff_1d23_1f29,
+                0xfbde_94a3_7888_0a0e,
+                0x4974_82ba_0efd_e688,
+                0x3295_271d_1e5a_3056,
+                0xd562_1928_69b3_642d,
+                0x4c5c_7da3_def5_5bde,
+            ],
+        ),
     ];
     let scenarios = edit_pins::scenarios();
     assert_eq!(scenarios.len(), pinned.len());
     for (scenario, (name, expected)) in scenarios.iter().zip(pinned) {
         assert_eq!(scenario.name, name);
-        for bcf in [false, true] {
+        for bcf in [false, true].into_iter().filter(|&bcf| !bcf || scenario.from_bcf) {
             assert_eq!(edit_pins::run(scenario, bcf), expected, "{name}, from BCF: {bcf}");
         }
     }
