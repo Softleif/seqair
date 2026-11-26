@@ -218,7 +218,7 @@ impl FormatPhase for Reencoded {}
 /// # }
 /// ```
 pub struct Writer<W: Write, S = Unstarted> {
-    inner: WriterInner<W>,
+    inner: WriterInner<Output<W>>,
     /// Contig names in rid order, captured from the header. Empty for plain
     /// VCF; used to label the coordinate index returned by [`Writer::finish`].
     contig_names: Vec<SmolStr>,
@@ -433,7 +433,7 @@ const PLAIN_OUTPUT_BUFFER: usize = 128 * 1024;
 /// Plain VCF's buffered sink. Dropped without [`into_inner`](Self::into_inner),
 /// it flushes and logs a failure — `BufWriter`'s own drop would discard the
 /// error, and with it up to a buffer's worth of records, without a word.
-struct PlainOutput<W: Write>(Option<std::io::BufWriter<W>>);
+pub(crate) struct PlainOutput<W: Write>(Option<std::io::BufWriter<W>>);
 
 impl<W: Write> PlainOutput<W> {
     fn new(inner: W) -> Self {
@@ -488,34 +488,31 @@ impl<W: Write> Drop for PlainOutput<W> {
 
 /// Where a writer's records go.
 #[expect(clippy::large_enum_variant, reason = "one per writer, never moved per record")]
-enum Output<W: Write> {
+pub(crate) enum Output<W: Write> {
     Plain(PlainOutput<W>),
-    Bgzf {
-        bgzf: BgzfSink<W>,
-        index: Option<IndexBuilder>,
-    },
-    /// A `copy_all` job's writer: the records it copies, kept for the
-    /// writer that runs the copy to write in order. `inner` is never written.
-    Chunk {
-        chunk: Chunk,
-        inner: W,
-    },
+    Bgzf { bgzf: BgzfSink<W>, index: Option<IndexBuilder> },
 }
 
-impl<W: Write> Output<W> {
+/// What a writer's encoders write their records to: a [`Writer`]'s
+/// output, or the [`Chunk`] a `copy_all` job writes into.
+pub(crate) trait RecordOut {
+    fn out(&mut self) -> Out<'_>;
+}
+
+impl<W: Write> RecordOut for Output<W> {
     fn out(&mut self) -> Out<'_> {
         match self {
             Self::Plain(output) => Out::Plain(output),
             Self::Bgzf { bgzf, index } => Out::Bgzf { bgzf, index: index.as_mut() },
-            Self::Chunk { chunk, .. } => Out::Chunk(chunk),
         }
     }
 }
 
-enum WriterInner<W: Write> {
+/// A format's record buffers, and where its records go.
+pub(crate) enum WriterInner<O> {
     /// VCF text, plain or BGZF-compressed.
     Vcf {
-        output: Output<W>,
+        output: O,
         buf: Vec<u8>,
         fmt_keys: Vec<SmolStr>,
         sample_bufs: Vec<Vec<u8>>,
@@ -524,7 +521,7 @@ enum WriterInner<W: Write> {
         fmt_seen: FieldSet,
     },
     Bcf {
-        output: Output<W>,
+        output: O,
         shared_buf: Vec<u8>,
         indiv_buf: Vec<u8>,
         n_samples: u32,
@@ -533,8 +530,8 @@ enum WriterInner<W: Write> {
     },
 }
 
-impl<W: Write> WriterInner<W> {
-    fn vcf(output: Output<W>, n_samples: u32) -> Self {
+impl<O: RecordOut> WriterInner<O> {
+    fn vcf(output: O, n_samples: u32) -> Self {
         Self::Vcf {
             output,
             buf: Vec::with_capacity(4096),
@@ -546,7 +543,7 @@ impl<W: Write> WriterInner<W> {
         }
     }
 
-    fn bcf(output: Output<W>, n_samples: u32) -> Self {
+    fn bcf(output: O, n_samples: u32) -> Self {
         Self::Bcf {
             output,
             shared_buf: Vec::with_capacity(4096),
@@ -557,7 +554,15 @@ impl<W: Write> WriterInner<W> {
         }
     }
 
-    fn output(&mut self) -> &mut Output<W> {
+    /// The same format's buffers, empty, writing to `output`.
+    fn like<P: RecordOut>(&self, output: P) -> WriterInner<P> {
+        match self {
+            Self::Vcf { n_samples, .. } => WriterInner::vcf(output, *n_samples),
+            Self::Bcf { n_samples, .. } => WriterInner::bcf(output, *n_samples),
+        }
+    }
+
+    fn output(&mut self) -> &mut O {
         match self {
             Self::Vcf { output, .. } | Self::Bcf { output, .. } => output,
         }
@@ -750,7 +755,7 @@ impl<W: Write> Writer<W> {
         let n_refs = header.contig_map().len();
         // Only compressed output is indexed; plain VCF needs no contig names.
         let contig_names: Vec<SmolStr> = match writer.inner.output() {
-            Output::Plain(_) | Output::Chunk { .. } => Vec::new(),
+            Output::Plain(_) => Vec::new(),
             // A hole names no contig and no record can use its rid; the index
             // needs a name per rid, so it gets an empty one.
             Output::Bgzf { .. } => (0..n_refs)
@@ -801,8 +806,6 @@ impl<W: Write> Writer<W> {
                     IndexKind::Tbi => IndexBuilder::tbi(n_refs, bgzf.index_offset()),
                 });
             }
-            // A job's writer starts `Ready` (`Writer::detached`).
-            Output::Chunk { .. } => {}
         }
 
         Ok(Writer {
@@ -818,6 +821,38 @@ impl<W: Write> Writer<W> {
             },
             _state: PhantomData,
         })
+    }
+}
+
+/// What copies are encoded with: a format's buffers and output, the
+/// record's state, and the written header's id. A [`Writer`]'s, or a
+/// `copy_all` job's.
+pub(crate) struct Encoding<'a, O> {
+    pub(crate) inner: &'a mut WriterInner<O>,
+    pub(crate) record: &'a mut RecordState,
+    pub(crate) header: Option<HeaderId>,
+}
+
+impl<'a, O: RecordOut> Encoding<'a, O> {
+    // r[impl vcf_passthrough.edit.lazy+3]
+    /// An edit of a copy, the record it copies stored in `pending`;
+    /// `header` is the written one.
+    pub(crate) fn edit(self, header: HeaderId) -> RecordEdit<'a> {
+        self.editing(header)
+    }
+
+    /// An encoder in a state whose replacements are not warned of, with no
+    /// record begun.
+    fn editing<S>(self, header: HeaderId) -> RecordEncoder<'a, S> {
+        let mut inner = self.inner.encoder();
+        match &mut inner {
+            EncoderInner::Bcf(e) => e.editing = true,
+            EncoderInner::Vcf(v) => v.editing = true,
+        }
+        self.record.ploidies.clear();
+        self.record.rlen.clear_fields();
+        self.record.pending.edited = false;
+        RecordEncoder { inner, header, record: self.record, _state: PhantomData }
     }
 }
 
@@ -851,31 +886,15 @@ impl<W: Write> Writer<W, Ready> {
         })
     }
 
-    // r[impl vcf_passthrough.edit.lazy+3]
-    /// An edit of a copy, the record it copies stored in `pending`;
-    /// `header` is the written one.
-    pub(crate) fn edit(&mut self, header: HeaderId) -> RecordEdit<'_> {
-        self.editing(header)
-    }
-
-    /// An encoder in a state whose replacements are not warned of, with no
-    /// record begun.
-    fn editing<S>(&mut self, header: HeaderId) -> RecordEncoder<'_, S> {
-        let mut inner = self.inner.encoder();
-        match &mut inner {
-            EncoderInner::Bcf(e) => e.editing = true,
-            EncoderInner::Vcf(v) => v.editing = true,
-        }
-        self.record.ploidies.clear();
-        self.record.rlen.clear_fields();
-        self.record.pending.edited = false;
-        RecordEncoder { inner, header, record: &mut self.record, _state: PhantomData }
+    /// The parts of the writer a copy encodes with.
+    pub(crate) fn encoding(&mut self) -> Encoding<'_, Output<W>> {
+        Encoding { inner: &mut self.inner, record: &mut self.record, header: self.header }
     }
 
     /// The oracle's encoder (`passthrough/oracle.rs`).
     #[cfg(test)]
     pub(crate) fn reencoded(&mut self, header: HeaderId) -> RecordEncoder<'_, Reencoded> {
-        self.editing(header)
+        self.encoding().editing(header)
     }
 
     // r[impl record_encoder.finish+2]
@@ -913,7 +932,6 @@ impl<W: Write> Writer<W, Ready> {
                     index.map(|builder| CoordinateIndex { builder, format, kind, contig_names });
                 Ok((inner, index))
             }
-            Output::Chunk { inner, .. } => Ok((inner, None)),
         }
     }
 }

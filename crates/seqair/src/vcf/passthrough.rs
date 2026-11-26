@@ -30,7 +30,7 @@ use super::reader::stored::{Source, StoredBytes, Views};
 use super::reader::{CopySource, DictId, DynColumn, DynValue, FilterStatus, Raw, SiteRef, VcfFile};
 use super::record::Genotype;
 use super::record_encoder::{ContigId, FieldId, FilterId};
-use super::unified::{Ready, RecordEdit, Writer, check_ids};
+use super::unified::{Encoding, Ready, RecordEdit, RecordOut, Writer, check_ids};
 use seqair_types::{Pos1, SmallVec, SmolStr};
 use std::borrow::Cow;
 use std::io::Write;
@@ -605,7 +605,7 @@ impl<W: Write> Writer<W, Ready> {
         };
         let copy = &mut self.record;
         copy.pending.keep_map(copy.implicit.map_for(id, file)?);
-        self.copy_through_kept_map(record)
+        self.encoding().copy_through_kept_map(record)
     }
 
     // r[impl vcf_passthrough.copy+2]
@@ -645,15 +645,26 @@ impl<W: Write> Writer<W, Ready> {
         map: &FieldMap,
         record: &impl CopySource,
     ) -> Result<RecordEdit<'_>, VcfError> {
+        self.encoding().copy_record_with(map, record)
+    }
+}
+
+impl<'a, O: RecordOut> Encoding<'a, O> {
+    /// [`Writer::copy_record_with`], for any output.
+    pub(crate) fn copy_record_with(
+        self,
+        map: &FieldMap,
+        record: &impl CopySource,
+    ) -> Result<RecordEdit<'a>, VcfError> {
         self.record.pending.keep_map(map);
         self.copy_through_kept_map(record)
     }
 
-    /// [`copy_record_with`](Self::copy_record_with) the map `pending` keeps.
-    fn copy_through_kept_map(
-        &mut self,
+    /// [`Writer::copy_record_with`] the map `pending` keeps.
+    pub(crate) fn copy_through_kept_map(
+        self,
         record: &impl CopySource,
-    ) -> Result<RecordEdit<'_>, VcfError> {
+    ) -> Result<RecordEdit<'a>, VcfError> {
         // Taken, not borrowed: the edit borrows the whole writer.
         let Some(map) = self.record.pending.map.take() else {
             return Err(VcfError::ForeignFieldMap);
@@ -667,10 +678,10 @@ impl<W: Write> Writer<W, Ready> {
     }
 
     fn copy_through(
-        &mut self,
+        self,
         map: &FieldMap,
         record: &impl CopySource,
-    ) -> Result<RecordEdit<'_>, VcfError> {
+    ) -> Result<RecordEdit<'a>, VcfError> {
         if self.header != Some(map.output().id()) {
             return Err(VcfError::ForeignFieldMap);
         }
