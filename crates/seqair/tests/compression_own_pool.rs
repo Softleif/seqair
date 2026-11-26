@@ -2,45 +2,25 @@
 //! (`r[bgzf.writer.parallel+3]`). This test blocks every thread of rayon's
 //! global pool, so it has a test binary of its own: under plain
 //! `cargo test` it would stall the global-pool work of the tests beside it.
-#![allow(
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+#[allow(
     clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::format_push_string,
+    clippy::cast_possible_truncation,
     clippy::print_stderr,
     clippy::exit,
-    clippy::format_push_string,
-    clippy::arithmetic_side_effects,
-    reason = "test code"
+    dead_code,
+    reason = "test helpers; each includer uses its part"
 )]
+#[path = "support/copy_all.rs"]
+mod copy_all;
 
-use seqair::vcf::{OutputFormat, VcfFile, Writer};
+use copy_all::{Threads, Watchdog, many_records, n, sequential};
+use seqair::vcf::{Keep, Locus, OutputFormat, RecordEdit, Site, VcfFile};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
-
-/// A sorted VCF of `n` records.
-fn records(n: u32) -> VcfFile {
-    let mut text = String::from(
-        "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=100000000>\n\
-         ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
-         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
-    );
-    for i in 1..=n {
-        text.push_str(&format!("chr1\t{}\t.\tA\tC\t{}\tPASS\tDP={}\n", i * 7, i % 97, i % 501));
-    }
-    VcfFile::from_bytes(text.into_bytes(), None).unwrap()
-}
-
-/// The file copied into BCF with `threads` compression threads, and its index.
-fn copied(file: &VcfFile, threads: usize) -> (Vec<u8>, Vec<u8>) {
-    let mut bytes = Vec::new();
-    let writer = Writer::new(&mut bytes, OutputFormat::Bcf).compression_threads(threads);
-    let mut writer = writer.write_header(file.header()).unwrap();
-    let mut reader = file.reader::<seqair::vcf::Raw>().open().unwrap();
-    while let Some(raw) = reader.next_record().unwrap() {
-        writer.copy_record(raw).unwrap().emit().unwrap();
-    }
-    let mut index = Vec::new();
-    writer.finish().unwrap().1.unwrap().write(&mut index).unwrap();
-    (bytes, index)
-}
 
 // r[verify bgzf.writer.parallel+3]
 // r[verify record_encoder.compression_threads+3]
@@ -51,15 +31,10 @@ fn copied(file: &VcfFile, threads: usize) -> (Vec<u8>, Vec<u8>) {
 fn compression_threads_do_not_wait_for_the_global_pool() {
     // Fails instead of hanging: compression queued behind the blocked
     // global pool would never run.
-    let (done, watch) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if watch.recv_timeout(Duration::from_secs(120)) == Err(mpsc::RecvTimeoutError::Timeout) {
-            eprintln!("still running after 120 s: deadlocked");
-            std::process::exit(101);
-        }
-    });
-    let file = records(60_000);
-    let expected = copied(&file, 0);
+    let _watchdog = Watchdog::new(Duration::from_secs(120));
+    let file = VcfFile::from_bytes(many_records(20_000, 1, 8).into_bytes(), None).unwrap();
+    let all = |_: &Locus, _: &Site, _: &mut RecordEdit<'_>| Ok(Keep::Yes);
+    let expected = sequential(&file, OutputFormat::Bcf, &Threads::Inline, all);
     let (release, blocked) = mpsc::channel::<()>();
     let blocked = Arc::new(Mutex::new(blocked));
     let (started, running) = mpsc::channel::<()>();
@@ -76,8 +51,7 @@ fn compression_threads_do_not_wait_for_the_global_pool() {
     for _ in 0..threads {
         running.recv().unwrap();
     }
-    let got = copied(&file, 2);
+    let got = sequential(&file, OutputFormat::Bcf, &Threads::Current(n(2)), all);
     drop(release);
-    drop(done);
     assert_eq!(got, expected);
 }
