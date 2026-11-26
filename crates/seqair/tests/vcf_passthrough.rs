@@ -19,8 +19,8 @@ mod pinned;
 use hegel::prelude::*;
 use seqair::vcf::record_encoder::{FormatFieldDef, InfoFieldDef};
 use seqair::vcf::{
-    CopySource, FieldMap, FieldMapError, Fields, FormatGt, FullRecord, Genotype, KeyKind, Number,
-    OutputFormat, Raw, Scalar, Str, VcfError, VcfFile, VcfHeader, Writer,
+    CopySource, FieldMap, FieldMapError, Fields, FormatGt, FullRecord, Genotype, IndexKind,
+    KeyKind, Number, OutputFormat, Raw, Scalar, Str, VcfError, VcfFile, VcfHeader, Writer,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1110,11 +1110,13 @@ fn copied<F: Fields + CopySource>(
     Ok(Copied { bytes, index, transferred })
 }
 
-/// The BCF files of `text`: seqair's own and, where there is one, bcftools',
-/// which fills and pads as htslib does.
-fn bcf_files(text: &str) -> Vec<VcfFile> {
+/// `text` as the inputs a transfer reads: the VCF text itself, seqair's BCF
+/// of it and, where there is one, bcftools', which fills and pads as
+/// htslib does.
+fn inputs(text: &str) -> Vec<VcfFile> {
     let file = VcfFile::from_bytes(text.as_bytes().to_vec(), None).unwrap();
-    let mut files = vec![VcfFile::from_bytes(copy(&file, OutputFormat::Bcf), None).unwrap()];
+    let bcf = VcfFile::from_bytes(copy(&file, OutputFormat::Bcf), None).unwrap();
+    let mut files = vec![file, bcf];
     if bcftools() {
         let dir = tempfile::tempdir().unwrap();
         let (vcf, bcf) = (dir.path().join("in.vcf"), dir.path().join("in.bcf"));
@@ -1125,8 +1127,9 @@ fn bcf_files(text: &str) -> Vec<VcfFile> {
     files
 }
 
-/// Generated BCF records, under a map that keeps everything or one that
-/// drops fields and a filter, are written to `format` byte for byte as
+/// Generated records, as VCF text and as BCF, under a map that keeps
+/// everything or one that drops fields and a filter, are written to
+/// `format` byte for byte as
 /// re-encoding writes them, index included, whichever component carries
 /// them.
 fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
@@ -1142,7 +1145,7 @@ fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
         text.push_str(&"\t0/1:5".repeat(n_samples));
     }
     text.push('\n');
-    for file in bcf_files(&text) {
+    for file in inputs(&text) {
         let mut b = file.header().to_builder();
         if tc.draw(gs::booleans()) {
             b.remove_filter("q10");
@@ -1172,7 +1175,7 @@ fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
     }
 }
 
-// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.copy.encoder+2]
 // r[verify vcf_passthrough.plan]
 // r[verify vcf_passthrough.raw]
@@ -1181,14 +1184,14 @@ fn a_transfer_to_vcf_is_what_reencoding_writes(tc: TestCase) {
     transfer_is_reencoding(&tc, OutputFormat::Vcf);
 }
 
-// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.copy.encoder+2]
 #[hegel::test(test_cases = pinned::cases(60))]
 fn a_transfer_to_bgzf_vcf_is_what_reencoding_writes(tc: TestCase) {
     transfer_is_reencoding(&tc, OutputFormat::VcfGz);
 }
 
-// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.copy.encoder+2]
 #[hegel::test(test_cases = pinned::cases(60))]
 fn a_transfer_to_bcf_is_what_reencoding_writes(tc: TestCase) {
@@ -1205,7 +1208,7 @@ fn records_of(bytes: &[u8]) -> Vec<String> {
 }
 
 // r[verify vcf_passthrough.plan]
-// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.field_map.removed+2]
 /// A transferred record leaves out what the output header removed and
 /// passes when its only failed filter is gone; the record whose length
@@ -1245,7 +1248,7 @@ fn a_raw_record_on_an_undeclared_contig_is_refused() {
     assert_eq!(err.to_string(), full.to_string());
 }
 
-// r[verify vcf_passthrough.edit.lazy]
+// r[verify vcf_passthrough.edit.lazy+2]
 // r[verify vcf_passthrough.edit+3]
 /// The first edit of a stored BCF record encodes all of it and then
 /// applies; a record left alone is transferred.
@@ -1306,7 +1309,7 @@ fn raw_is_the_stored_record() {
 }
 
 // r[verify vcf_passthrough.plan]
-// r[verify vcf_passthrough.transfer]
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.field_map.contigs]
 /// An output header that orders the contigs differently gives them other
 /// tids: a transferred record is written under its contig's output tid,
@@ -1349,29 +1352,91 @@ fn digest(bytes: &[u8]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-// r[verify vcf_passthrough.transfer]
+/// What a copy to `format` with index `kind` writes: the file and its index.
+fn copied_with_index(
+    file: &VcfFile,
+    format: OutputFormat,
+    kind: IndexKind,
+    reencode: bool,
+) -> (Vec<u8>, Vec<u8>, u64) {
+    let mut bytes = Vec::new();
+    let mut writer =
+        Writer::new(&mut bytes, format).index_kind(kind).write_header(file.header()).unwrap();
+    let mut reader = file.reader::<Raw>().open().unwrap();
+    while let Some(record) = reader.next_record().unwrap() {
+        let mut copy = writer.copy_record(record).unwrap();
+        if reencode {
+            copy.reencode().unwrap();
+        }
+        copy.emit().unwrap();
+    }
+    let transferred = writer.transferred_records();
+    let (_, coordinates) = writer.finish().unwrap();
+    let mut index = Vec::new();
+    coordinates.unwrap().write(&mut index).unwrap();
+    (bytes, index, transferred)
+}
+
+// r[verify vcf_passthrough.transfer+2]
 // r[verify vcf_passthrough.copy.encoder+2]
-/// The test files copied to VCF text and to BCF are, byte for byte, what
-/// seqair 0.11.0's `copy_record` wrote for them, before there was a
+/// The test files copied to VCF text, BGZF VCF and BCF are, byte for byte,
+/// what seqair 0.11.0's `copy_record` wrote for them, before there was a
 /// transfer and before the encoder's value writers were shared: the whole
-/// VCF file, and every BCF record as stored. Both paths are held to it, so
-/// a mistake they share cannot pass as agreement.
+/// VCF file, every BCF record as stored, and the compressed files with
+/// the indexes co-produced for them (CSI, and TBI for BGZF VCF). Both
+/// paths are held to it, so a mistake they share cannot pass as agreement.
+///
+/// The compressed digests also hold the deflate implementation still: a
+/// libdeflate that compresses differently changes them without any change
+/// to what a copy writes, and then only they are to be taken again, from a
+/// build of the `seqair-v0.11.0` tag against that libdeflate.
 #[test]
 fn copies_are_the_bytes_seqair_0_11_wrote() {
-    let pinned: [(&str, u64, u64); 4] = [
-        ("rastair.bcf", 0x9cd3_87d0_db24_06ae, 0xbb7f_d6fe_92d7_28b3),
-        ("panel.bcf", 0x9a38_72a5_43ff_e29f, 0x33e3_31a0_92fb_9df6),
-        ("rastair.vcf.gz", 0x9cd3_87d0_db24_06ae, 0xbb7f_d6fe_92d7_28b3),
-        ("truth.vcf.gz", 0x5d10_6ef0_1bf2_ea82, 0x1281_b80c_ad38_899b),
+    type Pair = [u64; 2];
+    // Plain VCF; BCF records; then file and index of: BGZF VCF with CSI,
+    // BGZF VCF with TBI, BCF with CSI.
+    let pinned: [(&str, u64, u64, Pair, Pair, Pair); 4] = [
+        (
+            "rastair.bcf",
+            0x9cd3_87d0_db24_06ae,
+            0xbb7f_d6fe_92d7_28b3,
+            [0xf8d8_ba04_87f9_aa94, 0x1718_c29c_4aa3_55b4],
+            [0xf8d8_ba04_87f9_aa94, 0xb7f5_fc3b_9954_4581],
+            [0x1a8d_bf16_f41d_acb3, 0x19c0_5ecf_d2a9_da82],
+        ),
+        (
+            "panel.bcf",
+            0x9a38_72a5_43ff_e29f,
+            0x33e3_31a0_92fb_9df6,
+            [0x11bd_a757_2c56_fbe3, 0xa88f_b91c_d7a8_acfc],
+            [0x11bd_a757_2c56_fbe3, 0xb7aa_b89c_9f8d_ebca],
+            [0x29c3_950b_6287_ab2d, 0x4160_9673_35ed_14f8],
+        ),
+        (
+            "rastair.vcf.gz",
+            0x9cd3_87d0_db24_06ae,
+            0xbb7f_d6fe_92d7_28b3,
+            [0xf8d8_ba04_87f9_aa94, 0x1718_c29c_4aa3_55b4],
+            [0xf8d8_ba04_87f9_aa94, 0xb7f5_fc3b_9954_4581],
+            [0x1a8d_bf16_f41d_acb3, 0x19c0_5ecf_d2a9_da82],
+        ),
+        (
+            "truth.vcf.gz",
+            0x5d10_6ef0_1bf2_ea82,
+            0x1281_b80c_ad38_899b,
+            [0x5f9f_29e7_08c8_0969, 0x4831_3c1f_dfc6_29ba],
+            [0x5f9f_29e7_08c8_0969, 0x4e48_b041_6142_739d],
+            [0x7f2c_a32e_5fab_f6a2, 0x51fc_98d4_a831_bd8d],
+        ),
     ];
-    for (name, vcf, bcf) in pinned {
+    for (name, vcf, bcf, gz_csi, gz_tbi, bcf_csi) in pinned {
         let file = VcfFile::open(data(name)).unwrap();
         let map = FieldMap::new(&file, file.header()).unwrap();
         let n = file.reader::<Raw>().open().unwrap().into_iter().count() as u64;
         for reencode in [false, true] {
             let got = copied::<Raw>(&file, &map, OutputFormat::Vcf, reencode).unwrap();
-            // Every record of the BCF files is transferred, none of the text files'.
-            let transferred = if name.ends_with(".bcf") && !reencode { n } else { 0 };
+            // Every record of these files is transferred.
+            let transferred = if reencode { 0 } else { n };
             assert_eq!(got.transferred, transferred, "{name}");
             assert_eq!(digest(&got.bytes), vcf, "{name} to VCF, re-encoded: {reencode}");
             let got = copied::<Raw>(&file, &map, OutputFormat::Bcf, reencode).unwrap();
@@ -1381,6 +1446,19 @@ fn copies_are_the_bytes_seqair_0_11_wrote() {
                 records.extend_from_slice(record.unwrap().raw_bytes());
             }
             assert_eq!(digest(&records), bcf, "{name} to BCF, re-encoded: {reencode}");
+            for (format, kind, expected) in [
+                (OutputFormat::VcfGz, IndexKind::Csi, gz_csi),
+                (OutputFormat::VcfGz, IndexKind::Tbi, gz_tbi),
+                (OutputFormat::Bcf, IndexKind::Csi, bcf_csi),
+            ] {
+                let (bytes, index, count) = copied_with_index(&file, format, kind, reencode);
+                assert_eq!(count, transferred, "{name}");
+                assert_eq!(
+                    [digest(&bytes), digest(&index)],
+                    expected,
+                    "{name} to {format:?} with {kind:?}, re-encoded: {reencode}"
+                );
+            }
         }
     }
 }
