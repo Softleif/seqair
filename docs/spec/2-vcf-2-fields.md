@@ -95,8 +95,8 @@ r[vcf_fields.samples+2]
 r[vcf_fields.sample_idx]
 `SampleIdx` MUST be obtainable only from a header (`header.sample(name)`, `header.samples()`) and carry the header's `HeaderId`; using it with a record from another header MUST fail with `ForeignKey`. A raw `usize` cannot name a sample.
 
-r[vcf_fields.full_record+4]
-`FullRecord` MUST hold every section (`Locus`, `Site`, `Info`, `Samples`) plus the raw record bytes and the `HeaderId`, and expose each part by reference. The `HeaderId` is what a copy checks the record against (`r[vcf_passthrough.copy+2]`). The raw bytes are the record as stored, for tools and tests that compare what files hold; a copy writes the values by the encoder's rules (`r[vcf_passthrough.copy.encoder+2]`), re-encoding them or, for a record emitted without an edit, transferring them from these bytes (`r[vcf_passthrough.transfer+2]`).
+r[vcf_fields.full_record+5]
+`FullRecord` MUST hold every section (`Locus`, `Site`, `Info`, `Samples`) plus the raw record bytes and the `HeaderId`, and expose each part by reference. The `HeaderId` is what a copy checks the record against (`r[vcf_passthrough.copy+2]`). The raw bytes are the record as stored, for tools and tests that compare what files hold; a copy is written from these bytes, every value decoded and written again by the encoder's rules (`r[vcf_passthrough.copy.encoder+3]`, `r[vcf_passthrough.transfer+3]`).
 
 ## Reading guide
 
