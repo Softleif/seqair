@@ -8,7 +8,7 @@ use super::file::{
     read_bcf_header, read_text_header,
 };
 use super::stream::{Framed, Reader, ReaderBuilder, Start, batches};
-use crate::bam::bgzf::{BgzfStream, Workers};
+use crate::bam::bgzf::{BgzfStream, SharedPool, Workers};
 use rayon_core::ThreadPool;
 use std::io::{BufReader, Cursor, Read};
 use std::marker::PhantomData;
@@ -115,7 +115,9 @@ impl<F: Fields> StreamReaderBuilder<F> {
     /// As [`VcfFile::open`] and [`ReaderBuilder::open`].
     pub fn open(self) -> Result<Reader<F>, VcfReadError> {
         let workers = match &self.workers {
-            Some((n, pool)) => Workers::Threads { n: batches(*n), pool: pool.clone() },
+            Some((n, pool)) => {
+                Workers::Threads { n: batches(*n), pool: pool.clone().map(SharedPool) }
+            }
             None => Workers::Inline,
         };
         let opened = read_stream_header(self.input, workers)

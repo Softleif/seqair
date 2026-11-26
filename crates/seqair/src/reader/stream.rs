@@ -4,7 +4,7 @@
 
 use crate::bam::{
     BamHeader,
-    bgzf::{BgzfError, BgzfStream, EofMarker, Workers},
+    bgzf::{BgzfError, BgzfStream, EofMarker, SharedPool, Workers},
     header::BAM_MAGIC,
     stream::{BamStreamError, BamStreamReader},
 };
@@ -447,7 +447,7 @@ impl<R: Read + Send + 'static, K: RecordKind> AlignmentStreamBuilder<R, K> {
         n: std::num::NonZeroU8,
         pool: impl Into<std::sync::Arc<rayon_core::ThreadPool>>,
     ) -> Self {
-        self.workers = Workers::Threads { n, pool: Some(pool.into()) };
+        self.workers = Workers::Threads { n, pool: Some(SharedPool(pool.into())) };
         self
     }
 
