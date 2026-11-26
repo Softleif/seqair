@@ -805,9 +805,7 @@ impl Reencoder for Checks {
             return Ok(());
         }
         // r[impl record_encoder.format_count_limit]
-        if self.formats >= usize::from(u8::MAX) {
-            return Err(VcfError::ValueOverflow { field: "n_fmt", value: 256, target_type: "u8" });
-        }
+        super::unified::format_room(self.formats, false)?;
         self.formats = self.formats.saturating_add(1);
         for value in values.flatten() {
             self.info(id, value)?;

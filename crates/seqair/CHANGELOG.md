@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 - **Faster copies.** `Writer::copy_record` and `copy_record_with` take any `CopySource`: a `FullRecord` as before, or the new `Raw`, a `Fields` component that keeps a record's bytes and decodes nothing. A copy is no longer decoded and encoded field by field: `emit()` writes it in one walk over its stored bytes, BCF or VCF text, and the output is byte for byte what it was, index included. Edits are no longer applied to a record encoded first either: the fields you encode are spliced in as the record is written, and removals skipped. On a 2.7M-record file: BCF to VCF 3.2 s to 1.2 s, VCF.gz to BCF 5.5 s to 2.8 s, VCF.gz to VCF 4.5 s to 1.7 s; with GT and DP rewritten on every record, BCF to VCF 3.6 s to 1.5 s.
-- **Changed: where a copy's errors surface.** `copy_record` checks the map, the contig and the telomere, and reads none of the record's fields. What a field fails with (a malformed value, a key or filter no header declares, a reserved number) is reported by `RecordEdit::emit()`, not by `copy_record` and not by the first edit; `remove_info`/`remove_format` read the stored keys and report what they cannot read. A FORMAT field too many (more than 255) is reported by `emit()`, not by the encode that adds it.
+- **Changed: where a copy's errors surface.** `copy_record` checks the map, the contig and the telomere, and reads none of the record's fields. What a field fails with (a malformed value, a key or filter no header declares, a reserved number) is reported by `RecordEdit::emit()`, not by `copy_record` and not by the first edit; `remove_info`/`remove_format` read the stored keys and report what they cannot read.
 
 ## v0.11.0 (2026-11-19)
 

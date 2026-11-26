@@ -72,7 +72,7 @@ use values::{
 };
 
 mod phase {
-    use super::{RecordEncoder, VcfError};
+    use super::{FieldId, RecordEncoder, VcfError};
 
     pub trait Sealed: Sized {
         /// Called before a field is encoded or removed.
@@ -85,6 +85,13 @@ mod phase {
         /// sets them.
         fn ploidies(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
             Ok(())
+        }
+
+        /// Whether the record takes FORMAT field `id`: a state whose record
+        /// holds fields besides the encoded ones counts them too.
+        fn format_room(enc: &mut RecordEncoder<'_, Self>, id: &FieldId) -> Result<(), VcfError> {
+            let (count, present) = enc.inner.format_fields(id.dict_idx());
+            super::format_room(count, present)
         }
     }
     impl Sealed for super::Filtered {}
@@ -107,6 +114,11 @@ mod phase {
         /// The stored record's GT ploidies, unless the caller removed GT.
         fn ploidies(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
             super::fused::stored_ploidies(enc)
+        }
+
+        /// The stored FORMAT fields the edits keep count with the encoded.
+        fn format_room(enc: &mut RecordEncoder<'_, Self>, id: &FieldId) -> Result<(), VcfError> {
+            super::fused::format_room(enc, id)
         }
     }
 }
@@ -1292,7 +1304,7 @@ enum EncoderInner<'a> {
 }
 
 /// BCF's `n_fmt` is a `u8`; htslib's `MAX_N_FMT` holds VCF text to the same.
-const MAX_FORMAT_FIELDS: u8 = u8::MAX;
+pub(crate) const MAX_FORMAT_FIELDS: u8 = u8::MAX;
 
 impl EncoderInner<'_> {
     /// Start the INFO and FORMAT fields of a record that has no columns
@@ -1340,23 +1352,29 @@ impl EncoderInner<'_> {
         }
     }
 
-    // r[impl record_encoder.format_count_limit]
-    /// Reject a new FORMAT field once the record holds [`MAX_FORMAT_FIELDS`],
-    /// before any of its bytes are written. A duplicate always fits.
-    fn check_format_room(&self, id: &FieldId) -> Result<(), VcfError> {
-        let (count, present) = match self {
-            Self::Bcf(enc) => (usize::from(enc.n_fmt), enc.fmt_tracker.contains(id.dict_idx())),
-            Self::Vcf(vcf) => (vcf.fmt_keys.len(), vcf.fmt_seen.contains(id.dict_idx())),
-        };
-        if count < usize::from(MAX_FORMAT_FIELDS) || present {
-            return Ok(());
+    /// How many FORMAT fields are encoded, and whether FORMAT field `out`
+    /// (its dictionary index) is one of them.
+    fn format_fields(&self, out: u32) -> (usize, bool) {
+        match self {
+            Self::Bcf(enc) => (usize::from(enc.n_fmt), enc.fmt_tracker.contains(out)),
+            Self::Vcf(vcf) => (vcf.fmt_keys.len(), vcf.fmt_seen.contains(out)),
         }
-        Err(VcfError::ValueOverflow {
-            field: "n_fmt",
-            value: u64::from(MAX_FORMAT_FIELDS).saturating_add(1),
-            target_type: "u8",
-        })
     }
+}
+
+// r[impl record_encoder.format_count_limit]
+/// Whether a record of `count` FORMAT fields takes one more: a field it
+/// holds (`present`) always fits, a new one only below
+/// [`MAX_FORMAT_FIELDS`].
+pub(crate) fn format_room(count: usize, present: bool) -> Result<(), VcfError> {
+    if count < usize::from(MAX_FORMAT_FIELDS) || present {
+        return Ok(());
+    }
+    Err(VcfError::ValueOverflow {
+        field: "n_fmt",
+        value: u64::from(MAX_FORMAT_FIELDS).saturating_add(1),
+        target_type: "u8",
+    })
 }
 
 // ── Begun → Filtered ───────────────────────────────────────────────────
@@ -2024,7 +2042,7 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         escape: Escape,
     ) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples_inner(), "one string per sample");
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2061,7 +2079,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.mixed_ploidy]
     fn format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(gts.len(), self.n_samples(), "one GT per sample");
 
         match &mut self.inner {
@@ -2094,7 +2112,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().copied())?;
         // r[impl record_encoder.rlen]
@@ -2132,7 +2150,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_float(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().copied())?;
         match &mut self.inner {
@@ -2167,7 +2185,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_int_opt(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().filter_map(|v| *v))?;
         // r[impl record_encoder.rlen]
@@ -2211,7 +2229,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_float_opt(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().filter_map(|v| *v))?;
         match &mut self.inner {
@@ -2247,7 +2265,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_ints(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
@@ -2286,7 +2304,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
     // r[impl record_encoder.reserved_rejection+2]
     fn format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_floats(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
@@ -2322,7 +2340,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         per_sample: &[&[Option<f32>]],
     ) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_floats(
@@ -2360,7 +2378,7 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
         per_sample: &[&[Option<i32>]],
     ) -> Result<(), VcfError> {
         self.begin_field(id)?;
-        self.inner.check_format_room(id)?;
+        S::format_room(self, id)?;
         debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         let concrete = || per_sample.iter().flat_map(|s| s.iter().filter_map(|v| *v));
