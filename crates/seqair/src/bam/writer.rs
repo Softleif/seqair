@@ -597,9 +597,11 @@ impl<'a> BamWriterBuilder<'a, ToPath<'a>> {
     /// [`compression_threads`](Self::compression_threads)), and write the BAM
     /// header eagerly.
     pub fn build(self) -> Result<BamWriter<BufWriter<File>>, BamWriteError> {
+        // The pool first: a pool that cannot start leaves no empty file.
+        let pool = self.compression.start()?;
         let file = File::create(self.target.path)?;
         let inner = BufWriter::new(file);
-        let bgzf = BgzfSink::new(inner, self.compression_level, self.compression)?;
+        let bgzf = BgzfSink::on(inner, self.compression_level, pool);
         BamWriter::from_bgzf(bgzf, self.header, self.write_index)
     }
 }
@@ -614,6 +616,9 @@ impl<W: Write> BamWriterBuilder<'_, ToWriter<W>> {
     /// writer there is no sidecar `.bai` location, and BAI virtual offsets
     /// only make sense for a seekable BAM file. If set, the request is
     /// dropped (no `IndexBuilder` is constructed) and an `info!` is logged.
+    ///
+    /// A [`compression_threads`](Self::compression_threads) pool that cannot
+    /// start fails this with [`BgzfError::CompressionPool`] before anything is written; the writer is dropped with the builder.
     pub fn build(self) -> Result<BamWriter<W>, BamWriteError> {
         if self.write_index {
             tracing::info!(
@@ -621,7 +626,8 @@ impl<W: Write> BamWriterBuilder<'_, ToWriter<W>> {
                  skipping index construction"
             );
         }
-        let bgzf = BgzfSink::new(self.target.writer, self.compression_level, self.compression)?;
+        let pool = self.compression.start()?;
+        let bgzf = BgzfSink::on(self.target.writer, self.compression_level, pool);
         BamWriter::from_bgzf(bgzf, self.header, false)
     }
 }
