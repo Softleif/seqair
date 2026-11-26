@@ -276,48 +276,61 @@ impl FormatIndex {
             }
         }
         self.n_keys = n_keys;
-        let total = n_samples.saturating_mul(n_keys);
-        self.cells.resize(total, 0..0);
-        let (mut sample, mut field, mut start) = (0usize, 0usize, 0usize);
-        let flow = for_each_of_two(samples, b'\t', b':', |pos, next_sample| {
-            let Some(slot) =
-                self.cells.get_mut(sample.saturating_mul(n_keys).saturating_add(field))
-            else {
-                return ControlFlow::Break(too_many(sample, field, n_samples, n_keys));
-            };
-            match span32(start..pos) {
-                Ok((s, e)) => *slot = s..e,
-                Err(e) => return ControlFlow::Break(e),
-            }
-            start = pos.saturating_add(1);
-            if next_sample {
-                sample = sample.saturating_add(1);
-                field = 0;
-            } else {
-                field = field.saturating_add(1);
-                if field >= n_keys {
-                    return ControlFlow::Break(too_many(sample, field, n_samples, n_keys));
-                }
-            }
-            ControlFlow::Continue(())
-        });
-        if let ControlFlow::Break(e) = flow {
-            return Err(e);
-        }
-        let found = sample.saturating_add(1);
-        if found != n_samples {
-            return Err(RecordError::SampleCount {
-                found: u32::try_from(found).unwrap_or(u32::MAX),
-                expected: n_samples,
-            });
-        }
-        let (s, e) = span32(start..samples.len())?;
-        if let Some(slot) = self.cells.get_mut(sample.saturating_mul(n_keys).saturating_add(field))
-        {
-            *slot = s..e;
-        }
-        Ok(())
+        scan_cells(&mut self.cells, samples, n_samples, n_keys)
     }
+}
+
+// r[impl vcf_fields.samples+2]
+/// Where each sample's value of each of `n_keys` FORMAT keys lies in
+/// `samples` (`n_samples` TAB-separated columns of `:`-separated fields):
+/// sample `s`'s value of key `k` at `s * n_keys + k`, empty where the
+/// sample dropped it. A sample with more fields than keys, or a column
+/// count other than `n_samples`, is malformed.
+pub(crate) fn scan_cells(
+    cells: &mut Vec<Range<u32>>,
+    samples: &[u8],
+    n_samples: usize,
+    n_keys: usize,
+) -> Result<(), RecordError> {
+    let total = n_samples.saturating_mul(n_keys);
+    cells.clear();
+    cells.resize(total, 0..0);
+    let (mut sample, mut field, mut start) = (0usize, 0usize, 0usize);
+    let flow = for_each_of_two(samples, b'\t', b':', |pos, next_sample| {
+        let Some(slot) = cells.get_mut(sample.saturating_mul(n_keys).saturating_add(field)) else {
+            return ControlFlow::Break(too_many(sample, field, n_samples, n_keys));
+        };
+        match span32(start..pos) {
+            Ok((s, e)) => *slot = s..e,
+            Err(e) => return ControlFlow::Break(e),
+        }
+        start = pos.saturating_add(1);
+        if next_sample {
+            sample = sample.saturating_add(1);
+            field = 0;
+        } else {
+            field = field.saturating_add(1);
+            if field >= n_keys {
+                return ControlFlow::Break(too_many(sample, field, n_samples, n_keys));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if let ControlFlow::Break(e) = flow {
+        return Err(e);
+    }
+    let found = sample.saturating_add(1);
+    if found != n_samples {
+        return Err(RecordError::SampleCount {
+            found: u32::try_from(found).unwrap_or(u32::MAX),
+            expected: n_samples,
+        });
+    }
+    let (s, e) = span32(start..samples.len())?;
+    if let Some(slot) = cells.get_mut(sample.saturating_mul(n_keys).saturating_add(field)) {
+        *slot = s..e;
+    }
+    Ok(())
 }
 
 /// The span of a text entry or field, as `u32`s.
