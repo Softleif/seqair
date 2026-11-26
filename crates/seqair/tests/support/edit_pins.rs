@@ -44,6 +44,9 @@ pub struct Scenario {
     input: fn() -> String,
     output: fn() -> String,
     edits: Edits,
+    /// Whether the input is copied to BCF as well, as a second input: not
+    /// one a copy refuses records of.
+    pub from_bcf: bool,
 }
 
 fn note<T: std::fmt::Debug>(log: &mut String, what: &str, result: Result<T, VcfError>) {
@@ -89,6 +92,21 @@ fn full_format() -> String {
     text
 }
 
+/// A record of 256 FORMAT fields, F1 to F255 and NEW, which no copy
+/// writes, then one of 255.
+fn over_format() -> String {
+    let mut text = full_format_header();
+    for (pos, extra) in [(10, ":NEW"), (20, "")] {
+        let keys: Vec<String> = (1..=255).map(|i| format!("F{i}")).collect();
+        let values: Vec<String> = (1..=255).map(|i| i.to_string()).collect();
+        let (keys, values) = (keys.join(":"), values.join(":"));
+        let values = format!("{values}{}", if extra.is_empty() { "" } else { ":0" });
+        writeln!(text, "chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\t{keys}{extra}\t{values}\t{values}")
+            .unwrap();
+    }
+    text
+}
+
 fn full_format_header() -> String {
     let text = full_format();
     let end = text.find("chr1\t10").unwrap();
@@ -105,6 +123,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "replace",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let dp: InfoInt = out.info_key("DP").unwrap();
                 let fdp: FormatInt = out.format_key("DP").unwrap();
@@ -134,6 +153,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "append",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let dp: InfoInt = out.info_key("DP").unwrap();
                 let db: InfoFlag = out.info_key("DB").unwrap();
@@ -161,6 +181,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "remove",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let info = |name| out.info_key::<seqair::vcf::Any>(name).unwrap();
                 let format = |name| out.format_key::<seqair::vcf::Any>(name).unwrap();
@@ -186,6 +207,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "remove then encode again",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let dp: InfoInt = out.info_key("DP").unwrap();
                 let end: InfoInt = out.info_key("END").unwrap();
@@ -222,6 +244,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "GT and a Number=G field",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let gt: FormatGt = out.format_key("GT").unwrap();
                 let gl: FormatFloats = out.format_key("GL").unwrap();
@@ -253,6 +276,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "END",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let end: InfoInt = out.info_key("END").unwrap();
                 match i {
@@ -269,6 +293,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "fields the output header adds",
             input: standard,
             output: added_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let new: InfoInt = out.info_key("NEW").unwrap();
                 let nf: FormatFloat = out.format_key("NF").unwrap();
@@ -285,6 +310,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "copies dropped between records",
             input: standard,
             output: standard_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let dp: InfoInt = out.info_key("DP").unwrap();
                 let gt: FormatGt = out.format_key("GT").unwrap();
@@ -307,6 +333,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "255 FORMAT fields",
             input: full_format,
             output: full_format_header,
+            from_bcf: true,
             edits: |i, copy, out, log| {
                 let new: FormatInt = out.format_key("NEW").unwrap();
                 let f1: FormatInt = out.format_key("F1").unwrap();
@@ -325,6 +352,24 @@ pub fn scenarios() -> Vec<Scenario> {
                         note(log, "F255", f255.encode(copy, &[3, 4]));
                     }
                     _ => note(log, "F7", f7.encode(copy, &[5, 6])),
+                }
+                true
+            },
+        },
+        Scenario {
+            name: "256 FORMAT fields",
+            input: over_format,
+            output: full_format_header,
+            from_bcf: false,
+            edits: |i, copy, out, log| {
+                let f1: FormatInt = out.format_key("F1").unwrap();
+                let new: FormatInt = out.format_key("NEW").unwrap();
+                // What an edit of the first record finds depends on when
+                // a version reads it; only whether it is written is pinned.
+                let removed = copy.remove_format(&f1);
+                if i > 0 {
+                    note(log, "-F1", removed);
+                    note(log, "NEW", new.encode(copy, &[1, 2]));
                 }
                 true
             },
@@ -361,8 +406,12 @@ pub fn run(scenario: &Scenario, bcf: bool) -> [u64; 8] {
         };
         let mut writer = writer.write_header(output).unwrap();
         for (i, record) in records.iter().enumerate() {
-            let mut copy = writer.copy_record_with(&map, record).unwrap();
             write!(log, "{i}:").unwrap();
+            // Refused here or by `emit`: either way not written.
+            let Ok(mut copy) = writer.copy_record_with(&map, record) else {
+                log.push_str("emit=Err(());\n");
+                continue;
+            };
             if (scenario.edits)(i, &mut copy, output, log) {
                 note(log, "emit", copy.emit());
             }
