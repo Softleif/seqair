@@ -159,8 +159,8 @@ If writing a record fails (I/O error, compression error), the writer MUST return
 r[bam_writer.reuse_buffers]
 The writer MUST reuse a single `Vec<u8>` serialization buffer across `write()` calls. The buffer is cleared (not deallocated) before each record to avoid per-record allocation. `OwnedBamRecord::to_bam_bytes()` appends into this buffer (see `r[bam.owned_record.to_bam_bytes]`).
 
-r[bam_writer.multithreaded_compression]
-`BamWriterBuilder::compression_threads(n)` MUST configure `n` background BGZF compression workers; `n = 0` (the default) compresses synchronously in the calling thread. This matches htslib's `hts_set_threads`. The BAM and the co-produced BAI MUST be byte-identical to the single-threaded writer's at the same level (see `r[bgzf.writer.parallel]`).
+r[bam_writer.multithreaded_compression+2]
+`BamWriterBuilder::compression_threads(n)` MUST compress BGZF blocks with up to a few times `n` blocks in flight on the rayon pool of the writing thread, else the global one, and `compression_threads_in(n, pool)` on `pool` (`r[bgzf.writer.parallel+2]`); `n = 0` (the default) compresses synchronously in the calling thread. This is htslib's `hts_set_threads`, on threads shared with the program's rayon work. The BAM and the co-produced BAI MUST be byte-identical to the single-threaded writer's at the same level.
 
 ## Testing
 
