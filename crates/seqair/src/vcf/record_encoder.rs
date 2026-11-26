@@ -647,7 +647,6 @@ impl FormatKey<OptArr<i32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         per_sample: &[&[Option<i32>]],
     ) -> Result<(), VcfError> {
-        check_samples(enc.n_samples(), per_sample.len())?;
         enc.format_int_opts(&self.0, per_sample)
     }
 }
@@ -665,12 +664,13 @@ impl FormatKey<OptArr<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         per_sample: &[&[Option<f32>]],
     ) -> Result<(), VcfError> {
-        check_samples(enc.n_samples(), per_sample.len())?;
         enc.format_float_opts(&self.0, per_sample)
     }
 }
 
-fn check_samples(expected: usize, got: usize) -> Result<(), VcfError> {
+/// [`VcfError::SampleCountMismatch`] unless a FORMAT encode got a value per
+/// sample.
+pub(crate) fn check_samples(expected: usize, got: usize) -> Result<(), VcfError> {
     if expected == got { Ok(()) } else { Err(VcfError::SampleCountMismatch { expected, got }) }
 }
 
@@ -685,12 +685,6 @@ impl FormatKey<Gt> {
         enc: &mut (impl FormatEncoder + ?Sized),
         gts: &[Genotype],
     ) -> Result<(), VcfError> {
-        if gts.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: gts.len(),
-            });
-        }
         enc.format_gt(&self.0, gts)
     }
 }
@@ -705,12 +699,6 @@ impl FormatKey<Scalar<i32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[i32],
     ) -> Result<(), VcfError> {
-        if values.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: values.len(),
-            });
-        }
         enc.format_int(&self.0, values)
     }
 
@@ -728,12 +716,6 @@ impl FormatKey<Scalar<i32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[Option<i32>],
     ) -> Result<(), VcfError> {
-        if values.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: values.len(),
-            });
-        }
         enc.format_int_opt(&self.0, values)
     }
 }
@@ -748,12 +730,6 @@ impl FormatKey<Scalar<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[f32],
     ) -> Result<(), VcfError> {
-        if values.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: values.len(),
-            });
-        }
         enc.format_float(&self.0, values)
     }
 
@@ -771,12 +747,6 @@ impl FormatKey<Scalar<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[Option<f32>],
     ) -> Result<(), VcfError> {
-        if values.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: values.len(),
-            });
-        }
         enc.format_float_opt(&self.0, values)
     }
 }
@@ -792,12 +762,6 @@ impl FormatKey<Arr<i32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         per_sample: &[&[i32]],
     ) -> Result<(), VcfError> {
-        if per_sample.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: per_sample.len(),
-            });
-        }
         enc.format_ints(&self.0, per_sample)
     }
 }
@@ -813,12 +777,6 @@ impl FormatKey<Arr<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         per_sample: &[&[f32]],
     ) -> Result<(), VcfError> {
-        if per_sample.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: per_sample.len(),
-            });
-        }
         enc.format_floats(&self.0, per_sample)
     }
 }
@@ -838,9 +796,6 @@ impl FormatKey<Arr<i32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[i32],
     ) -> Result<(), VcfError> {
-        if enc.n_samples() != 1 {
-            return Err(VcfError::SampleCountMismatch { expected: enc.n_samples(), got: 1 });
-        }
         enc.format_ints(&self.0, &[values])
     }
 }
@@ -858,9 +813,6 @@ impl FormatKey<Arr<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[f32],
     ) -> Result<(), VcfError> {
-        if enc.n_samples() != 1 {
-            return Err(VcfError::SampleCountMismatch { expected: enc.n_samples(), got: 1 });
-        }
         enc.format_floats(&self.0, &[values])
     }
 }
@@ -879,9 +831,6 @@ impl FormatKey<OptArr<f32>> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[Option<f32>],
     ) -> Result<(), VcfError> {
-        if enc.n_samples() != 1 {
-            return Err(VcfError::SampleCountMismatch { expected: enc.n_samples(), got: 1 });
-        }
         enc.format_float_opts(&self.0, &[values])
     }
 }
@@ -896,12 +845,6 @@ impl FormatKey<Str> {
         enc: &mut (impl FormatEncoder + ?Sized),
         values: &[&str],
     ) -> Result<(), VcfError> {
-        if values.len() != enc.n_samples() {
-            return Err(VcfError::SampleCountMismatch {
-                expected: enc.n_samples(),
-                got: values.len(),
-            });
-        }
         enc.format_string(&self.0, values)
     }
 }
