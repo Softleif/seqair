@@ -672,8 +672,8 @@ enum Field<'k> {
 impl<'k> Field<'k> {
     fn of(action: &'k Action) -> Option<Self> {
         match action {
-            Action::Copy { out, name, shape } => {
-                Some(Self::Kept { out: *out, name, shape: *shape })
+            Action::Copy { id, shape } => {
+                Some(Self::Kept { out: id.dict_idx(), name: id.name(), shape: *shape })
             }
             Action::Drop { shape } => Some(Self::Dropped { shape: *shape }),
             Action::ByName => None,
@@ -887,9 +887,11 @@ impl<'a> Walk<'a> {
                         let Some(id) = file.fields.text_id(KeyKind::Info, key) else {
                             return Some(());
                         };
-                        let name = std::str::from_utf8(key).ok()?;
+                        // A key with an id is UTF-8; its name is asked
+                        // for only where it is not the plan's.
+                        let name = || std::str::from_utf8(key).ok();
                         if !seen.insert(id.get()) {
-                            file.warn_duplicate(name);
+                            file.warn_duplicate(name()?);
                             return Some(());
                         }
                         span |= plan.span_info.contains(id.get());
@@ -902,7 +904,7 @@ impl<'a> Walk<'a> {
                             Some(field) => each(field, value),
                             // Neither header defines it as INFO: a string,
                             // if the output declares it one.
-                            None => match map.field(KeyKind::Info, id, name).ok()? {
+                            None => match map.field(KeyKind::Info, id, name()?).ok()? {
                                 Some(out) => each(
                                     Field::Kept {
                                         out: out.dict_idx(),
@@ -952,7 +954,7 @@ impl<'a> Walk<'a> {
                     let action = cur.field(&plan.format, seen, located.file)?;
                     let values = cur.column(plan.n_samples)?;
                     // The values of a field no copy holds are not read.
-                    if let Some(Action::Copy { out, name, shape }) = action {
+                    if let Some(Action::Copy { id, shape }) = action {
                         if *shape == Shape::Gt {
                             if values.count() > MAX_PLOIDY {
                                 return None;
@@ -960,7 +962,8 @@ impl<'a> Walk<'a> {
                             values.check_gt().ok()?;
                         }
                         let values = ColumnValues::Bcf(values);
-                        format.columns.push(Column { out: *out, name, shape: *shape, values });
+                        let (out, name, shape) = (id.dict_idx(), &id.name, *shape);
+                        format.columns.push(Column { out, name, shape, values });
                     }
                 }
                 cur.0.is_empty().then_some(())
@@ -981,10 +984,10 @@ impl<'a> Walk<'a> {
                     match slot {
                         KeySlot::Skip => {}
                         KeySlot::Plan(slot) => {
-                            if let Some(Action::Copy { out, name, shape }) =
+                            if let Some(Action::Copy { id, shape }) =
                                 plan.format.get(*slot as usize)
                             {
-                                let (out, shape) = (*out, *shape);
+                                let (out, name, shape) = (id.dict_idx(), &id.name, *shape);
                                 format.columns.push(Column { out, name, shape, values });
                             }
                         }
