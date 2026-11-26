@@ -322,6 +322,10 @@ pub(super) fn stored_ploidies(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), V
 /// The limit's, and what the record's FORMAT fields cannot be read for.
 pub(super) fn format_room(enc: &mut RecordEncoder<'_, Edit>, id: &FieldId) -> Result<(), VcfError> {
     let (encoded, present) = enc.inner.format_fields(id.dict_idx());
+    // Encoded already: it fits, and nothing need be read.
+    if present {
+        return Ok(());
+    }
     let located = enc.record.pending.record.as_mut().and_then(|raw| raw.located().ok());
     let stored_at_most = located.map_or(usize::MAX, |located| match located.bytes {
         StoredBytes::Bcf { fixed, .. } => usize::from(fixed.n_fmt),
@@ -335,7 +339,7 @@ pub(super) fn format_room(enc: &mut RecordEncoder<'_, Edit>, id: &FieldId) -> Re
     }
     let stored = stored_format(enc)?;
     let removed = &enc.record.pending.removed_format;
-    let (mut count, mut present) = (encoded, present);
+    let (mut count, mut present) = (encoded, false);
     for out in stored.into_iter().filter(|&out| !removed.contains(out)) {
         present |= out == id.dict_idx();
         // One the caller encoded again is counted with the encoded.
@@ -2881,6 +2885,34 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains("field=\"XI\""), "{warnings:?}");
         }
+    }
+
+    // r[verify record_encoder.format_count_limit]
+    /// A field encoded again fits without reading the stored record, also
+    /// where the count is near the limit and the record cannot be read.
+    #[test]
+    fn a_field_encoded_again_near_the_limit_reads_nothing() {
+        use std::fmt::Write as _;
+        let mut declared = String::new();
+        for i in 1..=255 {
+            writeln!(declared, "##FORMAT=<ID=F{i},Number=1,Type=Integer,Description=\"f\">")
+                .unwrap();
+        }
+        let keys: Vec<String> = (1..=254).map(|i| format!("F{i}")).collect();
+        let values = vec!["1"; 254].join(":");
+        let text = format!(
+            "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=100>\n{declared}\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+             chr1\t10\t.\tA\tG\tabc\tPASS\t.\t{}\t{values}\n",
+            keys.join(":")
+        );
+        let file = text_file(&text);
+        let map = FieldMap::new(&file, file.header()).unwrap();
+        let raw = &records(&file)[0];
+        let new = Op::FormatInts("F255", vec![vec![Some(2)]]);
+        let got = copy_with(&map, raw, OutputFormat::Vcf, &[new.clone(), new], false);
+        assert_eq!(got.ops, [Ok(false), Ok(false)], "{got:?}");
+        assert!(got.written.is_err(), "{got:?}");
     }
 
     // r[verify record_encoder.format_count_limit]
