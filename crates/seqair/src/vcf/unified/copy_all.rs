@@ -2,20 +2,21 @@
 //! in rayon jobs (`r[vcf_passthrough.copy_all]`).
 //!
 //! The calling thread reads records into batches. A job copies a batch with
-//! a writer of its own ([`Writer::detached`]) whose output is a [`Chunk`]:
+//! an encoder of its own ([`Job`]) whose output is a [`Chunk`]:
 //! the bytes `emit` would have written and each record's span. The calling
 //! thread writes the chunks in record order through [`Out::record`], the
 //! call every `emit` writes through, so the BGZF blocks are cut and the
 //! index entries made as in the loop over `copy_record`.
 
-use super::{Out, Ready, RecordEdit, Writer};
+use super::{Encoding, Out, Ready, RecordEdit, RecordOut, RecordState, Writer, WriterInner};
 use crate::bam::bgzf::{Pool, Workers};
+use crate::vcf::header::HeaderId;
 use crate::vcf::passthrough::FieldMap;
 use crate::vcf::reader::{Fields, Raw, Reader};
 use crate::vcf::{CoordinateIndex, VcfError};
 use rayon_core::ThreadPool;
 use std::collections::VecDeque;
-use std::io::{Sink, Write};
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -124,42 +125,33 @@ impl<W: Write> Writer<W, Ready> {
         CopyAll { writer: self, reader, workers: Workers::Inline, batch_bytes: BATCH_BYTES }
     }
 
-    /// A writer of this one's format and header that writes into a [`Chunk`].
-    fn detached(&self) -> Writer<Sink, Ready> {
-        let output = super::Output::Chunk { chunk: Chunk::default(), inner: std::io::sink() };
-        let inner = match &self.inner {
-            super::WriterInner::Vcf { n_samples, .. } => {
-                super::WriterInner::vcf(output, *n_samples)
-            }
-            super::WriterInner::Bcf { n_samples, .. } => {
-                super::WriterInner::bcf(output, *n_samples)
-            }
-        };
-        Writer {
-            inner,
-            contig_names: Vec::new(),
-            header: self.header,
-            compression: super::Compression::default(),
-            index_kind: self.index_kind,
+    /// A job's encoder: this writer's format and header, writing into a
+    /// [`Chunk`].
+    fn job(&self) -> Job {
+        Job {
+            inner: self.inner.like(Chunk::default()),
             record: self.record.detached(),
-            _state: std::marker::PhantomData,
+            header: self.header,
         }
     }
 
     /// Write the records `job` copied, in order, as their `emit`s would have.
-    fn append(&mut self, job: &mut Writer<Sink, Ready>) -> Result<(), VcfError> {
-        match job.inner.output() {
-            super::Output::Chunk { chunk, .. } => chunk.replay(&mut self.inner.output().out()),
-            _ => Ok(()),
-        }
+    fn append(&mut self, job: &mut Job) -> Result<(), VcfError> {
+        job.inner.output().replay(&mut self.inner.output().out())
     }
 }
 
-impl Writer<Sink, Ready> {
-    fn clear_chunk(&mut self) {
-        if let super::Output::Chunk { chunk, .. } = self.inner.output() {
-            chunk.clear();
-        }
+/// What a `copy_all` job copies with: a writer's buffers and record state,
+/// writing into a [`Chunk`] instead of an output.
+pub(crate) struct Job {
+    inner: WriterInner<Chunk>,
+    record: RecordState,
+    header: Option<HeaderId>,
+}
+
+impl Job {
+    fn encoding(&mut self) -> Encoding<'_, Chunk> {
+        Encoding { inner: &mut self.inner, record: &mut self.record, header: self.header }
     }
 }
 
@@ -260,7 +252,7 @@ where
 
 /// A job's writer and the state `init` made for it.
 struct Worker<S> {
-    writer: Writer<Sink, Ready>,
+    job: Job,
     state: S,
 }
 
@@ -271,10 +263,10 @@ impl<S> Worker<S> {
         R: Copied,
         E: Fn(&mut S, &R::Decided, &mut RecordEdit<'_>) -> Result<Keep, VcfError>,
     {
-        self.writer.clear_chunk();
+        self.job.inner.output().clear();
         for record in records {
             let (decided, raw) = record.parts();
-            let mut edit = self.writer.copy_record_with(map, raw)?;
+            let mut edit = self.job.encoding().copy_record_with(map, raw)?;
             if each(&mut self.state, decided, &mut edit)? == Keep::Yes {
                 edit.emit()?;
             }
@@ -346,7 +338,7 @@ impl<'c, I, E> Threaded<'c, I, E> {
                 };
                 let worker = match spare_workers.pop() {
                     Some(worker) => worker,
-                    None => Worker { writer: writer.detached(), state: (self.init)() },
+                    None => Worker { job: writer.job(), state: (self.init)() },
                 };
                 let (reply, receiver) = mpsc::sync_channel(1);
                 let (each, cancel) = (self.each, self.cancel);
@@ -367,7 +359,7 @@ impl<'c, I, E> Threaded<'c, I, E> {
             // A job that sent nothing panicked; the scope raises its panic.
             let Done { mut worker, batch, result } =
                 self.pool.wait(&receiver).map_err(|_| VcfError::CopyJobLost)?;
-            if let Err(e) = writer.append(&mut worker.writer).and(result) {
+            if let Err(e) = writer.append(&mut worker.job).and(result) {
                 self.cancel.store(true, Ordering::Relaxed);
                 return Err(e);
             }
@@ -431,6 +423,12 @@ pub(crate) struct Chunk {
     records: Vec<Placed>,
 }
 
+impl RecordOut for Chunk {
+    fn out(&mut self) -> Out<'_> {
+        Out::Chunk(self)
+    }
+}
+
 impl Chunk {
     pub(crate) fn push(&mut self, parts: &[&[u8]], tid: u32, beg: u64, end: u64) {
         let start = self.bytes.len();
@@ -450,9 +448,11 @@ impl Chunk {
     fn replay(&self, out: &mut Out<'_>) -> Result<(), VcfError> {
         let mut rest = self.bytes.as_slice();
         for &Placed { len, tid, beg, end } in &self.records {
-            let split = rest.split_at_checked(len);
-            debug_assert!(split.is_some(), "a chunk holds every record it placed");
-            let (record, after) = split.unwrap_or((rest, &[]));
+            // `push` placed every record it holds; short is a bug in seqair,
+            // and a record cut short is not written.
+            let Some((record, after)) = rest.split_at_checked(len) else {
+                return Err(VcfError::Io(std::io::ErrorKind::InvalidData.into()));
+            };
             out.record(&[record], tid, beg, end)?;
             rest = after;
         }
