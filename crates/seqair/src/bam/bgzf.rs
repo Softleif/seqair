@@ -96,12 +96,13 @@ pub enum BgzfError {
     #[error("BgzfWriter already finished")]
     AlreadyFinished,
 
-    /// Kept for matches written against it: compression runs on rayon
-    /// pools, which seqair's writers never start, so none returns it.
+    /// Never returned: a writer's compression threads are a rayon pool,
+    /// which fails to start with [`Self::CompressionPool`].
+    #[deprecated(note = "never returned; a failure to start is `CompressionPool`")]
     #[error("could not start a BGZF compression thread")]
     ThreadSpawn { source: std::io::Error },
 
-    // r[impl bgzf.writer.parallel+2]
+    // r[impl bgzf.writer.parallel+3]
     #[error("a BGZF compression job ended before finishing its block")]
     CompressionWorkerLost,
 
@@ -132,6 +133,10 @@ pub enum BgzfError {
     // r[impl bgzf.stream.threads]
     #[error("a BGZF decompression worker stopped before finishing its blocks")]
     DecompressionWorkerLost,
+
+    // r[impl bgzf.writer.parallel+3]
+    #[error("could not start the BGZF compression threads")]
+    CompressionPool { source: rayon_core::ThreadPoolBuildError },
 }
 
 // r[impl bgzf.libdeflate]
