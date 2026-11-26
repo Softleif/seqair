@@ -78,32 +78,53 @@ use values::{
 mod phase {
     use super::{FieldId, RecordEncoder, VcfError};
 
-    pub trait Sealed: Sized {
+    /// What makes [`InfoPhase`](super::InfoPhase) and
+    /// [`FormatPhase`](super::FormatPhase) sealed, and brings the hooks
+    /// along, so a bound on either is all the encoder's impls need.
+    pub trait Sealed: Hooks {}
+    impl Sealed for super::Filtered {}
+    impl Sealed for super::WithSamples {}
+    impl Sealed for super::Edit {}
+    #[cfg(test)]
+    impl Sealed for super::Reencoded {}
+
+    /// What a record state does around the fields it takes. Each hook is
+    /// `where Self: Sized`, so the traits above it stay dyn-compatible.
+    pub trait Hooks {
         /// Called before a field is encoded or removed.
-        fn before_field(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+        fn before_field(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError>
+        where
+            Self: Sized,
+        {
             Ok(())
         }
 
         /// Called before a `Number=G` count is checked in a record that has
         /// encoded no GT: a state that knows the ploidies some other way
         /// sets them.
-        fn ploidies(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+        fn ploidies(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError>
+        where
+            Self: Sized,
+        {
             Ok(())
         }
 
         /// Whether the record takes FORMAT field `id`: a state whose record
         /// holds fields besides the encoded ones counts them too.
-        fn format_room(enc: &mut RecordEncoder<'_, Self>, id: &FieldId) -> Result<(), VcfError> {
+        fn format_room(enc: &mut RecordEncoder<'_, Self>, id: &FieldId) -> Result<(), VcfError>
+        where
+            Self: Sized,
+        {
             let (count, present) = enc.inner.format_fields(id.dict_idx());
             super::format_room(count, present)
         }
     }
-    impl Sealed for super::Filtered {}
-    impl Sealed for super::WithSamples {}
+    impl Hooks for super::Filtered {}
+    impl Hooks for super::WithSamples {}
     #[cfg(test)]
-    impl Sealed for super::Reencoded {}
+    impl Hooks for super::Reencoded {}
     // r[impl vcf_passthrough.edit+4]
-    impl Sealed for super::Edit {
+    impl Hooks for super::Edit {
         /// The first edit of a copy clears the encoder's buffers: they hold
         /// the fields the caller encodes, and nothing of the stored record.
         #[inline]
@@ -128,6 +149,26 @@ mod phase {
 }
 
 /// The record states that take INFO fields: [`Filtered`] and [`Edit`].
+///
+/// Code generic over the state needs no bound but this one (or
+/// [`FormatPhase`]) to encode a field, and both traits are dyn-compatible:
+///
+/// ```
+/// use seqair::vcf::{FormatInt, FormatPhase, InfoInt, InfoPhase, RecordEncoder, VcfError};
+///
+/// fn depth<S: InfoPhase>(enc: &mut RecordEncoder<'_, S>, dp: &InfoInt) -> Result<(), VcfError> {
+///     dp.encode(enc, 1)
+/// }
+///
+/// fn depths<S: FormatPhase>(
+///     enc: &mut RecordEncoder<'_, S>,
+///     dp: &FormatInt,
+/// ) -> Result<(), VcfError> {
+///     dp.encode(enc, &[1])
+/// }
+///
+/// fn phases(_: &dyn InfoPhase, _: &dyn FormatPhase) {}
+/// ```
 pub trait InfoPhase: phase::Sealed {}
 impl InfoPhase for Filtered {}
 impl InfoPhase for Edit {}
@@ -1249,7 +1290,7 @@ impl<'a, S> RecordEncoder<'a, S> {
     }
 }
 
-impl<S: phase::Sealed> RecordEncoder<'_, S> {
+impl<S: phase::Hooks> RecordEncoder<'_, S> {
     // r[impl record_encoder.count_check+3]
     /// Check every non-empty sample's count; an empty sample is missing (`.`).
     fn check_sample_counts<T>(
@@ -1268,7 +1309,7 @@ impl<S: phase::Sealed> RecordEncoder<'_, S> {
     }
 }
 
-impl<S: phase::Sealed> RecordEncoder<'_, S> {
+impl<S: phase::Hooks> RecordEncoder<'_, S> {
     // r[impl record_encoder.foreign_keys]
     /// Check that `id` is the written header's, then let the state prepare
     /// for a field.
