@@ -325,6 +325,12 @@ impl Out<'_> {
                 }
             }
             Self::Bgzf { bgzf, index } => {
+                // r[impl record_encoder.emit+2]
+                // What the index refuses is refused before a byte of the
+                // record, or a block cut for it, reaches the output.
+                if let Some(index) = index {
+                    index.check(tid, beg, end)?;
+                }
                 let total = parts.iter().map(|p| p.len()).fold(0usize, usize::saturating_add);
                 bgzf.flush_if_needed(total)?;
                 // A new block may have started: name the previous record's
@@ -337,7 +343,7 @@ impl Out<'_> {
                     bgzf.write_all(part)?;
                 }
                 if let Some(index) = index {
-                    index.push(tid, beg, end, bgzf.index_offset())?;
+                    index.push_checked(tid, beg, end, bgzf.index_offset());
                 }
             }
             Self::Chunk(chunk) => chunk.push(parts, tid, beg, end),
