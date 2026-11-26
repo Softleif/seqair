@@ -226,8 +226,8 @@ pub use record_encoder::{
 /// Positions and regions as readers take and return them.
 pub use seqair_types::{Pos0, Pos1, RegionString};
 pub use unified::{
-    Begun, CoordinateIndex, Edit, Filtered, FormatPhase, InfoPhase, Ready, RecordEdit,
-    RecordEncoder, Unstarted, WithSamples, Writer,
+    Begun, CoordinateIndex, Copied, CopyAll, Edit, Filtered, FormatPhase, InfoPhase, Keep, Ready,
+    RecordEdit, RecordEncoder, Unstarted, WithSamples, Writer,
 };
 
 /// Output format for [`Writer`].

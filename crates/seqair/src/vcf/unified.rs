@@ -68,6 +68,7 @@ mod fused;
 mod values;
 
 pub(crate) use copy_all::Chunk;
+pub use copy_all::{Copied, CopyAll, Keep};
 
 use values::{
     Filters, bcf_float_column, bcf_floats, bcf_genotypes, bcf_ids, bcf_int_column, bcf_ints,
@@ -251,6 +252,13 @@ pub(crate) struct RecordState {
 }
 
 impl RecordState {
+    /// The state of a fresh writer of the same header.
+    fn detached(&self) -> Self {
+        let implicit = self.implicit.same_output();
+        let rlen = implicit.output().map(|header| RlenState::new(header)).unwrap_or_default();
+        Self { rlen, implicit, ..Self::default() }
+    }
+
     fn begin(&mut self, alleles: &Alleles) {
         self.ploidies.clear();
         self.rlen.begin(alleles);

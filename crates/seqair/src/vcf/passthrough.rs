@@ -22,7 +22,8 @@ use super::alleles::Alleles;
 use super::bcf_encoding::{reject_reserved_floats, reject_reserved_ints};
 use super::error::{FieldMapError, KeyKind, VcfError};
 use super::field_set::FieldSet;
-use super::header::{Number, ValueType, VcfHeader};
+use super::header::{HeaderId, Number, ValueType, VcfHeader};
+use super::reader::file::FileShared;
 use super::reader::locus::span_of;
 use super::reader::rlen::RlenKeys;
 use super::reader::stored::{Source, StoredBytes, Views};
@@ -258,7 +259,7 @@ impl FieldMap {
     }
 
     /// The same map, sharing its tables.
-    fn share(&self) -> Self {
+    pub(crate) fn share(&self) -> Self {
         Self { inner: Arc::clone(&self.inner), drop_undeclared: self.drop_undeclared }
     }
 
@@ -476,6 +477,36 @@ impl ImplicitMap {
     pub(crate) fn new(output: &VcfHeader) -> Self {
         Self { output: Some(Arc::new(output.clone())), map: None }
     }
+
+    /// The written header, and no map yet: for a writer of the same output.
+    pub(crate) fn same_output(&self) -> Self {
+        Self { output: self.output.clone(), map: None }
+    }
+
+    pub(crate) fn output(&self) -> Option<&Arc<VcfHeader>> {
+        self.output.as_ref()
+    }
+
+    // r[impl vcf_passthrough.implicit_map+3]
+    /// The map a record of header `id`, read from `file`, is copied
+    /// through: the one built for that file, else one built now.
+    pub(crate) fn map_for(
+        &mut self,
+        id: HeaderId,
+        file: &Arc<FileShared>,
+    ) -> Result<&FieldMap, VcfError> {
+        let map = match self.map.take() {
+            Some(map) if map.input().id() == id => map,
+            _ => {
+                let output = self.output.clone().ok_or(VcfError::HeaderNotWritten)?;
+                if output.id() != id && !output.derives_from(id) {
+                    return Err(VcfError::ForeignRecord);
+                }
+                FieldMap::build(&VcfFile(Arc::clone(file)), output)?
+            }
+        };
+        Ok(self.map.insert(map))
+    }
 }
 
 // r[impl vcf_passthrough.edit.lazy+3]
@@ -573,16 +604,7 @@ impl<W: Write> Writer<W, Ready> {
             Source::Raw(raw) => (raw.header_id(), raw.file()),
         };
         let copy = &mut self.record;
-        if !copy.implicit.map.as_ref().is_some_and(|map| map.input().id() == id) {
-            let output = copy.implicit.output.clone().ok_or(VcfError::HeaderNotWritten)?;
-            if output.id() != id && !output.derives_from(id) {
-                return Err(VcfError::ForeignRecord);
-            }
-            copy.implicit.map = Some(FieldMap::build(&VcfFile(Arc::clone(file)), output)?);
-        }
-        if let Some(map) = &copy.implicit.map {
-            copy.pending.keep_map(map);
-        }
+        copy.pending.keep_map(copy.implicit.map_for(id, file)?);
         self.copy_through_kept_map(record)
     }
 

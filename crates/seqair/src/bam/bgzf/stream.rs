@@ -218,6 +218,15 @@ impl Pool {
         }
     }
 
+    /// Run `op` on the calling thread with a scope whose jobs run on this
+    /// pool; returns once they have all ended.
+    pub(crate) fn scope<'s, T>(&self, op: impl FnOnce(&rayon_core::Scope<'s>) -> T) -> T {
+        match self {
+            Self::Given(pool) => pool.in_place_scope(op),
+            Self::Current => rayon_core::in_place_scope(op),
+        }
+    }
+
     pub(crate) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         match self {
             Self::Given(pool) => pool.spawn(job),
