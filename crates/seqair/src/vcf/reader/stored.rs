@@ -190,8 +190,7 @@ impl Raw {
     }
 
     fn fixed(&self, shared: &[u8]) -> Result<Fixed, VcfReadError> {
-        Fixed::parse(shared)
-            .ok_or_else(|| self.at.error(&self.file, RecordError::SharedTooShort { len: 0 }))
+        Fixed::parse(shared).map_err(|e| self.at.error(&self.file, e))
     }
 
     /// The record's bytes by format, a text line's columns found here, for
@@ -209,7 +208,7 @@ impl Raw {
             StoredBytes::Text { line: &self.bytes, cols: &self.cols }
         } else {
             let (shared, indiv) = bcf_sections(&self.bytes).ok_or(RecordError::Truncated)?;
-            let fixed = Fixed::parse(shared).ok_or(RecordError::SharedTooShort { len: 0 })?;
+            let fixed = Fixed::parse(shared)?;
             StoredBytes::Bcf { shared, indiv, fixed }
         };
         Ok(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
@@ -231,8 +230,7 @@ impl Raw {
         } else {
             let (shared, indiv) =
                 bcf_sections(&self.bytes).ok_or_else(|| at.error(file, RecordError::Truncated))?;
-            let fixed = Fixed::parse(shared)
-                .ok_or_else(|| at.error(file, RecordError::SharedTooShort { len: 0 }))?;
+            let fixed = Fixed::parse(shared).map_err(|e| at.error(file, e))?;
             let info_start = self
                 .site
                 .decode_bcf(shared, fixed.n_allele, fixed.qual, file)

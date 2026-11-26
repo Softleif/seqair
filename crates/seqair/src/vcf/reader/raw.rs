@@ -42,8 +42,8 @@ pub(crate) struct Fixed {
 }
 
 impl Fixed {
-    /// The fixed fields of `shared`; `None` if it is shorter than 24 bytes.
-    pub(crate) fn parse(shared: &[u8]) -> Option<Self> {
+    /// The fixed fields of `shared`.
+    pub(crate) fn parse(shared: &[u8]) -> Result<Self, RecordError> {
         let &[
             r0,
             r1,
@@ -69,8 +69,10 @@ impl Fixed {
             s1,
             s2,
             n_fmt,
-        ] = shared.first_chunk::<24>()?;
-        Some(Self {
+        ] = shared.first_chunk::<24>().ok_or(RecordError::SharedTooShort {
+            len: u32::try_from(shared.len()).unwrap_or(u32::MAX),
+        })?;
+        Ok(Self {
             rid: i32::from_le_bytes([r0, r1, r2, r3]),
             pos: i32::from_le_bytes([p0, p1, p2, p3]),
             rlen: i32::from_le_bytes([l0, l1, l2, l3]),
