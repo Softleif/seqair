@@ -46,7 +46,6 @@ use crate::vcf::field_set::FieldSet;
 use crate::vcf::passthrough::{
     Action, FieldMap, FilterAction, FormatKeys, KeySlot, Plan, Shape, explain,
 };
-use crate::vcf::reader::DictId;
 use crate::vcf::reader::access::{MAX_PLOIDY, Stored, StoredRepr, text_value};
 use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_typed_int};
 use crate::vcf::reader::entries::scan_cells;
@@ -58,6 +57,7 @@ use crate::vcf::reader::text_value::{
     TextGt, TextNumber, parse_f32, parse_numbers, text_str as utf8,
 };
 use crate::vcf::reader::values::GtAlleles;
+use crate::vcf::reader::{DictId, Raw};
 use crate::vcf::record::Genotype;
 use crate::vcf::record_encoder::{ContigId, FieldId, FilterId};
 use crate::vcf::unified::check_ids;
@@ -74,25 +74,9 @@ use std::ops::{ControlFlow, Range};
 pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError> {
     let record = &mut *enc.record;
     let pending = &mut record.pending;
-    let (Some(raw), Some(map)) = (&mut pending.record, &pending.map) else {
-        return Err(VcfError::HeaderNotWritten);
-    };
+    let (seen, cells, keys) = (&mut pending.seen, &mut pending.cells, &mut pending.format_keys);
     let (out, out_indiv) = (&mut pending.out, &mut pending.out_indiv);
-    let written = raw.located().ok().and_then(|located| {
-        let plan = map.plan();
-        // The contig the reader gave the record, as the map translates it.
-        let contig = map.translated(located.contig).ok()?;
-        let walk = Walk {
-            map,
-            plan,
-            contig: &contig,
-            located,
-            seen: &mut pending.seen,
-            cells: &mut pending.cells,
-            format_keys: &mut pending.format_keys,
-            info: &[],
-            span: false,
-        };
+    let written = walk(&mut pending.record, pending.map.as_ref(), seen, cells, keys, |walk| {
         let parsed = Parsed {
             ints: &mut pending.ints,
             floats: &mut pending.floats,
@@ -113,8 +97,7 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError
             let to = Writing { edits: Unedited, parsed, rlen, unwritten, refused };
             write(&enc.inner, out, out_indiv, gts, walk, to)
         }
-    });
-    let Some(written) = written else { return Err(explain(raw, map)) };
+    })?;
     match &mut enc.inner {
         EncoderInner::Vcf(vcf) => {
             if written.n_format > 0 && vcf.n_samples == 0 {
@@ -198,6 +181,30 @@ pub(crate) fn stored_allele_count(located: &Located<'_>) -> u16 {
     }
 }
 
+/// Hand `read` the walk over the record a copy stores, read through
+/// `map` with the walk's scratch; where `read` gives up, the error
+/// `explain` finds in the record.
+fn walk<T>(
+    record: &mut Option<Raw>,
+    map: Option<&FieldMap>,
+    seen: &mut FieldSet,
+    cells: &mut Vec<Range<u32>>,
+    format_keys: &mut FormatKeys,
+    read: impl FnOnce(Walk<'_>) -> Option<T>,
+) -> Result<T, VcfError> {
+    let (Some(raw), Some(map)) = (record, map) else {
+        return Err(VcfError::HeaderNotWritten);
+    };
+    let found = raw.located().ok().and_then(|located| {
+        // The contig the reader gave the record, as the map translates it.
+        let contig = map.translated(located.contig).ok()?;
+        let plan = map.plan();
+        let (info, span) = (&[][..], false);
+        read(Walk { map, plan, contig: &contig, located, seen, cells, format_keys, info, span })
+    });
+    found.ok_or_else(|| explain(raw, map))
+}
+
 /// A walk over the record `enc` copies that writes nothing: `read` is
 /// handed the walk, its site columns read.
 fn inspect<T>(
@@ -205,27 +212,11 @@ fn inspect<T>(
     read: impl FnOnce(Walk<'_>) -> Option<T>,
 ) -> Result<T, VcfError> {
     let pending = &mut enc.record.pending;
-    let (Some(raw), Some(map)) = (&mut pending.record, &pending.map) else {
-        return Err(VcfError::HeaderNotWritten);
-    };
-    let found = raw.located().ok().and_then(|located| {
-        let plan = map.plan();
-        let contig = map.translated(located.contig).ok()?;
-        let mut walk = Walk {
-            map,
-            plan,
-            contig: &contig,
-            located,
-            seen: &mut pending.seen,
-            cells: &mut pending.cells,
-            format_keys: &mut pending.format_keys,
-            info: &[],
-            span: false,
-        };
+    let (seen, cells, keys) = (&mut pending.seen, &mut pending.cells, &mut pending.format_keys);
+    walk(&mut pending.record, pending.map.as_ref(), seen, cells, keys, |mut walk| {
         walk.site()?;
         read(walk)
-    });
-    found.ok_or_else(|| explain(raw, map))
+    })
 }
 
 // r[impl vcf_passthrough.edit.remove+2]
