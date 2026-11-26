@@ -82,7 +82,7 @@ pub(crate) enum StoredBytes<'a> {
     },
 }
 
-/// A record's parts as borrowed views: what a copy re-encodes from.
+/// A record's parts as borrowed views, for decoding it part by part.
 pub(crate) struct Views<'a> {
     pub(crate) contig: &'a ContigId,
     pub(crate) start: VcfPos,

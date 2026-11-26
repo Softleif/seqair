@@ -635,8 +635,8 @@ assert!(index.is_some());
 
 A record that is only passed on need not be decoded: [`Raw`] holds its bytes
 as stored and is copied the same way, and a tuple puts the components a
-decision reads beside it. A record emitted without an edit is then
-written in one walk over its bytes, with the same output as a `FullRecord`'s:
+decision reads beside it. Either way a record is written in one walk over
+its stored bytes, the fields edited spliced in, and the output is the same:
 
 ```rust
 use seqair::vcf::{FilterStatus, OutputFormat, Raw, Site, VcfFile, Writer};
@@ -717,6 +717,6 @@ output header declares them — as `String`, or, for a key VCF 4.5 reserves
 reads it — or the map is built with `.drop_undeclared()`: a writer cannot add
 header lines once records follow. Dropping never makes a record pass: one
 whose failed filters would all be dropped still fails the copy.
-Values are re-encoded, not copied as bytes, so the output is what bcftools
+Values are written again, not copied as bytes, so the output is what bcftools
 writes for the same records (`0.10` comes out `0.1`, integers take the
 smallest BCF type).

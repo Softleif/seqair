@@ -15,6 +15,19 @@
 
 #[path = "../src/pinned.rs"]
 mod pinned;
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::format_push_string,
+    clippy::format_collect,
+    dead_code,
+    reason = "test code building VCF text; each includer uses its part"
+)]
+#[path = "support/vcf_text.rs"]
+mod vcf_text;
+
+use vcf_text::{FORMAT, INFO, vcf_text, vcf_text_with};
 
 use hegel::prelude::*;
 use seqair::vcf::record_encoder::{FormatFieldDef, InfoFieldDef};
@@ -114,237 +127,6 @@ fn copies_of_the_test_files_print_as_the_originals() {
     }
 }
 
-// ── Generated VCF text ──────────────────────────────────────────────────
-
-/// `(ID, Number, Type)` of the INFO fields a generated header declares.
-const INFO: [(&str, &str, &str); 9] = [
-    ("DP", "1", "Integer"),
-    ("AF", "A", "Float"),
-    ("AD", "R", "Integer"),
-    ("IA", ".", "Integer"),
-    ("FA", ".", "Float"),
-    ("FL", "0", "Flag"),
-    ("S1", "1", "String"),
-    ("SS", ".", "String"),
-    ("END", "1", "Integer"),
-];
-
-/// FORMAT fields; DP and AD share their ids with INFO's.
-const FORMAT: [(&str, &str, &str); 6] = [
-    ("GT", "1", "String"),
-    ("DP", "1", "Integer"),
-    ("AD", "R", "Integer"),
-    ("FO", ".", "Float"),
-    ("XS", ".", "String"),
-    ("FT", "1", "String"),
-];
-
-const FLOATS: [&str; 7] = ["0.5", "-1", "1e-05", "3.14159", "100", "0", "2.5e+08"];
-
-fn int(tc: &TestCase) -> String {
-    let v = if tc.draw(gs::booleans()) {
-        tc.draw(gs::integers::<i32>().min_value(-1000).max_value(1000))
-    } else {
-        // The int32 reserved band (MISSING, END_OF_VECTOR, …) is not data.
-        tc.draw(gs::integers::<i32>().min_value(i32::MIN + 8))
-    };
-    v.to_string()
-}
-
-fn float(tc: &TestCase) -> String {
-    tc.draw(gs::sampled_from(FLOATS.to_vec())).to_owned()
-}
-
-/// A string value: one word, or for a field that may hold a list, words
-/// joined by `,` (which a copy must not percent-encode).
-fn word(tc: &TestCase, list: bool) -> String {
-    let n_words = if list { tc.draw(gs::integers::<usize>().min_value(1).max_value(3)) } else { 1 };
-    let words: Vec<String> = (0..n_words)
-        .map(|_| {
-            let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
-            (0..n).map(|_| tc.draw(gs::sampled_from(vec!['a', 'Z', '0', '_', '%']))).collect()
-        })
-        .collect();
-    words.join(",")
-}
-
-/// A value of a field declared `number`, `typ` in a record of `n_allele`
-/// alleles; `None` where the record cannot hold the field (`A` without ALT).
-fn value(tc: &TestCase, number: &str, typ: &str, n_allele: usize) -> Option<String> {
-    let count = match number {
-        "A" => n_allele - 1,
-        "R" => n_allele,
-        "." => tc.draw(gs::integers::<usize>().min_value(1).max_value(3)),
-        n => n.parse().unwrap(),
-    };
-    if count == 0 {
-        return None;
-    }
-    if tc.draw(gs::integers::<u8>().max_value(5)) == 0 {
-        return Some(".".to_owned());
-    }
-    let element = |tc: &TestCase| match typ {
-        "Integer" | "Float" if tc.draw(gs::integers::<u8>().max_value(5)) == 0 => ".".to_owned(),
-        "Integer" => int(tc),
-        "Float" => float(tc),
-        _ => word(tc, number == "."),
-    };
-    if typ == "String" {
-        return Some(element(tc));
-    }
-    Some((0..count).map(|_| element(tc)).collect::<Vec<_>>().join(","))
-}
-
-fn genotype(tc: &TestCase, n_allele: usize) -> String {
-    if tc.draw(gs::integers::<u8>().max_value(6)) == 0 {
-        return ".".to_owned();
-    }
-    let ploidy = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
-    let mut gt = String::new();
-    for i in 0..ploidy {
-        if i > 0 {
-            gt.push(if tc.draw(gs::booleans()) { '|' } else { '/' });
-        }
-        match tc.draw(gs::optional(gs::integers::<usize>().max_value(n_allele - 1))) {
-            Some(a) => gt.push_str(&a.to_string()),
-            None => gt.push('.'),
-        }
-    }
-    gt
-}
-
-fn shuffled<T: Clone>(tc: &TestCase, items: &[T]) -> Vec<T> {
-    let mut keyed: Vec<(u32, T)> =
-        items.iter().map(|i| (tc.draw(gs::integers::<u32>()), i.clone())).collect();
-    keyed.sort_by_key(|(k, _)| *k);
-    keyed.into_iter().map(|(_, i)| i).collect()
-}
-
-fn bases(tc: &TestCase) -> String {
-    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
-    (0..n).map(|_| tc.draw(gs::sampled_from(vec!['A', 'C', 'G', 'T']))).collect()
-}
-
-/// A VCF file: a header declaring [`INFO`], [`FORMAT`], two FILTERs and two
-/// contigs, and sorted records drawing on all of it.
-fn vcf_text(tc: &TestCase) -> String {
-    vcf_text_with(tc, false)
-}
-
-/// [`vcf_text`]; `gt`: every record with samples has GT.
-fn vcf_text_with(tc: &TestCase, gt: bool) -> String {
-    let version = tc.draw(gs::sampled_from(vec!["4.2", "4.3", "4.4", "4.5"]));
-    let n_samples = tc.draw(gs::integers::<usize>().max_value(3));
-    let mut text = format!("##fileformat=VCFv{version}\n");
-    text.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
-    text.push_str("##FILTER=<ID=q10,Description=\"q\">\n##FILTER=<ID=lowDP,Description=\"d\">\n");
-    for (id, n, t) in INFO {
-        text.push_str(&format!("##INFO=<ID={id},Number={n},Type={t},Description=\"i\">\n"));
-    }
-    for (id, n, t) in FORMAT {
-        text.push_str(&format!("##FORMAT=<ID={id},Number={n},Type={t},Description=\"f\">\n"));
-    }
-    text.push_str("##contig=<ID=chr1,length=100000>\n##contig=<ID=chr2,length=100000>\n");
-    text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
-    if n_samples > 0 {
-        text.push_str("\tFORMAT");
-        for i in 0..n_samples {
-            text.push_str(&format!("\tS{i}"));
-        }
-    }
-    text.push('\n');
-    let n_records = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
-    let mut sites: Vec<(usize, u32)> = (0..n_records)
-        .map(|_| {
-            let contig = tc.draw(gs::integers::<usize>().max_value(1));
-            (contig, tc.draw(gs::integers::<u32>().min_value(1).max_value(90_000)))
-        })
-        .collect();
-    sites.sort_unstable();
-    for (contig, pos) in sites {
-        let reference = bases(tc);
-        let n_alt = tc.draw(gs::integers::<usize>().max_value(2));
-        let alts: Vec<String> = (0..n_alt)
-            .map(|_| match tc.draw(gs::integers::<u8>().max_value(4)) {
-                0 => "<DEL>".to_owned(),
-                1 => "*".to_owned(),
-                _ => bases(tc),
-            })
-            .collect();
-        let n_allele = 1 + n_alt;
-        let ids = match tc.draw(gs::integers::<u8>().max_value(2)) {
-            0 => ".".to_owned(),
-            1 => format!("rs{}", tc.draw(gs::integers::<u16>())),
-            _ => {
-                format!("rs{};id{}", tc.draw(gs::integers::<u16>()), tc.draw(gs::integers::<u16>()))
-            }
-        };
-        let qual = if tc.draw(gs::booleans()) { float(tc) } else { ".".to_owned() };
-        let filter = tc.draw(gs::sampled_from(vec!["PASS", ".", "q10", "q10;lowDP"]));
-        let mut info = Vec::new();
-        for (id, n, t) in shuffled(tc, &INFO) {
-            if !tc.draw(gs::booleans()) {
-                continue;
-            }
-            match (id, t) {
-                (_, "Flag") => info.push(id.to_owned()),
-                ("END", _) => {
-                    let end = pos + tc.draw(gs::integers::<u32>().max_value(500));
-                    info.push(format!("END={end}"));
-                }
-                _ => {
-                    if let Some(v) = value(tc, n, t, n_allele) {
-                        info.push(format!("{id}={v}"));
-                    }
-                }
-            }
-        }
-        let info = if info.is_empty() { ".".to_owned() } else { info.join(";") };
-        let alt = if alts.is_empty() { ".".to_owned() } else { alts.join(",") };
-        let chrom = ["chr1", "chr2"][contig];
-        let mut line =
-            format!("{chrom}\t{pos}\t{ids}\t{reference}\t{alt}\t{qual}\t{filter}\t{info}");
-        if n_samples > 0 {
-            let mut keys: Vec<(&str, &str, &str)> = Vec::new();
-            if gt || tc.draw(gs::booleans()) {
-                keys.push(FORMAT[0]);
-            }
-            let rest: Vec<_> = FORMAT[1..]
-                .iter()
-                .copied()
-                .filter(|(id, ..)| id != &"AD" || n_allele > 0)
-                .collect();
-            keys.extend(shuffled(tc, &rest).into_iter().filter(|_| tc.draw(gs::booleans())));
-            if keys.is_empty() {
-                keys.push(FORMAT[1]);
-            }
-            let names: Vec<&str> = keys.iter().map(|(id, ..)| *id).collect();
-            line.push('\t');
-            line.push_str(&names.join(":"));
-            for _ in 0..n_samples {
-                let mut values: Vec<String> = keys
-                    .iter()
-                    .map(|(id, n, t)| {
-                        if *id == "GT" {
-                            genotype(tc, n_allele)
-                        } else {
-                            value(tc, n, t, n_allele).unwrap_or_else(|| ".".to_owned())
-                        }
-                    })
-                    .collect();
-                // A sample may drop trailing fields.
-                let keep = tc.draw(gs::integers::<usize>().min_value(1).max_value(values.len()));
-                values.truncate(keep);
-                line.push('\t');
-                line.push_str(&values.join(":"));
-            }
-        }
-        text.push_str(&line);
-        text.push('\n');
-    }
-    text
-}
-
 /// What noodles reads from `path`: every record, fully decoded, as text.
 /// htslib stores a FORMAT string no sample of the record holds as a NUL,
 /// which noodles reads as `""` (or `[""]` for `Number=.`); seqair writes the missing `.`, read as `None`.
@@ -370,8 +152,8 @@ fn noodles_bufs(path: &Path) -> Vec<noodles::vcf::variant::RecordBuf> {
 }
 
 // r[verify vcf_passthrough.copy+2]
-// r[verify vcf_passthrough.copy.encoder+2]
-// r[verify vcf_passthrough.copy.values]
+// r[verify vcf_passthrough.copy.encoder+3]
+// r[verify vcf_passthrough.copy.values+2]
 // r[verify vcf_passthrough.copy.equivalence]
 /// Generated VCF text, and its BCF from bcftools, copied into every format:
 /// bcftools prints every copy as it prints the input, and noodles reads each
@@ -616,7 +398,7 @@ fn copies_leave_the_reregistered_fields_out(
     }
 }
 
-// r[verify vcf_passthrough.copy.values]
+// r[verify vcf_passthrough.copy.values+2]
 /// A copied string keeps `%` and `,` as stored; a value encoded into BCF is
 /// stored as VCF text writes it (`r[bcf_writer.string_escape]`), so its copy
 /// is the same text.
@@ -647,7 +429,7 @@ fn copied_strings_are_written_as_stored() {
 // ── Removal and undeclared keys ─────────────────────────────────────────
 
 // r[verify vcf_passthrough.field_map.removed+2]
-// r[verify vcf_passthrough.edit.remove]
+// r[verify vcf_passthrough.edit.remove+2]
 /// Fields removed from the output header, or from each copied record, leave
 /// the copy as `bcftools annotate -x` leaves the input; a record whose
 /// failed filters are all removed passes. Removed from the header, the copy's
@@ -866,7 +648,7 @@ fn a_record_failing_only_dropped_filters_is_refused() {
 
 // ── Edits ───────────────────────────────────────────────────────────────
 
-// r[verify vcf_passthrough.edit+3]
+// r[verify vcf_passthrough.edit+4]
 // r[verify vcf_passthrough.edit.emit]
 /// `HiPhase`'s rewrite: every sample's GT replaced (phased, its ploidy kept),
 /// PS added as an optional integer, PF on some records, the input's String
@@ -974,7 +756,7 @@ impl tracing::Subscriber for WarnCounter {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-// r[verify vcf_passthrough.edit+3]
+// r[verify vcf_passthrough.edit+4]
 /// An encode replaces a copied field where it stands, appends a new one,
 /// and INFO may follow FORMAT; replacing warns of nothing.
 #[test]
@@ -1013,7 +795,7 @@ fn edits_replace_in_place_in_any_order() {
     }
 }
 
-// r[verify vcf_passthrough.edit.remove]
+// r[verify vcf_passthrough.edit.remove+2]
 /// Removing END shortens the record to its REF, which bcftools reports as
 /// the end of a BCF record without END.
 #[test]
@@ -1042,7 +824,7 @@ fn removing_end_takes_it_out_of_the_length() {
     assert_eq!(ends(&removed), "10 10\n20 21\n");
 }
 
-// r[verify vcf_passthrough.edit.remove]
+// r[verify vcf_passthrough.edit.remove+2]
 /// Removing GT forgets the ploidy `Number=G` counts are checked against: a
 /// copy's diploid GT asks three PL values of a biallelic site, none is
 /// checked without a GT, and a haploid GT encoded after removing it asks two.
@@ -1075,39 +857,31 @@ fn removing_gt_checks_number_g_against_the_new_ploidy() {
 
 // ── The transfer against re-encoding ────────────────────────────────────
 
-/// A copy's bytes, its index's, and how many records were transferred.
+/// A copy's bytes and its index's.
 #[derive(Debug, PartialEq)]
 struct Copied {
     bytes: Vec<u8>,
     index: Vec<u8>,
-    transferred: u64,
 }
 
-/// Copy every record of `file`, read as `F`, into `format` under `map`;
-/// `reencode`: through the record encoder, never the transfer.
+/// Copy every record of `file`, read as `F`, into `format` under `map`.
 fn copied<F: Fields + CopySource>(
     file: &VcfFile,
     map: &FieldMap,
     format: OutputFormat,
-    reencode: bool,
 ) -> Result<Copied, VcfError> {
     let mut bytes = Vec::new();
     let mut writer = Writer::new(&mut bytes, format).write_header(map.output())?;
     let mut reader = file.reader::<F>().open().map_err(VcfError::from)?;
     while let Some(record) = reader.next_record().map_err(VcfError::from)? {
-        let mut copy = writer.copy_record_with(map, record)?;
-        if reencode {
-            copy.reencode()?;
-        }
-        copy.emit()?;
+        writer.copy_record_with(map, record)?.emit()?;
     }
-    let transferred = writer.transferred_records();
     let (_, coordinates) = writer.finish()?;
     let mut index = Vec::new();
     if let Some(coordinates) = coordinates {
         coordinates.write(&mut index)?;
     }
-    Ok(Copied { bytes, index, transferred })
+    Ok(Copied { bytes, index })
 }
 
 /// `text` as the inputs a transfer reads: the VCF text itself, seqair's BCF
@@ -1127,24 +901,16 @@ fn inputs(text: &str) -> Vec<VcfFile> {
     files
 }
 
+// r[verify vcf_passthrough.raw]
 /// Generated records, as VCF text and as BCF, under a map that keeps
-/// everything or one that drops fields and a filter, are written to
-/// `format` byte for byte as
-/// re-encoding writes them, index included, whichever component carries
-/// them.
-fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
-    let mut text = vcf_text(tc);
-    // One record the transfer takes under every map drawn below, after the
-    // generated ones: a case in which nothing was transferred would compare
-    // re-encoding with itself.
-    let n_samples = text.lines().filter(|l| l.starts_with("#CHROM")).flat_map(|l| l.split('\t'));
-    let n_samples = n_samples.count().saturating_sub(9);
-    text.push_str("chr2\t95000\t.\tA\tC\t50\tPASS\tDP=7;FL");
-    if n_samples > 0 {
-        text.push_str("\tGT:DP");
-        text.push_str(&"\t0/1:5".repeat(n_samples));
-    }
-    text.push('\n');
+/// everything or one that drops fields and a filter, are copied alike
+/// whichever component carries them: the bytes and the index of a `Raw`
+/// copy are a `FullRecord` copy's, in every format. (That either is what a
+/// copy was before the transfer is held in `unified/fused.rs`, against the
+/// encoding it replaced.)
+#[hegel::test(test_cases = pinned::cases(40))]
+fn a_raw_copy_is_a_full_record_copy(tc: TestCase) {
+    let text = vcf_text(&tc);
     for file in inputs(&text) {
         let mut b = file.header().to_builder();
         if tc.draw(gs::booleans()) {
@@ -1161,41 +927,12 @@ fn transfer_is_reencoding(tc: &TestCase, format: OutputFormat) {
             }
         }
         let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
-        let oracle = copied::<FullRecord>(&file, &map, format, true).unwrap();
-        assert_eq!(oracle.transferred, 0);
-        for (name, got) in [
-            ("Raw", copied::<Raw>(&file, &map, format, false).unwrap()),
-            ("FullRecord", copied::<FullRecord>(&file, &map, format, false).unwrap()),
-            ("Raw, re-encoded", copied::<Raw>(&file, &map, format, true).unwrap()),
-        ] {
-            assert_eq!(got.transferred == 0, name.ends_with("re-encoded"), "{name}\n{text}");
-            assert_eq!(got.bytes, oracle.bytes, "{name} to {format:?}\n{text}");
-            assert_eq!(got.index, oracle.index, "{name} to {format:?}: the index\n{text}");
+        for format in FORMATS {
+            let raw = copied::<Raw>(&file, &map, format).unwrap();
+            let full = copied::<FullRecord>(&file, &map, format).unwrap();
+            assert_eq!(raw, full, "{format:?}\n{text}");
         }
     }
-}
-
-// r[verify vcf_passthrough.transfer+2]
-// r[verify vcf_passthrough.copy.encoder+2]
-// r[verify vcf_passthrough.plan]
-// r[verify vcf_passthrough.raw]
-#[hegel::test(test_cases = pinned::cases(60))]
-fn a_transfer_to_vcf_is_what_reencoding_writes(tc: TestCase) {
-    transfer_is_reencoding(&tc, OutputFormat::Vcf);
-}
-
-// r[verify vcf_passthrough.transfer+2]
-// r[verify vcf_passthrough.copy.encoder+2]
-#[hegel::test(test_cases = pinned::cases(60))]
-fn a_transfer_to_bgzf_vcf_is_what_reencoding_writes(tc: TestCase) {
-    transfer_is_reencoding(&tc, OutputFormat::VcfGz);
-}
-
-// r[verify vcf_passthrough.transfer+2]
-// r[verify vcf_passthrough.copy.encoder+2]
-#[hegel::test(test_cases = pinned::cases(60))]
-fn a_transfer_to_bcf_is_what_reencoding_writes(tc: TestCase) {
-    transfer_is_reencoding(&tc, OutputFormat::Bcf);
 }
 
 fn small_bcf() -> VcfFile {
@@ -1207,8 +944,8 @@ fn records_of(bytes: &[u8]) -> Vec<String> {
     text.lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect()
 }
 
-// r[verify vcf_passthrough.plan]
-// r[verify vcf_passthrough.transfer+2]
+// r[verify vcf_passthrough.plan+2]
+// r[verify vcf_passthrough.transfer+3]
 // r[verify vcf_passthrough.field_map.removed+2]
 /// A transferred record leaves out what the output header removed and
 /// passes when its only failed filter is gone; the record whose length
@@ -1221,8 +958,7 @@ fn a_transfer_drops_fields_and_remaps_filters() {
     b.remove_info("DP");
     b.remove_format("PS");
     let map = FieldMap::new(&file, &b.build().unwrap()).unwrap();
-    let got = copied::<Raw>(&file, &map, OutputFormat::Vcf, false).unwrap();
-    assert_eq!(got.transferred, 1);
+    let got = copied::<Raw>(&file, &map, OutputFormat::Vcf).unwrap();
     assert_eq!(
         records_of(&got.bytes),
         [
@@ -1242,14 +978,14 @@ fn a_raw_record_on_an_undeclared_contig_is_refused() {
     let text = SMALL.replace("chr2\t20\t", "chrX\t20\t");
     let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
     let map = FieldMap::new(&file, file.header()).unwrap();
-    let err = copied::<Raw>(&file, &map, OutputFormat::Bcf, false).unwrap_err();
+    let err = copied::<Raw>(&file, &map, OutputFormat::Bcf).unwrap_err();
     assert!(matches!(&err, VcfError::UndeclaredContig { name } if name == "chrX"), "{err:?}");
-    let full = copied::<FullRecord>(&file, &map, OutputFormat::Bcf, false).unwrap_err();
+    let full = copied::<FullRecord>(&file, &map, OutputFormat::Bcf).unwrap_err();
     assert_eq!(err.to_string(), full.to_string());
 }
 
-// r[verify vcf_passthrough.edit.lazy+2]
-// r[verify vcf_passthrough.edit+3]
+// r[verify vcf_passthrough.edit.lazy+3]
+// r[verify vcf_passthrough.edit+4]
 /// The first edit of a stored BCF record encodes all of it and then
 /// applies; a record left alone is transferred.
 #[test]
@@ -1283,7 +1019,6 @@ fn an_edit_of_a_stored_record_applies_to_the_whole_record() {
             _ => {}
         }
         copy.emit().unwrap();
-        assert_eq!(writer.transferred_records(), u64::from(edit == 3), "edit {edit}");
         writer.finish().unwrap();
         assert_eq!(records_of(&out), [expected], "edit {edit}");
     }
@@ -1308,8 +1043,8 @@ fn raw_is_the_stored_record() {
     }
 }
 
-// r[verify vcf_passthrough.plan]
-// r[verify vcf_passthrough.transfer+2]
+// r[verify vcf_passthrough.plan+2]
+// r[verify vcf_passthrough.transfer+3]
 // r[verify vcf_passthrough.field_map.contigs]
 /// An output header that orders the contigs differently gives them other
 /// tids: a transferred record is written under its contig's output tid,
@@ -1329,10 +1064,8 @@ fn a_transfer_writes_the_outputs_contig_index() {
     assert_ne!(file.header().contig("chr2").unwrap().tid(), output.contig("chr2").unwrap().tid());
     let map = FieldMap::new(&file, output).unwrap();
     for format in FORMATS {
-        let got = copied::<Raw>(&file, &map, format, false).unwrap();
-        assert_eq!(got.transferred, 1, "{format:?}");
-        let oracle = copied::<FullRecord>(&file, &map, format, true).unwrap();
-        assert_eq!((&got.bytes, &got.index), (&oracle.bytes, &oracle.index), "{format:?}");
+        let got = copied::<Raw>(&file, &map, format).unwrap();
+        assert_eq!(got, copied::<FullRecord>(&file, &map, format).unwrap(), "{format:?}");
         let written = VcfFile::from_bytes(got.bytes, None).unwrap();
         let contigs: Vec<String> = written
             .reader::<seqair::vcf::Locus>()
@@ -1353,38 +1086,27 @@ fn digest(bytes: &[u8]) -> u64 {
 }
 
 /// What a copy to `format` with index `kind` writes: the file and its index.
-fn copied_with_index(
-    file: &VcfFile,
-    format: OutputFormat,
-    kind: IndexKind,
-    reencode: bool,
-) -> (Vec<u8>, Vec<u8>, u64) {
+fn copied_with_index(file: &VcfFile, format: OutputFormat, kind: IndexKind) -> [Vec<u8>; 2] {
     let mut bytes = Vec::new();
     let mut writer =
         Writer::new(&mut bytes, format).index_kind(kind).write_header(file.header()).unwrap();
     let mut reader = file.reader::<Raw>().open().unwrap();
     while let Some(record) = reader.next_record().unwrap() {
-        let mut copy = writer.copy_record(record).unwrap();
-        if reencode {
-            copy.reencode().unwrap();
-        }
-        copy.emit().unwrap();
+        writer.copy_record(record).unwrap().emit().unwrap();
     }
-    let transferred = writer.transferred_records();
     let (_, coordinates) = writer.finish().unwrap();
     let mut index = Vec::new();
     coordinates.unwrap().write(&mut index).unwrap();
-    (bytes, index, transferred)
+    [bytes, index]
 }
 
-// r[verify vcf_passthrough.transfer+2]
-// r[verify vcf_passthrough.copy.encoder+2]
+// r[verify vcf_passthrough.transfer+3]
+// r[verify vcf_passthrough.copy.encoder+3]
 /// The test files copied to VCF text, BGZF VCF and BCF are, byte for byte,
 /// what seqair 0.11.0's `copy_record` wrote for them, before there was a
 /// transfer and before the encoder's value writers were shared: the whole
 /// VCF file, every BCF record as stored, and the compressed files with
-/// the indexes co-produced for them (CSI, and TBI for BGZF VCF). Both
-/// paths are held to it, so a mistake they share cannot pass as agreement.
+/// the indexes co-produced for them (CSI, and TBI for BGZF VCF).
 ///
 /// The compressed digests also hold the deflate implementation still: a
 /// libdeflate that compresses differently changes them without any change
@@ -1432,33 +1154,26 @@ fn copies_are_the_bytes_seqair_0_11_wrote() {
     for (name, vcf, bcf, gz_csi, gz_tbi, bcf_csi) in pinned {
         let file = VcfFile::open(data(name)).unwrap();
         let map = FieldMap::new(&file, file.header()).unwrap();
-        let n = file.reader::<Raw>().open().unwrap().into_iter().count() as u64;
-        for reencode in [false, true] {
-            let got = copied::<Raw>(&file, &map, OutputFormat::Vcf, reencode).unwrap();
-            // Every record of these files is transferred.
-            let transferred = if reencode { 0 } else { n };
-            assert_eq!(got.transferred, transferred, "{name}");
-            assert_eq!(digest(&got.bytes), vcf, "{name} to VCF, re-encoded: {reencode}");
-            let got = copied::<Raw>(&file, &map, OutputFormat::Bcf, reencode).unwrap();
-            let written = VcfFile::from_bytes(got.bytes, None).unwrap();
-            let mut records = Vec::new();
-            for record in written.reader::<Raw>().open().unwrap() {
-                records.extend_from_slice(record.unwrap().raw_bytes());
-            }
-            assert_eq!(digest(&records), bcf, "{name} to BCF, re-encoded: {reencode}");
-            for (format, kind, expected) in [
-                (OutputFormat::VcfGz, IndexKind::Csi, gz_csi),
-                (OutputFormat::VcfGz, IndexKind::Tbi, gz_tbi),
-                (OutputFormat::Bcf, IndexKind::Csi, bcf_csi),
-            ] {
-                let (bytes, index, count) = copied_with_index(&file, format, kind, reencode);
-                assert_eq!(count, transferred, "{name}");
-                assert_eq!(
-                    [digest(&bytes), digest(&index)],
-                    expected,
-                    "{name} to {format:?} with {kind:?}, re-encoded: {reencode}"
-                );
-            }
+        let got = copied::<Raw>(&file, &map, OutputFormat::Vcf).unwrap();
+        assert_eq!(digest(&got.bytes), vcf, "{name} to VCF");
+        let got = copied::<Raw>(&file, &map, OutputFormat::Bcf).unwrap();
+        let written = VcfFile::from_bytes(got.bytes, None).unwrap();
+        let mut records = Vec::new();
+        for record in written.reader::<Raw>().open().unwrap() {
+            records.extend_from_slice(record.unwrap().raw_bytes());
+        }
+        assert_eq!(digest(&records), bcf, "{name} to BCF");
+        for (format, kind, expected) in [
+            (OutputFormat::VcfGz, IndexKind::Csi, gz_csi),
+            (OutputFormat::VcfGz, IndexKind::Tbi, gz_tbi),
+            (OutputFormat::Bcf, IndexKind::Csi, bcf_csi),
+        ] {
+            let [bytes, index] = copied_with_index(&file, format, kind);
+            assert_eq!(
+                [digest(&bytes), digest(&index)],
+                expected,
+                "{name} to {format:?} with {kind:?}"
+            );
         }
     }
 }

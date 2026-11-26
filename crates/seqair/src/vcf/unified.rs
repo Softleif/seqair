@@ -3,10 +3,10 @@
 use super::alleles::Alleles;
 use super::bcf_encoding::*;
 use super::encoder::{BcfRecordEncoder, BcfValue, BgzfWrite, ContigHandle, FieldTracker};
+use super::error::KeyKind;
 use super::error::{RecordIdProblem, VcfError};
 use super::field_set::FieldSet;
-use super::header::{HeaderId, VcfHeader};
-use super::passthrough::Stage;
+use super::header::{HeaderId, Number, VcfHeader};
 use super::reader::rlen::{RlenColumns, RlenKeys, rlen};
 use super::record::Genotype;
 use super::record_encoder::{
@@ -41,7 +41,7 @@ pub struct Filtered;
 /// Record state: sample count declared, FORMAT fields may be encoded.
 pub struct WithSamples;
 
-// r[impl vcf_passthrough.edit+3]
+// r[impl vcf_passthrough.edit+4]
 // r[impl vcf_passthrough.edit.alleles]
 /// Record state: a copied record ([`Writer::copy_record`]), whose INFO and
 /// FORMAT fields may be encoded, replaced or removed in any order.
@@ -75,23 +75,38 @@ mod phase {
     use super::{RecordEncoder, VcfError};
 
     pub trait Sealed: Sized {
-        /// Called before a field is encoded or removed: an [`Edit`](super::Edit)
-        /// first encodes the record it copies, if it has not yet.
+        /// Called before a field is encoded or removed.
         fn before_field(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+            Ok(())
+        }
+
+        /// Called before a `Number=G` count is checked in a record that has
+        /// encoded no GT: a state that knows the ploidies some other way
+        /// sets them.
+        fn ploidies(_: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
             Ok(())
         }
     }
     impl Sealed for super::Filtered {}
     impl Sealed for super::WithSamples {}
-    // r[impl vcf_passthrough.edit.lazy+2]
+    #[cfg(test)]
+    impl Sealed for super::Reencoded {}
+    // r[impl vcf_passthrough.edit+4]
     impl Sealed for super::Edit {
+        /// The first edit of a copy clears the encoder's buffers: they hold
+        /// the fields the caller encodes, and nothing of the stored record.
         #[inline]
         fn before_field(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
-            // Checked here so that an encoded record's fields pay one compare.
-            if enc.record.pending.stage == super::Stage::Encoded {
-                return Ok(());
+            if !enc.record.pending.edited {
+                enc.record.pending.begin_edits();
+                enc.inner.begin_fields();
             }
-            crate::vcf::passthrough::reencode(enc)
+            Ok(())
+        }
+
+        /// The stored record's GT ploidies, unless the caller removed GT.
+        fn ploidies(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
+            super::fused::stored_ploidies(enc)
         }
     }
 }
@@ -105,6 +120,16 @@ impl InfoPhase for Edit {}
 pub trait FormatPhase: phase::Sealed {}
 impl FormatPhase for WithSamples {}
 impl FormatPhase for Edit {}
+
+/// A copy encoded field by field from the reader's values and then edited
+/// in place: how every copy was written before the transfer, kept as what
+/// the tests hold the transfer to (`passthrough/oracle.rs`).
+#[cfg(test)]
+pub struct Reencoded;
+#[cfg(test)]
+impl InfoPhase for Reencoded {}
+#[cfg(test)]
+impl FormatPhase for Reencoded {}
 
 // ── Writer ─────────────────────────────────────────────────────────────
 
@@ -199,9 +224,10 @@ pub(crate) struct RecordState {
     rlen: RlenState,
     /// Each sample's GT ploidy once GT is encoded, for `Number=G` counts
     /// (`r[record_encoder.count_check+3]`); empty before GT.
-    ploidies: Vec<usize>,
-    /// Buffers a passthrough copy gathers values in, reused across records.
-    pub(crate) copy: super::passthrough::CopyScratch,
+    pub(crate) ploidies: Vec<usize>,
+    /// Buffers the test oracle gathers values in.
+    #[cfg(test)]
+    pub(crate) copy: super::passthrough::oracle::CopyScratch,
     /// The written header and the field map `copy_record` built from it.
     pub(crate) implicit: super::passthrough::ImplicitMap,
     /// The record a copy has stored and not encoded yet.
@@ -256,10 +282,41 @@ impl RlenState {
         self.end.is_some() || self.svlen.is_some() || self.len.is_some()
     }
 
-    fn begin(&mut self, alleles: &Alleles) {
+    /// Forget the three fields of the record before, for a record whose
+    /// alleles are not known yet ([`Self::set_alleles`]).
+    fn clear_fields(&mut self) {
         self.end_text.clear();
         self.svlen_text.clear();
         self.len_text.clear();
+    }
+
+    /// The REF and ALT columns of the record, as [`Self::begin`] takes
+    /// them from its alleles.
+    fn set_alleles<'s>(&mut self, reference: &str, alts: impl Iterator<Item = &'s str>) {
+        if self.declared() {
+            self.reference.clear();
+            self.reference.extend_from_slice(reference.as_bytes());
+            self.alt.clear();
+            for (i, alt) in alts.enumerate() {
+                if i > 0 {
+                    self.alt.push(b',');
+                }
+                self.alt.extend_from_slice(alt.as_bytes());
+            }
+            if self.alt.is_empty() {
+                self.alt.push(b'.');
+            }
+        }
+    }
+
+    /// One more sample's values of FORMAT LEN, as VCF text writes them.
+    fn len_sample(&mut self, values: &[u8]) {
+        self.len_text.push(b'\t');
+        self.len_text.extend_from_slice(values);
+    }
+
+    fn begin(&mut self, alleles: &Alleles) {
+        self.clear_fields();
         if self.declared() {
             self.reference.clear();
             alleles.write_ref_into(&mut self.reference);
@@ -285,7 +342,7 @@ impl RlenState {
         Some(buf)
     }
 
-    // r[impl vcf_passthrough.edit.remove]
+    // r[impl vcf_passthrough.edit.remove+2]
     /// Forget INFO field `dict_idx` if the length depends on it.
     fn forget_info(&mut self, dict_idx: u32) {
         if self.end == Some(dict_idx) {
@@ -296,7 +353,7 @@ impl RlenState {
         }
     }
 
-    // r[impl vcf_passthrough.edit.remove]
+    // r[impl vcf_passthrough.edit.remove+2]
     /// Forget FORMAT field `dict_idx` if it is LEN.
     fn forget_format(&mut self, dict_idx: u32) {
         if self.len == Some(dict_idx) {
@@ -750,23 +807,31 @@ impl<W: Write> Writer<W, Ready> {
         })
     }
 
-    /// How many copies were transferred (`r[vcf_passthrough.transfer+2]`)
-    /// instead of re-encoded: for tests and measurements of the two paths.
-    #[doc(hidden)]
-    pub fn transferred_records(&self) -> u64 {
-        self.record.pending.transferred
+    // r[impl vcf_passthrough.edit.lazy+3]
+    /// An edit of a copy, the record it copies stored in `pending`;
+    /// `header` is the written one.
+    pub(crate) fn edit(&mut self, header: HeaderId) -> RecordEdit<'_> {
+        self.editing(header)
     }
 
-    // r[impl vcf_passthrough.edit.lazy+2]
-    /// An edit of a copy that holds no record yet; `header` is the written one.
-    pub(crate) fn edit(&mut self, header: HeaderId) -> RecordEdit<'_> {
+    /// An encoder in a state whose replacements are not warned of, with no
+    /// record begun.
+    fn editing<S>(&mut self, header: HeaderId) -> RecordEncoder<'_, S> {
         let mut inner = self.inner.encoder();
         match &mut inner {
             EncoderInner::Bcf(e) => e.editing = true,
             EncoderInner::Vcf(v) => v.editing = true,
         }
-        self.record.pending.stage = super::passthrough::Stage::Encoded;
+        self.record.ploidies.clear();
+        self.record.rlen.clear_fields();
+        self.record.pending.edited = false;
         RecordEncoder { inner, header, record: &mut self.record, _state: PhantomData }
+    }
+
+    /// The oracle's encoder (`passthrough/oracle.rs`).
+    #[cfg(test)]
+    pub(crate) fn reencoded(&mut self, header: HeaderId) -> RecordEncoder<'_, Reencoded> {
+        self.editing(header)
     }
 
     // r[impl record_encoder.finish+2]
@@ -983,7 +1048,7 @@ struct VcfEncoderFields<'a> {
     id_range: (usize, usize),
     n_samples: u32,
     filter_written: bool,
-    /// A passthrough edit (`r[vcf_passthrough.edit+3]`): replacing a field
+    /// A passthrough edit (`r[vcf_passthrough.edit+4]`): replacing a field
     /// is the point, so a duplicate is not warned of.
     editing: bool,
     info_tracker: &'a mut FieldTracker,
@@ -1186,10 +1251,19 @@ impl<'a, S> RecordEncoder<'a, S> {
             EncoderInner::Vcf(v) => usize::from(v.n_allele),
         }
     }
+}
 
+impl<S: phase::Sealed> RecordEncoder<'_, S> {
     // r[impl record_encoder.count_check+3]
     /// Check every non-empty sample's count; an empty sample is missing (`.`).
-    fn check_sample_counts<T>(&self, id: &FieldId, per_sample: &[&[T]]) -> Result<(), VcfError> {
+    fn check_sample_counts<T>(
+        &mut self,
+        id: &FieldId,
+        per_sample: &[&[T]],
+    ) -> Result<(), VcfError> {
+        if id.number == Number::Genotypes && self.record.ploidies.is_empty() {
+            S::ploidies(self)?;
+        }
         let n_allele = self.n_allele_count();
         per_sample.iter().enumerate().filter(|(_, s)| !s.is_empty()).try_for_each(|(i, s)| {
             let ploidy = self.record.ploidies.get(i).copied().filter(|&p| p > 0);
@@ -1221,6 +1295,33 @@ enum EncoderInner<'a> {
 const MAX_FORMAT_FIELDS: u8 = u8::MAX;
 
 impl EncoderInner<'_> {
+    /// Start the INFO and FORMAT fields of a record that has no columns
+    /// before them: the fields an edit of a copy encodes.
+    fn begin_fields(&mut self) {
+        match self {
+            Self::Bcf(enc) => {
+                enc.shared_buf.clear();
+                enc.indiv_buf.clear();
+                enc.info_tracker.clear();
+                enc.fmt_tracker.clear();
+                (enc.n_info, enc.n_fmt) = (0, 0);
+            }
+            Self::Vcf(vcf) => {
+                vcf.buf.clear();
+                vcf.fmt_keys.clear();
+                vcf.fmt_seen.clear();
+                vcf.info_tracker.clear();
+                vcf.info_count = 0;
+                // There is no FILTER column for the first field to close.
+                vcf.filter_written = true;
+                vcf.sample_bufs.resize_with(vcf.n_samples as usize, Vec::new);
+                for buf in vcf.sample_bufs.iter_mut() {
+                    buf.clear();
+                }
+            }
+        }
+    }
+
     /// Start a record, dropping whatever the buffers held.
     fn begin(
         &mut self,
@@ -1303,10 +1404,11 @@ impl<'a> RecordEncoder<'a, Begun> {
 }
 
 /// The steps from `begin_record` to the first field, on a borrowed encoder:
-/// what the typestate methods do, and what re-encoding a copy does to a
-/// [`RecordEdit`] it already handed out.
+/// what the typestate methods do, and what the test oracle does to an
+/// encoder it was handed (`passthrough/oracle.rs`).
 impl<S> RecordEncoder<'_, S> {
     /// Start a record over whatever the encoder holds.
+    #[cfg(test)]
     pub(crate) fn begin(
         &mut self,
         contig: &ContigId,
@@ -1361,25 +1463,7 @@ impl<S> RecordEncoder<'_, S> {
         ids: impl IntoIterator<Item = &'i str>,
     ) -> Result<(), VcfError> {
         let ids: SmallVec<&str, 4> = ids.into_iter().collect();
-        for (i, &id) in ids.iter().enumerate() {
-            let problem = if id.is_empty() {
-                Some(RecordIdProblem::Empty)
-            } else if id == "." {
-                Some(RecordIdProblem::Missing)
-            } else if id.chars().any(char::is_whitespace) {
-                Some(RecordIdProblem::Whitespace)
-            } else if id.contains(';') {
-                Some(RecordIdProblem::Semicolon)
-            } else {
-                None
-            };
-            if let Some(problem) = problem {
-                return Err(VcfError::InvalidRecordId { id: SmolStr::from(id), problem });
-            }
-            if ids.get(..i).is_some_and(|before| before.contains(&id)) {
-                return Err(VcfError::DuplicateRecordId { id: SmolStr::from(id) });
-            }
-        }
+        check_ids(&ids)?;
         // Written at the buffer's end, then moved over the old column: no allocation.
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -1409,6 +1493,31 @@ impl<S> RecordEncoder<'_, S> {
             }
         }
     }
+}
+
+// r[impl record_encoder.record_id]
+/// Check that each of `ids` is an identifier the ID column can hold, once.
+pub(crate) fn check_ids(ids: &[&str]) -> Result<(), VcfError> {
+    for (i, &id) in ids.iter().enumerate() {
+        let problem = if id.is_empty() {
+            Some(RecordIdProblem::Empty)
+        } else if id == "." {
+            Some(RecordIdProblem::Missing)
+        } else if id.chars().any(char::is_whitespace) {
+            Some(RecordIdProblem::Whitespace)
+        } else if id.contains(';') {
+            Some(RecordIdProblem::Semicolon)
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(VcfError::InvalidRecordId { id: SmolStr::from(id), problem });
+        }
+        if ids.get(..i).is_some_and(|before| before.contains(&id)) {
+            return Err(VcfError::DuplicateRecordId { id: SmolStr::from(id) });
+        }
+    }
+    Ok(())
 }
 
 /// Move the bytes appended to `buf` at `from..` over `range`, which they
@@ -1481,7 +1590,7 @@ impl BcfRecordEncoder<'_> {
     }
 }
 
-// r[impl vcf_passthrough.edit+3]
+// r[impl vcf_passthrough.edit+4]
 /// A field encoded twice into a new record is likely a bug; in an edit of a
 /// copy, replacing it is what the caller asked for.
 fn warn_twice(editing: bool, id: &FieldId) {
@@ -1815,8 +1924,8 @@ impl<'a> RecordEncoder<'a, Filtered> {
     }
     // r[impl record_encoder.emit]
     // r[impl record_encoder.emit_no_samples]
-    pub fn emit(self) -> Result<(), VcfError> {
-        emit_inner(self.inner, self.record)
+    pub fn emit(mut self) -> Result<(), VcfError> {
+        emit_inner(&mut self.inner, self.record)
     }
 }
 
@@ -1828,7 +1937,7 @@ pub(crate) enum Escape {
     /// …) would corrupt the line and disagree with the length-prefixed BCF
     /// encoding.
     Percent,
-    // r[impl vcf_passthrough.copy.values]
+    // r[impl vcf_passthrough.copy.values+2]
     /// A copied value, which the reader returns as stored: only TAB, LF, CR
     /// and the section's separator (`;` for INFO, `:` for FORMAT), which
     /// would break the line.
@@ -2312,25 +2421,20 @@ impl<S: FormatPhase> FormatEncoder for RecordEncoder<'_, S> {
 
 impl<'a> RecordEncoder<'a, WithSamples> {
     // r[impl record_encoder.emit]
-    pub fn emit(self) -> Result<(), VcfError> {
-        emit_inner(self.inner, self.record)
+    pub fn emit(mut self) -> Result<(), VcfError> {
+        emit_inner(&mut self.inner, self.record)
     }
 }
 
 // ── Edit: removal and emit ─────────────────────────────────────────────
 
-impl RecordEncoder<'_, Edit> {
-    // r[impl vcf_passthrough.edit.remove]
-    /// Remove INFO field `key` from the record, keeping the others in order;
-    /// whether it was there.
-    ///
-    /// # Errors
-    /// [`VcfError::ForeignKey`] for a key of another header.
-    pub fn remove_info<V>(&mut self, key: &InfoKey<V>) -> Result<bool, VcfError> {
-        let id = &key.0;
-        self.begin_field(id)?;
+impl<S> RecordEncoder<'_, S> {
+    // r[impl vcf_passthrough.edit.remove+2]
+    /// Take INFO field `id` out of the encoded fields, and out of the
+    /// record's length; whether it was among them.
+    pub(crate) fn take_info(&mut self, id: &FieldId) -> bool {
         self.record.rlen.forget_info(id.dict_idx());
-        Ok(match &mut self.inner {
+        match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let removed = enc.info_tracker.remove(enc.shared_buf, id.dict_idx(), false);
                 enc.n_info = enc.n_info.saturating_sub(u16::from(removed));
@@ -2341,18 +2445,14 @@ impl RecordEncoder<'_, Edit> {
                 vcf.info_count = vcf.info_count.saturating_sub(u16::from(removed));
                 removed
             }
-        })
+        }
     }
 
-    // r[impl vcf_passthrough.edit.remove]
-    /// Remove FORMAT field `key` from the record, for every sample, keeping
-    /// the others in order; whether it was there.
-    ///
-    /// # Errors
-    /// [`VcfError::ForeignKey`] for a key of another header.
-    pub fn remove_format<V>(&mut self, key: &FormatKey<V>) -> Result<bool, VcfError> {
-        let id = &key.0;
-        self.begin_field(id)?;
+    // r[impl vcf_passthrough.edit.remove+2]
+    /// Take FORMAT field `id` out of the encoded fields, for every sample,
+    /// and out of the record's length; whether it was among them. Without
+    /// an encoded GT there are no ploidies to count `Number=G` by.
+    pub(crate) fn take_format(&mut self, id: &FieldId) -> bool {
         self.record.rlen.forget_format(id.dict_idx());
         let removed = match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2378,32 +2478,85 @@ impl RecordEncoder<'_, Edit> {
         if removed && id.name() == "GT" {
             self.record.ploidies.clear();
         }
-        Ok(removed)
+        removed
+    }
+}
+
+#[cfg(test)]
+impl RecordEncoder<'_, Reencoded> {
+    /// [`RecordEdit::remove_info`], of a record that is all encoded.
+    pub(crate) fn remove_info_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
+        self.begin_field(id)?;
+        Ok(self.take_info(id))
+    }
+
+    /// [`RecordEdit::remove_format`], of a record that is all encoded.
+    pub(crate) fn remove_format_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
+        self.begin_field(id)?;
+        Ok(self.take_format(id))
+    }
+
+    pub(crate) fn emit(mut self) -> Result<(), VcfError> {
+        emit_inner(&mut self.inner, self.record)
+    }
+}
+
+impl RecordEncoder<'_, Edit> {
+    // r[impl vcf_passthrough.edit.remove+2]
+    /// Remove INFO field `key` from the record, keeping the others in order;
+    /// whether it was there.
+    ///
+    /// # Errors
+    /// [`VcfError::ForeignKey`] for a key of another header, and what the
+    /// stored record's INFO keys fail to be read with.
+    pub fn remove_info<V>(&mut self, key: &InfoKey<V>) -> Result<bool, VcfError> {
+        self.remove_info_id(&key.0)
+    }
+
+    pub(crate) fn remove_info_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
+        self.begin_field(id)?;
+        let encoded = self.take_info(id);
+        // Removed before: the stored field is gone already.
+        let stored = self.record.pending.removed_info.insert(id.dict_idx())
+            && fused::holds(self, KeyKind::Info, id.dict_idx())?;
+        Ok(encoded || stored)
+    }
+
+    // r[impl vcf_passthrough.edit.remove+2]
+    /// Remove FORMAT field `key` from the record, for every sample, keeping
+    /// the others in order; whether it was there.
+    ///
+    /// # Errors
+    /// [`VcfError::ForeignKey`] for a key of another header, and what the
+    /// stored record's FORMAT keys fail to be read with.
+    pub fn remove_format<V>(&mut self, key: &FormatKey<V>) -> Result<bool, VcfError> {
+        self.remove_format_id(&key.0)
+    }
+
+    pub(crate) fn remove_format_id(&mut self, id: &FieldId) -> Result<bool, VcfError> {
+        self.begin_field(id)?;
+        let encoded = self.take_format(id);
+        let stored = self.record.pending.removed_format.insert(id.dict_idx())
+            && fused::holds(self, KeyKind::Format, id.dict_idx())?;
+        if stored && id.name() == "GT" {
+            // Its ploidies are not to be read from the stored record now.
+            self.record.ploidies.clear();
+            self.record.pending.ploidies_settled = true;
+        }
+        Ok(encoded || stored)
     }
 
     // r[impl vcf_passthrough.edit.emit]
-    // r[impl vcf_passthrough.transfer+2]
+    // r[impl vcf_passthrough.transfer+3]
     /// Write the record (see [`RecordEncoder::<WithSamples>::emit`]).
     ///
     /// # Errors
-    /// For a copy that no edit has read yet, also what the record's
-    /// fields fail with (see
+    /// What the stored record's fields fail with (see
     /// [`Writer::copy_record_with`](super::Writer::copy_record_with)): a
     /// malformed value is [`VcfError::Read`]. Nothing of a failed record is
     /// written, and the writer takes the next one.
     pub fn emit(mut self) -> Result<(), VcfError> {
-        if self.record.pending.stage == Stage::Stored && fused::transfer(&mut self)? {
-            return Ok(());
-        }
-        super::passthrough::reencode(&mut self)?;
-        emit_inner(self.inner, self.record)
-    }
-
-    /// Encode the copied record now instead of leaving `emit` the choice:
-    /// the path the transfer is tested against.
-    #[doc(hidden)]
-    pub fn reencode(&mut self) -> Result<(), VcfError> {
-        super::passthrough::reencode(self)
+        fused::transfer(&mut self)
     }
 
     /// The allele count of a stored record, for the encoder's state queries.
@@ -2437,8 +2590,8 @@ fn remove_colon_field(buf: &mut Vec<u8>, idx: usize, total: usize) {
 // ── Emit ───────────────────────────────────────────────────────────────
 
 // r[impl record_encoder.rlen]
-fn emit_inner(mut inner: EncoderInner<'_>, record: &mut RecordState) -> Result<(), VcfError> {
-    match &mut inner {
+fn emit_inner(inner: &mut EncoderInner<'_>, record: &mut RecordState) -> Result<(), VcfError> {
+    match inner {
         EncoderInner::Bcf(enc) => {
             let rlen = record.rlen.compute(i64::from(enc.pos_0based), i64::from(enc.rlen));
             enc.set_rlen(i32::try_from(rlen).map_err(|_| overflow("rlen", rlen, "i32"))?);

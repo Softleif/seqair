@@ -367,6 +367,12 @@ pub enum VcfError {
     #[error("a record on {contig} at the telomere (POS 0) cannot be written")]
     TelomereRecord { contig: SmolStr },
 
+    // r[impl vcf_passthrough.transfer+3]
+    /// A bug in seqair: the copy refused a record its checks find nothing
+    /// wrong with.
+    #[error("a record on {contig} was not copied, and no reason was found (a bug in seqair)")]
+    NotTransferred { contig: SmolStr },
+
     // r[impl vcf_passthrough.undeclared+2]
     #[error("{kind} {name} is declared by neither the input nor the output header")]
     UndeclaredField { kind: KeyKind, name: SmolStr },
