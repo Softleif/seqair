@@ -234,14 +234,14 @@ impl<W: Write> BamWriter<W> {
     }
 
     // r[impl bam_writer.record_size_limit]
-    // r[impl bam_writer.validate_before_write]
+    // r[impl bam_writer.validate_before_write+2]
     // r[impl bam_writer.index_record_dispatch]
     // r[impl bam_writer.flush_before_record]
     // r[impl bam_writer.insertion_order]
     // r[impl bam_writer.index_sort_order]
     /// Common post-encode path shared by `write` and `write_store_record`:
-    /// validate size, validate indexability, write the BGZF block, then push
-    /// to the index. `self.buf` must already hold the record bytes (without
+    /// validate size, indexability and sort order, write the BGZF block,
+    /// then push to the index. `self.buf` must already hold the record bytes (without
     /// the 4-byte `block_size` prefix). `beg`/`end_pos` are the BAI inputs;
     /// for unmapped records the helper collapses `end` to `beg`+1.
     fn finalize_record(
@@ -260,6 +260,16 @@ impl<W: Write> BamWriter<W> {
         // writer.
         if self.index.is_some() && tid.is_none() && !is_unmapped {
             return Err(BamWriteError::MappedWithoutReference);
+        }
+        // Placed unmapped: beg = end = pos. Mapped: end = end_pos.
+        let end = if is_unmapped { beg } else { end_pos };
+        let end = end.max(beg.saturating_add(1));
+        // What the index refuses (out of order, past its range) is refused
+        // before the stream too.
+        if let Some(index) = &self.index
+            && let Some(tid) = tid.map(Tid::as_u32)
+        {
+            index.check(tid, beg, end)?;
         }
 
         // Safe: buf.len() <= MAX_RECORD_SIZE (2 MiB) < i32::MAX, checked above.
@@ -280,8 +290,7 @@ impl<W: Write> BamWriter<W> {
         self.bgzf.write_all(&self.buf)?;
 
         // Push to index after writing (offset convention: offset AFTER the
-        // record). Sort validation is delegated to `IndexBuilder::push()`.
-        // Fully unmapped records (no reference) are only counted.
+        // record). Fully unmapped records (no reference) are only counted.
         if let Some(ref mut index) = self.index
             && tid.is_none()
         {
@@ -291,9 +300,6 @@ impl<W: Write> BamWriter<W> {
             && let Some(tid) = tid.map(Tid::as_u32)
         {
             let voff = self.bgzf.index_offset();
-            // Placed unmapped: beg = end = pos. Mapped: end = end_pos.
-            let end = if is_unmapped { beg } else { end_pos };
-            let end = end.max(beg.saturating_add(1));
             if is_unmapped {
                 index.push_unmapped(tid, beg, end, voff)?;
             } else {
