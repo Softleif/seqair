@@ -338,6 +338,31 @@ impl Framed {
         Ok(())
     }
 
+    // r[impl vcf_reader.limits.growth]
+    /// Append the next bytes to `out` until it holds `len`. `out` grows with
+    /// what arrives, not to `len` up front, doubling but never past `len`: a
+    /// record that claims more than the input holds allocates at most twice
+    /// what the input holds, and a whole one no more than its length.
+    fn read_extend(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), BgzfError> {
+        while let Some(rest) = len.checked_sub(out.len())
+            && rest > 0
+        {
+            let available = self.fill()?;
+            let n = available.len().min(rest);
+            if n == 0 {
+                return Err(BgzfError::UnexpectedEof);
+            }
+            if out.spare_capacity_mut().len() < n {
+                let need = out.len().saturating_add(n);
+                let want = out.len().saturating_mul(2).clamp(need, len);
+                out.reserve_exact(want.saturating_sub(out.len()));
+            }
+            out.extend_from_slice(available.get(..n).unwrap_or_default());
+            self.advance(n);
+        }
+        Ok(())
+    }
+
     /// The virtual offset of the next byte; `None` for plain text.
     #[inline]
     fn virtual_offset(&mut self) -> Option<VirtualOffset> {
@@ -751,14 +776,11 @@ impl<P> Core<P> {
             e.into_read_error(at, file)
         };
         scratch.clear();
-        let mut copied = 0;
         if head_read {
             scratch.extend_from_slice(&head);
-            copied = head.len();
         }
-        scratch.resize(if wants_indiv { end } else { shared_end }, 0);
         input
-            .read_exact_into(scratch.get_mut(copied..).unwrap_or_default())
+            .read_extend(scratch, if wants_indiv { end } else { shared_end })
             .map_err(|e| framing(e.into()))?;
         if !wants_indiv {
             skip_bytes(input, u64::from(l_indiv)).map_err(framing)?;
