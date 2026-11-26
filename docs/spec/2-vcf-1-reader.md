@@ -8,8 +8,8 @@ What a reader decodes is chosen by a `Fields` type ([VCF/BCF Fields](./2-vcf-2-f
 
 ## Opening
 
-r[vcf_reader.formats]
-The reader MUST read plain-text VCF, BGZF-compressed VCF and BCF 2.2 (BGZF-framed, at any compression level including 0). The format MUST be detected from the content — BGZF magic, then the decompressed `BCF\x02\x02` magic or `##fileformat=` — never from the file extension. A gzip stream that is not BGZF MUST be rejected with a typed error that suggests `bgzip`. BCF 2.1 (`BCF\x02\x01`) MUST be rejected with a typed error.
+r[vcf_reader.formats+2]
+The reader MUST read plain-text VCF, BGZF-compressed VCF and BCF 2.2 (BGZF-framed, at any compression level including 0). The format MUST be detected from the content — BGZF magic, then the decompressed `BCF\x02\x02` magic or `##fileformat=` — never from the file extension. The decompressed magic and the header MUST be read across BGZF blocks of any size, down to one byte, with or without records after the header, as bcftools reads them. A gzip stream that is not BGZF MUST be rejected with a typed error that suggests `bgzip`. BCF 2.1 (`BCF\x02\x01`) MUST be rejected with a typed error.
 
 r[vcf_reader.file+2]
 `VcfFile::open(path)` MUST parse the header (`r[vcf_header.parse]`) and locate an index by the names of `r[index.locate]` (VCF: `csi`, then `tbi`; BCF: `csi`). `VcfFile::from_bytes(data, index)` takes the index's bytes and MUST tell TBI from CSI by content (BGZF-compressed or not). A missing index MUST NOT fail the open: sequential reading works without one, `has_index()` is `false`, and only a query or `partitions` fails, with `VcfReadError::NoIndex`. An index that exists but does not parse MUST fail the open.

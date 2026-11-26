@@ -87,7 +87,7 @@ pub enum OpenError {
     #[error("the header text is not UTF-8")]
     HeaderNotUtf8 { source: Utf8Error },
 
-    // r[impl vcf_reader.formats]
+    // r[impl vcf_reader.formats+2]
     #[error("the input is gzip-compressed but not BGZF; recompress it with `bgzip`")]
     NotBgzf,
 

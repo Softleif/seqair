@@ -8,7 +8,7 @@ use super::query::Partition;
 use super::region_index::VcfIndex;
 use super::rlen::RlenKeys;
 use super::stream::ReaderBuilder;
-use crate::bam::bgzf::{BgzfStream, VirtualOffset, find_bsize};
+use crate::bam::bgzf::{BgzfError, BgzfStream, VirtualOffset, find_bsize};
 use crate::io::{IndexBuilder, IndexError};
 use crate::vcf::header::{MAX_HEADER_TEXT, VcfHeader, VcfVersion};
 use crate::vcf::record_encoder::{ContigId, FilterId};
@@ -478,7 +478,7 @@ pub(crate) enum Container {
     Plain,
 }
 
-// r[impl vcf_reader.formats]
+// r[impl vcf_reader.formats+2]
 /// The container `prefix` (the file's first bytes) starts with.
 pub(crate) fn container(prefix: &[u8]) -> Container {
     if !prefix.starts_with(&GZIP_MAGIC) {
@@ -526,13 +526,7 @@ fn read_header(mut input: Input) -> Result<HeaderStart, OpenError> {
         }
         Container::Bgzf => {
             let mut stream = BgzfStream::new(input);
-            let format = format_of(stream.fill()?, true)?;
-            let (header, len, lines) = if format == VcfFormat::Bcf {
-                let (header, len) = read_bcf_header(&mut stream)?;
-                (header, len, 0)
-            } else {
-                read_text_header(&mut stream)?
-            };
+            let (format, header, len, lines) = read_bgzf_header(&mut stream)?;
             // r[impl vcf_reader.file.header_only]
             // No fill: where the header ends in its block, or at a block's end
             // (the next block's start), is known without inflating more.
@@ -542,11 +536,51 @@ fn read_header(mut input: Input) -> Result<HeaderStart, OpenError> {
     }
 }
 
+// r[impl vcf_reader.formats+2]
+/// The format of a BGZF input, its header, the bytes it took and (VCF text)
+/// its lines. The magic is read as far as it is needed, across blocks: a
+/// block can be as short as one byte.
+pub(crate) fn read_bgzf_header(
+    stream: &mut BgzfStream<Input>,
+) -> Result<(VcfFormat, VcfHeader, u64, u64), OpenError> {
+    let mut magic = Vec::with_capacity(VCF_MAGIC.len());
+    read_up_to(stream, &mut magic, BCF_MAGIC.len())?;
+    if !magic.starts_with(b"BCF") {
+        read_up_to(stream, &mut magic, VCF_MAGIC.len())?;
+    }
+    let format = format_of(&magic, true)?;
+    if format == VcfFormat::Bcf {
+        let (header, len) = read_bcf_header(stream)?;
+        return Ok((format, header, len, 0));
+    }
+    let (header, len, lines) = read_text_header(&mut magic.as_slice().chain(&mut *stream))?;
+    Ok((format, header, len, lines))
+}
+
+/// Append to `out` until it holds `len` bytes or the stream ends.
+fn read_up_to(
+    stream: &mut BgzfStream<Input>,
+    out: &mut Vec<u8>,
+    len: usize,
+) -> Result<(), BgzfError> {
+    let mut filled = out.len();
+    out.resize(len.max(filled), 0);
+    while let Some(rest) = out.get_mut(filled..)
+        && !rest.is_empty()
+    {
+        match stream.read_up_to(rest)? {
+            0 => break,
+            n => filled = filled.saturating_add(n),
+        }
+    }
+    out.truncate(filled);
+    Ok(())
+}
+
 /// A BCF header after its magic, and the bytes it took.
 pub(crate) fn read_bcf_header(
     stream: &mut BgzfStream<Input>,
 ) -> Result<(VcfHeader, u64), OpenError> {
-    stream.advance(BCF_MAGIC.len());
     let mut l_text = [0u8; 4];
     stream.read_exact_into(&mut l_text)?;
     let l_text = u32::from_le_bytes(l_text) as usize;
@@ -728,7 +762,7 @@ mod tests {
         assert_eq!(table.by_name(&header, "chrM").tid(), 2);
     }
 
-    // r[verify vcf_reader.formats]
+    // r[verify vcf_reader.formats+2]
     #[test]
     fn formats_are_detected_from_content() {
         assert!(matches!(container(b"BCF\x02\x02"), Container::Plain));

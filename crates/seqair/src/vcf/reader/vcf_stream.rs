@@ -1,11 +1,11 @@
 //! [`VcfStream`]: VCF or BCF from input that cannot seek — a pipe, standard
 //! input (`r[vcf_reader.stream+2]`).
 
-use super::error::{OpenError, VcfFormat, VcfReadError};
+use super::error::{OpenError, VcfReadError};
 use super::fields::{Fields, SampleSel};
 use super::file::{
     Container, DataStart, FILE_BUFFER, HeaderStart, Input, Source, VcfFile, container, format_of,
-    read_bcf_header, read_text_header,
+    read_bgzf_header, read_text_header,
 };
 use super::stream::{Framed, Reader, ReaderBuilder, Start, batches};
 use crate::bam::bgzf::{BgzfStream, SharedPool, Workers};
@@ -152,13 +152,7 @@ fn read_stream_header(
         }
         Container::Bgzf => {
             let mut stream = BgzfStream::builder(input).workers(workers).build();
-            let format = format_of(stream.fill()?, true)?;
-            let (header, len, lines) = if format == VcfFormat::Bcf {
-                let (header, len) = read_bcf_header(&mut stream)?;
-                (header, len, 0)
-            } else {
-                read_text_header(&mut stream)?
-            };
+            let (format, header, len, lines) = read_bgzf_header(&mut stream)?;
             Ok(((format, header, DataStart::After(len), lines), Framed::Bgzf(Box::new(stream))))
         }
     }
