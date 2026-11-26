@@ -2524,8 +2524,10 @@ impl RecordEncoder<'_, Edit> {
     /// Remove INFO field `key` from the record, keeping the others in order;
     /// whether it was there.
     ///
-    /// Only the stored record's INFO keys are read for the answer: `true`
-    /// says nothing of its values, which [`emit`](Self::emit) may refuse.
+    /// The stored record's site columns (ID, alleles, QUAL, FILTER) and its
+    /// INFO keys and their layout are read for the answer, and fail it if
+    /// they cannot be read; the values are not, so `true` does not mean
+    /// that [`emit`](Self::emit) takes the record.
     ///
     /// # Errors
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
@@ -2547,8 +2549,11 @@ impl RecordEncoder<'_, Edit> {
     /// Remove FORMAT field `key` from the record, for every sample, keeping
     /// the others in order; whether it was there.
     ///
-    /// Only the stored record's FORMAT keys are read for the answer: `true`
-    /// says nothing of its values, which [`emit`](Self::emit) may refuse.
+    /// The stored record's site columns (ID, alleles, QUAL, FILTER) and its
+    /// FORMAT keys and their layout (each sample's cells of a VCF line,
+    /// every GT's syntax) are read for the answer, and fail it if they
+    /// cannot be read; the other values are not, so `true` does not mean
+    /// that [`emit`](Self::emit) takes the record.
     ///
     /// # Errors
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
