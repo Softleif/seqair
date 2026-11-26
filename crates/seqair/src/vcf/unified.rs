@@ -10,7 +10,7 @@ use super::header::{HeaderId, Number, VcfHeader};
 use super::reader::rlen::{RlenColumns, RlenKeys, rlen};
 use super::record::Genotype;
 use super::record_encoder::{
-    ContigId, FieldId, FilterId, FormatEncoder, FormatKey, InfoEncoder, InfoKey,
+    ContigId, FieldId, FilterId, FormatEncoder, FormatKey, InfoEncoder, InfoKey, check_samples,
 };
 use super::writer::{needs_percent, percent_encode_into, push_percent, write_float_g};
 use super::{IndexKind, OutputFormat};
@@ -2111,9 +2111,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         values: &[&str],
         escape: Escape,
     ) -> Result<(), VcfError> {
+        check_samples(self.n_samples_inner(), values.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(values.len(), self.n_samples_inner(), "one string per sample");
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
                 let stored: SmallVec<std::borrow::Cow<'_, [u8]>, 8> =
@@ -2139,18 +2139,17 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
 // ── WithSamples: FormatEncoder ─────────────────────────────────────────
 
 // r[impl record_encoder.format_encoder+2]
-// `sample_bufs[i]` is indexed with `i` in `0..values.len()`; each method asserts
-// `values.len() == n_samples()` up front, and `sample_bufs` is sized to
-// `n_samples()` in `begin_samples()`. The typed `FormatKey::encode` wrappers
-// return `SampleCountMismatch` for the same condition; the `debug_assert`s catch
-// direct (untyped) trait calls that bypass that check.
+// `sample_bufs[i]` is indexed with `i` in `0..values.len()`; each method fails
+// with `SampleCountMismatch` unless `values.len() == n_samples()`, before
+// anything else, and `sample_bufs` is sized to `n_samples()` in
+// `begin_samples()`.
 #[allow(clippy::indexing_slicing, reason = "i < values.len() == n_samples() == sample_bufs.len()")]
 impl<S: FormatPhase> RecordEncoder<'_, S> {
     // r[impl record_encoder.mixed_ploidy]
     fn put_format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), gts.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(gts.len(), self.n_samples(), "one GT per sample");
 
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2181,9 +2180,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn put_format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), values.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().copied())?;
         // r[impl record_encoder.rlen]
         if let Some(buf) = self.record.rlen.format_target(id.dict_idx()) {
@@ -2219,9 +2218,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn put_format_float(&mut self, id: &FieldId, values: &[f32]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), values.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().copied())?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2254,9 +2253,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
     // r[impl record_encoder.format_scalar_opt]
     // r[impl record_encoder.reserved_rejection+2]
     fn put_format_int_opt(&mut self, id: &FieldId, values: &[Option<i32>]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), values.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_ints(id.name(), values.iter().filter_map(|v| *v))?;
         // r[impl record_encoder.rlen]
         if let Some(buf) = self.record.rlen.format_target(id.dict_idx()) {
@@ -2302,9 +2301,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         id: &FieldId,
         values: &[Option<f32>],
     ) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), values.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(values.len(), self.n_samples(), "one value per sample");
         reject_reserved_floats(id.name(), values.iter().filter_map(|v| *v))?;
         match &mut self.inner {
             EncoderInner::Bcf(enc) => {
@@ -2338,9 +2337,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn put_format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), per_sample.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_ints(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
         // r[impl record_encoder.rlen]
@@ -2377,9 +2376,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
     }
     // r[impl record_encoder.reserved_rejection+2]
     fn put_format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), per_sample.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_floats(id.name(), per_sample.iter().flat_map(|s| s.iter().copied()))?;
         match &mut self.inner {
@@ -2413,9 +2412,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         id: &FieldId,
         per_sample: &[&[Option<f32>]],
     ) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), per_sample.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         reject_reserved_floats(
             id.name(),
@@ -2451,9 +2450,9 @@ impl<S: FormatPhase> RecordEncoder<'_, S> {
         id: &FieldId,
         per_sample: &[&[Option<i32>]],
     ) -> Result<(), VcfError> {
+        check_samples(self.n_samples(), per_sample.len())?;
         self.begin_field(id)?;
         S::format_room(self, id)?;
-        debug_assert_eq!(per_sample.len(), self.n_samples(), "one slice per sample");
         self.check_sample_counts(id, per_sample)?;
         let concrete = || per_sample.iter().flat_map(|s| s.iter().filter_map(|v| *v));
         reject_reserved_ints(id.name(), concrete())?;

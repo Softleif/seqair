@@ -259,3 +259,49 @@ fn a_failed_write_names_no_record() {
         }
     }
 }
+
+// r[verify vcf_passthrough.error_position]
+/// A FORMAT edit with a value too many or too few, in the loop over
+/// `copy_record`, fails with `SampleCountMismatch` naming the record it was
+/// made on, whichever FORMAT handle made it.
+#[hegel::test(test_cases = pinned::cases(40))]
+fn a_sample_count_mismatch_names_its_record(tc: TestCase) {
+    let n_samples = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let records = tc.draw(gs::integers::<usize>().min_value(1).max_value(50));
+    let text = many_records(records, n_samples, tc.draw(gs::integers::<u64>()));
+    let k = tc.draw(gs::integers::<usize>().max_value(records - 1));
+    let wrong = if tc.draw(gs::booleans()) { n_samples + 1 } else { n_samples - 1 };
+    let handle = tc.draw(gs::integers::<u8>().max_value(2));
+    let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
+    let header = file.header();
+    let dp: seqair::vcf::FormatInt = header.format_key("DP").unwrap();
+    let gt: seqair::vcf::FormatGt = header.format_key("GT").unwrap();
+    for format in FORMATS {
+        let mut writer = Writer::new(Vec::new(), format).write_header(header).unwrap();
+        let mut reader = file.reader::<(Locus, Raw)>().open().unwrap();
+        let mut i = 0;
+        let mut failed = None;
+        while let Some((locus, raw)) = reader.next_record().unwrap() {
+            let mut edit = writer.copy_record(raw).unwrap();
+            if i == k {
+                let result = match handle {
+                    0 => dp.encode(&mut edit, &vec![1; wrong]),
+                    1 => dp.encode_opt(&mut edit, &vec![None; wrong]),
+                    _ => gt.encode(&mut edit, &vec![seqair::vcf::Genotype::haploid(0); wrong]),
+                };
+                let error = result.unwrap_err();
+                failed = Some((error, locus.contig().name().clone(), locus.start().to_string()));
+            }
+            edit.emit().unwrap();
+            i += 1;
+        }
+        let (error, chrom, pos) = failed.unwrap();
+        assert!(
+            matches!(error.without_record(), VcfError::SampleCountMismatch { .. }),
+            "{error:?}"
+        );
+        let at = error.record_at().unwrap_or_else(|| panic!("{format:?}: {error:?}"));
+        assert_eq!(at.number, Some(k as u64 + 1), "{error}");
+        assert!(error.to_string().starts_with(&format!("{chrom}:{pos}: ")), "{error}");
+    }
+}
