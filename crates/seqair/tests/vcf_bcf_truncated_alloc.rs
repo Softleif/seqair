@@ -14,8 +14,11 @@
 mod pinned;
 
 use hegel::prelude::*;
+use seqair::io::BgzfError;
 use seqair::io::BgzfWriter;
-use seqair::vcf::{Locus, OutputFormat, Raw, RecordError, VcfFile, VcfReadError, Writer};
+use seqair::vcf::{
+    Locus, OpenError, OutputFormat, Raw, RecordError, VcfFile, VcfHeaderError, VcfReadError, Writer,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Read as _;
@@ -153,4 +156,52 @@ fn a_buffer_grows_to_the_record_and_no_further() {
     let (largest, read) = largest_allocation(|| reader.read().map(|r| r.is_some()));
     assert!(read.is_err());
     assert!(largest <= claimed as usize + 8 + SLACK, "{largest} bytes allocated for {claimed}");
+}
+
+/// A BCF whose header text claims `l_text` bytes and holds `held` of them.
+fn header_cut_short(l_text: u32, held: usize) -> Vec<u8> {
+    let mut bcf = b"BCF\x02\x02".to_vec();
+    bcf.extend_from_slice(&l_text.to_le_bytes());
+    bcf.extend((0..held).map(|i| b"##x\n"[i % 4]));
+    let mut out = BgzfWriter::new(Vec::new());
+    out.write_all(&bcf).unwrap();
+    out.finish().unwrap()
+}
+
+// r[verify vcf_reader.limits.growth]
+// r[verify vcf_reader.limits+2]
+/// A BCF header that claims up to the 256 MiB limit and holds less fails
+/// to open as input cut short, as before, and opening it allocates no more
+/// than twice what it holds, nor more than it claims; one past the limit
+/// is refused as too large.
+#[hegel::test(test_cases = pinned::cases(30))]
+fn a_header_cut_short_allocates_what_it_holds(tc: TestCase) {
+    let max = 256u32 << 20;
+    let most = if tc.draw(gs::booleans()) { 4 << 20 } else { max };
+    let l_text = tc.draw(gs::integers::<u32>().min_value(1).max_value(most));
+    let held = tc.draw(gs::integers::<usize>().max_value((l_text as usize - 1).min(4 << 20)));
+    let bytes = header_cut_short(l_text, held);
+    let (largest, opened) = largest_allocation(|| VcfFile::from_bytes(bytes, None).map(drop));
+    let error = opened.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            VcfReadError::Open { source: OpenError::Bgzf(BgzfError::UnexpectedEof), .. }
+        ),
+        "{error:?}"
+    );
+    let bound = (2 * held).min(l_text as usize) + SLACK;
+    assert!(largest <= bound, "{largest} bytes allocated for {held} held of {l_text}");
+
+    let too_large = VcfFile::from_bytes(header_cut_short(max + 1, held), None).unwrap_err();
+    assert!(
+        matches!(
+            &too_large,
+            VcfReadError::Open {
+                source: OpenError::Header(VcfHeaderError::TextTooLarge { .. }),
+                ..
+            }
+        ),
+        "{too_large:?}"
+    );
 }

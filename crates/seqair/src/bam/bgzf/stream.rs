@@ -502,6 +502,29 @@ impl<R: Read> BgzfStream<R> {
         Ok(())
     }
 
+    // r[impl vcf_reader.limits.growth]
+    /// Append the next bytes to `out` until it holds `len`, growing it as
+    /// they arrive ([`reserve_toward`]).
+    ///
+    /// # Errors
+    /// [`BgzfError::UnexpectedEof`] if the stream ends first, or as
+    /// [`Self::fill`].
+    pub(crate) fn read_extend(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), BgzfError> {
+        while let Some(rest) = len.checked_sub(out.len())
+            && rest > 0
+        {
+            let available = self.fill()?;
+            let n = available.len().min(rest);
+            if n == 0 {
+                return Err(BgzfError::UnexpectedEof);
+            }
+            reserve_toward(out, n, len);
+            out.extend_from_slice(available.get(..n).unwrap_or_default());
+            self.advance(n);
+        }
+        Ok(())
+    }
+
     // r[impl bgzf.stream.virtual_offset+2]
     /// The virtual offset of the next byte [`Self::fill`] returns, once it has
     /// returned bytes of the current batch: `None` before the first fill, after
@@ -692,6 +715,18 @@ impl<R: Read> BgzfStream<R> {
         let dropped = Arc::clone(&self.dropped);
         pool.spawn(move || inflate_job(compressed, blocks, out, reply, &dropped));
         Pending::Waiting(receiver)
+    }
+}
+
+// r[impl vcf_reader.limits.growth]
+/// Make room in `out` for `n` more bytes of the `len` it is to hold:
+/// doubling, so appending costs amortised constant time, but never past
+/// `len`, and never reserving bytes that have not arrived beyond that.
+pub(crate) fn reserve_toward(out: &mut Vec<u8>, n: usize, len: usize) {
+    if out.spare_capacity_mut().len() < n {
+        let need = out.len().saturating_add(n);
+        let want = out.len().saturating_mul(2).clamp(need, len.max(need));
+        out.reserve_exact(want.saturating_sub(out.len()));
     }
 }
 
