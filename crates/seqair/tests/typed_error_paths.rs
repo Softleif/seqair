@@ -32,7 +32,7 @@ use seqair::bam::writer::{BamWriteError, BamWriter, BamWriterBuilder};
 use seqair::bam::{
     BamError, BamHeaderError, BgzfError, IndexedBamReader, Pos0, RecordIdx, RecordStore,
 };
-use seqair::io::IndexError;
+use seqair::io::{IndexBuilder, IndexError};
 use seqair::vcf::record_encoder::{
     FilterFieldDef, FormatEncoder, FormatFieldDef, FormatGt, FormatInt, Gt, InfoEncoder,
     InfoFieldDef, InfoInt, Scalar,
@@ -497,7 +497,7 @@ fn rejected_write(
 
 // r[verify bam_writer.error_type]
 // r[verify bam_writer.index_record_dispatch]
-// r[verify bam_writer.validate_before_write]
+// r[verify bam_writer.validate_before_write+2]
 /// A mapped record with `ref_id == -1` is structurally unindexable. The
 /// validation runs *before* the BGZF write, so the rejection must leave a file
 /// byte-identical to one that never saw the record — the part a test that only
@@ -521,7 +521,7 @@ fn a_mapped_record_without_a_reference_is_rejected_before_the_stream_is_touched(
 
 // r[verify bam_writer.error_type]
 // r[verify bam_writer.record_size_limit]
-// r[verify bam_writer.validate_before_write]
+// r[verify bam_writer.validate_before_write+2]
 /// The 2 MiB record limit is checked against the serialized bytes, before the
 /// stream. `size` must be the real serialized length, not a guess.
 #[test]
@@ -547,7 +547,7 @@ fn an_oversized_record_reports_its_serialized_size_and_leaves_the_stream_alone()
 }
 
 // r[verify bam_writer.error_type]
-// r[verify bam_writer.validate_before_write]
+// r[verify bam_writer.validate_before_write+2]
 // r[verify bam.owned_record.seq_qual_length_at_serialization]
 /// Serialization failures arrive wrapped as `BamWriteError::Record`, carrying
 /// the `OwnedRecordError` that caused them — and the record never reaches BGZF,
@@ -585,12 +585,12 @@ fn a_record_whose_qual_no_longer_matches_its_seq_is_refused_with_both_lengths() 
 
 // r[verify bam_writer.error_type]
 // r[verify bam_writer.index_sort_order]
-/// Out-of-order input fails in the index builder, which runs *after* the BGZF
-/// write — so unlike the validations above, this record is already in the
-/// stream when the error comes back. Pinning both halves of that asymmetry is
-/// what keeps `r[bam_writer.index_record_dispatch]`'s ordering honest.
+// r[verify bam_writer.validate_before_write+2]
+/// Out-of-order input fails in the index builder, which is asked before the
+/// BGZF write: the refused record never reaches the stream, and the file the
+/// writer finishes is the one that never saw it.
 #[test]
-fn an_out_of_order_record_fails_in_the_index_after_it_was_written() {
+fn an_out_of_order_record_is_refused_before_it_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let header = writer_header();
     let path = dir.path().join("unsorted.bam");
@@ -599,23 +599,26 @@ fn an_out_of_order_record_fails_in_the_index_after_it_was_written() {
     let err = writer
         .write(&mapped_record(true, 1_000, "backwards", 10))
         .expect_err("a record before the previous one must be refused");
-    writer.finish().unwrap();
-    let with_both = std::fs::read(&path).unwrap();
+    let bai = |index: Option<IndexBuilder>| {
+        let mut bytes = Vec::new();
+        index.unwrap().write_bai(&mut bytes, 2).unwrap();
+        bytes
+    };
+    let index = bai(writer.finish().unwrap().1);
+    let refused = std::fs::read(&path).unwrap();
 
     let BamWriteError::Index { source: IndexError::UnsortedInput { tid, pos } } = err else {
         panic!("expected Index(UnsortedInput), got {err:?}");
     };
     assert_eq!((tid, pos), (0, 1_000), "the offending record's tid and position");
 
-    // The same writer without the second record produces a strictly shorter
-    // file: the rejected record really did go into the stream first.
     let control_path = dir.path().join("sorted.bam");
     let mut control =
         BamWriterBuilder::to_path(&control_path, &header).write_index(true).build().unwrap();
     control.write(&mapped_record(true, 5_000, "first", 10)).unwrap();
-    control.finish().unwrap();
-    let with_one = std::fs::read(&control_path).unwrap();
-    assert_ne!(with_both, with_one, "the unsorted record was written before the index refused it");
+    let control_index = bai(control.finish().unwrap().1);
+    assert_eq!(refused, std::fs::read(&control_path).unwrap(), "the refused record was written");
+    assert_eq!(index, control_index, "the refused record was indexed");
 }
 
 // r[verify bam_writer.error_type]
