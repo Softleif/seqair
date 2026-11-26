@@ -562,6 +562,33 @@ impl<O: RecordOut> WriterInner<O> {
         }
     }
 
+    /// These buffers, writing to what `f` makes of the output.
+    fn map_output<P, E>(self, f: impl FnOnce(O) -> Result<P, E>) -> Result<WriterInner<P>, E> {
+        Ok(match self {
+            Self::Vcf { output, buf, fmt_keys, sample_bufs, n_samples, info_tracker, fmt_seen } => {
+                WriterInner::Vcf {
+                    output: f(output)?,
+                    buf,
+                    fmt_keys,
+                    sample_bufs,
+                    n_samples,
+                    info_tracker,
+                    fmt_seen,
+                }
+            }
+            Self::Bcf { output, shared_buf, indiv_buf, n_samples, info_tracker, fmt_tracker } => {
+                WriterInner::Bcf {
+                    output: f(output)?,
+                    shared_buf,
+                    indiv_buf,
+                    n_samples,
+                    info_tracker,
+                    fmt_tracker,
+                }
+            }
+        })
+    }
+
     fn output(&mut self) -> &mut O {
         match self {
             Self::Vcf { output, .. } | Self::Bcf { output, .. } => output,
@@ -695,46 +722,12 @@ impl<W: Write> Writer<W> {
         }
         let (level, workers) = (*level, workers.clone());
         let Writer { inner, contig_names, header, compression, index_kind, record, _state } = self;
-        let rebuilt = |output| match output {
+        let inner = inner.map_output(|output| match output {
             Output::Bgzf { bgzf, index } => {
-                Ok(Output::Bgzf { bgzf: bgzf.with_compression(level, workers.clone())?, index })
+                Ok(Output::Bgzf { bgzf: bgzf.with_compression(level, workers)?, index })
             }
-            other => Ok::<_, VcfError>(other),
-        };
-        let inner = match inner {
-            WriterInner::Vcf {
-                output,
-                buf,
-                fmt_keys,
-                sample_bufs,
-                n_samples,
-                info_tracker,
-                fmt_seen,
-            } => WriterInner::Vcf {
-                output: rebuilt(output)?,
-                buf,
-                fmt_keys,
-                sample_bufs,
-                n_samples,
-                info_tracker,
-                fmt_seen,
-            },
-            WriterInner::Bcf {
-                output,
-                shared_buf,
-                indiv_buf,
-                n_samples,
-                info_tracker,
-                fmt_tracker,
-            } => WriterInner::Bcf {
-                output: rebuilt(output)?,
-                shared_buf,
-                indiv_buf,
-                n_samples,
-                info_tracker,
-                fmt_tracker,
-            },
-        };
+            plain => Ok::<_, VcfError>(plain),
+        })?;
         Ok(Writer { inner, contig_names, header, compression, index_kind, record, _state })
     }
 
