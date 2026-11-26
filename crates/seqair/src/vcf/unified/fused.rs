@@ -1052,6 +1052,13 @@ impl<'a> Walk<'a> {
                         }),
                     }
                 }
+                // r[impl record_encoder.format_count_limit]
+                // More than a record holds, before any edit removes one, as
+                // encoding it whole refused it; `explain` says so. A BCF
+                // record's count is a u8.
+                if format.columns.len() > usize::from(MAX_FORMAT_FIELDS) {
+                    return None;
+                }
                 scan_cells(cells, samples, plan.n_samples, slots.len()).ok()?;
                 (format.samples, format.cells, format.n_keys) = (samples, cells, slots.len());
                 check_span(span || len)
@@ -2868,6 +2875,40 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
             let warnings = warnings.0.lock().unwrap();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains("field=\"XI\""), "{warnings:?}");
+        }
+    }
+
+    // r[verify record_encoder.format_count_limit]
+    // r[verify vcf_passthrough.edit+4]
+    /// A VCF line of 256 FORMAT fields the output keeps is refused, as
+    /// encoding it whole refused it, whatever the edits remove: it is
+    /// never written.
+    #[test]
+    fn a_line_of_256_format_fields_is_refused_whatever_the_edits_remove() {
+        use std::fmt::Write as _;
+        let mut declared = String::new();
+        for i in 1..=256 {
+            writeln!(declared, "##FORMAT=<ID=F{i},Number=1,Type=Integer,Description=\"f\">")
+                .unwrap();
+        }
+        let keys: Vec<String> = (1..=256).map(|i| format!("F{i}")).collect();
+        let values = vec!["1"; 256].join(":");
+        let text = format!(
+            "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=100>\n{declared}\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+             chr1\t10\t.\tA\tG\t.\tPASS\t.\t{}\t{values}\n",
+            keys.join(":")
+        );
+        let file = text_file(&text);
+        let map = FieldMap::new(&file, file.header()).unwrap();
+        let raw = &records(&file)[0];
+        for ops in [vec![], vec![Op::RemoveFormat("F1")], vec![Op::RemoveFormat("F256")]] {
+            for format in FORMATS {
+                let got = copy_with(&map, raw, format, &ops, false);
+                let error = got.written.as_ref().unwrap_err();
+                assert!(error.contains("n_fmt value 256"), "{error}");
+                assert_same(&got, &copy_with(&map, raw, format, &ops, true), &(format, &ops));
+            }
         }
     }
 
