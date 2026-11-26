@@ -644,8 +644,9 @@ impl<W: Write> Writer<W, Ready> {
     /// with what it cannot read; one that succeeds says nothing of the
     /// rest of the record, which `emit` may still refuse.
     ///
-    /// Every error about the record (all but those about the map, the
-    /// writer and the output's I/O) names it, wrapped in
+    /// Every error raised for the record (all but building the map, a map,
+    /// writer or record of another header, and the output's I/O) names it,
+    /// wrapped in
     /// [`VcfError::AtRecord`]: [`VcfError::record_at`] says where it is,
     /// and [`VcfError::without_record`] is the error to match on.
     pub fn copy_record_with(
