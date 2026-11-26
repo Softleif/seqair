@@ -32,7 +32,8 @@ use super::values::{
     text_str,
 };
 use super::{
-    Edit, EncoderInner, Escape, RecordEncoder, RlenState, emit_inner, nth_colon_field, overflow,
+    Edit, EncoderInner, Escape, MAX_FORMAT_FIELDS, RecordEncoder, RlenState, emit_inner,
+    nth_colon_field, overflow,
 };
 use crate::io::text_scan::{find_byte, for_each_info_entry};
 use crate::vcf::bcf_encoding::{
@@ -58,7 +59,7 @@ use crate::vcf::reader::text_value::{
 };
 use crate::vcf::reader::values::GtAlleles;
 use crate::vcf::record::Genotype;
-use crate::vcf::record_encoder::{ContigId, FilterId};
+use crate::vcf::record_encoder::{ContigId, FieldId, FilterId};
 use crate::vcf::unified::check_ids;
 use seqair_types::{SmallVec, SmolStr};
 use std::cell::Cell;
@@ -114,10 +115,6 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError
         }
     });
     let Some(written) = written else { return Err(explain(raw, map)) };
-    // r[impl record_encoder.format_count_limit]
-    if written.n_format > usize::from(u8::MAX) {
-        return Err(VcfError::ValueOverflow { field: "n_fmt", value: 256, target_type: "u8" });
-    }
     match &mut enc.inner {
         EncoderInner::Vcf(vcf) => {
             if written.n_format > 0 && vcf.n_samples == 0 {
@@ -136,7 +133,7 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError
             bcf.n_allele = written.n_allele;
             bcf.n_alt = written.n_allele.saturating_sub(1);
             bcf.n_info = written.n_info;
-            bcf.n_fmt = u8::try_from(written.n_format).unwrap_or(u8::MAX);
+            bcf.n_fmt = written.n_format;
             bcf.tid = written.tid;
             bcf.pos_0based = written.pos;
             bcf.rlen = written.rlen;
@@ -171,7 +168,10 @@ struct Written {
     rlen: i32,
     n_allele: u16,
     n_info: u16,
-    n_format: usize,
+    // r[impl record_encoder.format_count_limit]
+    /// BCF's `n_fmt`: a walk gives up on a record of more FORMAT fields,
+    /// and `explain` tells why.
+    n_format: u8,
 }
 
 /// How many alleles the stored record has for the encoder's counts: REF
@@ -283,6 +283,45 @@ pub(super) fn stored_ploidies(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), V
     enc.record.ploidies.clear();
     enc.record.ploidies.extend(ploidies);
     Ok(())
+}
+
+// r[impl record_encoder.format_count_limit]
+// r[impl vcf_passthrough.edit+4]
+/// Whether the record `enc` copies takes FORMAT field `id`: counted are
+/// the stored FORMAT fields the edits keep and the encoded ones besides,
+/// as an edit of the record encoded whole counted them. The stored fields
+/// are read only where they and the encoded can reach the limit.
+///
+/// # Errors
+/// The limit's, and what the record's FORMAT fields cannot be read for.
+pub(super) fn format_room(enc: &mut RecordEncoder<'_, Edit>, id: &FieldId) -> Result<(), VcfError> {
+    let (encoded, present) = enc.inner.format_fields(id.dict_idx());
+    let located = enc.record.pending.record.as_mut().and_then(|raw| raw.located().ok());
+    let stored_at_most = located.map_or(usize::MAX, |located| match located.bytes {
+        StoredBytes::Bcf { fixed, .. } => usize::from(fixed.n_fmt),
+        StoredBytes::Text { line, cols } => {
+            let keys = cols.rest(line).split(|&b| b == b'\t').next().unwrap_or_default();
+            keys.iter().filter(|&&b| b == b':').count().saturating_add(1)
+        }
+    });
+    if encoded.saturating_add(stored_at_most) < usize::from(MAX_FORMAT_FIELDS) {
+        return Ok(());
+    }
+    let stored = inspect(enc, |walk| {
+        let mut format = Format::default();
+        walk.format(&mut format)?;
+        Some(format.columns.iter().map(|column| column.out).collect::<SmallVec<u32, 8>>())
+    })?;
+    let removed = &enc.record.pending.removed_format;
+    let (mut count, mut present) = (encoded, present);
+    for out in stored.into_iter().filter(|&out| !removed.contains(out)) {
+        present |= out == id.dict_idx();
+        // One the caller encoded again is counted with the encoded.
+        if !enc.inner.format_fields(out).1 {
+            count = count.saturating_add(1);
+        }
+    }
+    super::format_room(count, present)
 }
 
 // ── The caller's edits ─────────────────────────────────────────────────
@@ -1370,8 +1409,8 @@ fn text<'d, E: Splice<'d>>(
         lengthens && matches!(fate, Fate::Keep) && rlen.format_target(column.out).is_some()
     });
     let appended = edits.appended_format();
-    written.n_format = columns().filter(|(_, fate)| !matches!(fate, Fate::Remove)).count();
-    written.n_format = written.n_format.saturating_add(appended.clone().count());
+    let n_format = columns().filter(|(_, fate)| !matches!(fate, Fate::Remove)).count();
+    written.n_format = u8::try_from(n_format.saturating_add(appended.clone().count())).ok()?;
     if n_samples > 0 || written.n_format > 0 {
         let mut first = true;
         let cell = |buf: &mut Vec<u8>, first: &mut bool| {
@@ -1551,21 +1590,21 @@ fn binary<'d, E: Splice<'d>>(
                         text_value_of(target, value, column.shape, b':', parsed, reads, refused)?;
                     }
                 }
-                written.n_format = written.n_format.saturating_add(1);
+                written.n_format = written.n_format.checked_add(1)?;
             }
             fate => {
                 unwritten.clear();
                 binary_column(unwritten, gts, &format, column, n_samples, parsed, reads, refused)?;
                 if let Fate::Replace(k) = fate {
                     indiv.extend_from_slice(edits.delta().format_column(k));
-                    written.n_format = written.n_format.saturating_add(1);
+                    written.n_format = written.n_format.checked_add(1)?;
                 }
             }
         }
     }
     for k in edits.appended_format() {
         indiv.extend_from_slice(edits.delta().format_column(k));
-        written.n_format = written.n_format.saturating_add(1);
+        written.n_format = written.n_format.checked_add(1)?;
     }
     (!refused.get()).then_some(written)
 }
@@ -2636,6 +2675,47 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
             let got = copy_with(&map, raw, format, &[], false);
             assert!(got.written.is_ok(), "{:?}", got.written);
             assert_same(&got, &copy_with(&map, raw, format, &[], true), &format);
+        }
+    }
+
+    // r[verify record_encoder.format_count_limit]
+    // r[verify vcf_passthrough.edit+4]
+    /// A record of 255 FORMAT fields refuses the encode of a 256th, and is
+    /// then written as it was, as an edit of the record encoded whole was;
+    /// with one of them removed, the new field fits and the next does not.
+    #[test]
+    fn a_256th_format_field_fails_its_encode_and_the_record_is_written() {
+        use std::fmt::Write as _;
+        let mut declared = String::new();
+        for i in 1..=257 {
+            writeln!(declared, "##FORMAT=<ID=F{i},Number=1,Type=Integer,Description=\"f\">")
+                .unwrap();
+        }
+        let keys: Vec<String> = (1..=255).map(|i| format!("F{i}")).collect();
+        let values = vec!["1"; 255].join(":");
+        let text = format!(
+            "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=100>\n{declared}\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+             chr1\t10\t.\tA\tG\t.\tPASS\t.\t{}\t{values}\n",
+            keys.join(":")
+        );
+        let new = |name: &'static str| Op::FormatInts(name, vec![vec![Some(2)]]);
+        for file in [text_file(&text), bcf_of(&text)] {
+            let map = FieldMap::new(&file, file.header()).unwrap();
+            let raw = &records(&file)[0];
+            for format in FORMATS {
+                let unedited = copy_with(&map, raw, format, &[], false);
+                let got = copy_with(&map, raw, format, &[new("F256")], false);
+                assert!(got.ops[0].as_ref().unwrap_err().contains("n_fmt"), "{got:?}");
+                assert_eq!(got.written, unedited.written, "{format:?}");
+                let oracle = copy_with(&map, raw, format, &[new("F256")], true);
+                assert_same(&got, &oracle, &format);
+
+                let ops = [Op::RemoveFormat("F1"), new("F256"), new("F257"), new("F7")];
+                let got = copy_with(&map, raw, format, &ops, false);
+                assert!(got.ops[1].is_ok() && got.ops[2].is_err() && got.ops[3].is_ok(), "{got:?}");
+                assert_same(&got, &copy_with(&map, raw, format, &ops, true), &format);
+            }
         }
     }
 
