@@ -13,6 +13,8 @@
     reason = "test code building VCF text"
 )]
 
+#[path = "support/edit_pins.rs"]
+mod edit_pins;
 #[path = "../src/pinned.rs"]
 mod pinned;
 #[allow(
@@ -1174,6 +1176,151 @@ fn copies_are_the_bytes_seqair_0_11_wrote() {
                 expected,
                 "{name} to {format:?} with {kind:?}"
             );
+        }
+    }
+}
+
+// r[verify vcf_passthrough.edit+4]
+// r[verify vcf_passthrough.edit.remove+2]
+// r[verify vcf_passthrough.edit.emit]
+// r[verify record_encoder.format_count_limit]
+/// Edited copies are what seqair 0.11.0 wrote for the same edits, read
+/// from VCF text and from BCF: every edit's result, the VCF text, and the
+/// BGZF VCF and BCF files with their indexes (see `support/edit_pins.rs`
+/// for the edits: replacing, appending, removing, removing and encoding
+/// again, GT with a `Number=G` field, END, fields only the output header
+/// declares, copies dropped between records, a record of 255 FORMAT
+/// fields). As in [`copies_are_the_bytes_seqair_0_11_wrote`], the
+/// compressed digests hold the deflate implementation still too.
+#[test]
+fn edited_copies_are_the_bytes_seqair_0_11_wrote() {
+    // Log and file of VCF text; file, CSI and TBI of BGZF VCF; log, file
+    // and CSI of BCF. The same from VCF text and from BCF.
+    let pinned: [(&str, [u64; 8]); 9] = [
+        (
+            "replace",
+            [
+                0xaa18_2e43_34f9_7f6d,
+                0x0e26_05d2_2150_bcd5,
+                0x1ce1_5abe_0ec6_a04d,
+                0xe651_58f1_106f_badc,
+                0xac44_650e_5d0e_c91b,
+                0xaa18_2e43_34f9_7f6d,
+                0xc7ab_9605_65f9_ffc0,
+                0x920a_87ed_cce9_b4d7,
+            ],
+        ),
+        (
+            "append",
+            [
+                0xe634_ac10_a353_8915,
+                0xf1db_7b18_efb9_0499,
+                0x7d15_5891_2bcc_d3db,
+                0x4f11_9794_18cc_707c,
+                0x786b_47c1_9b9b_bb82,
+                0xe634_ac10_a353_8915,
+                0x4117_9e6a_eecf_1a7e,
+                0x70a4_e3c6_bd60_50cc,
+            ],
+        ),
+        (
+            "remove",
+            [
+                0x07d3_2820_708b_98bf,
+                0x1db8_12af_4ee3_2a68,
+                0x1162_dba6_9738_8cc0,
+                0x72da_ac0c_8dd7_3437,
+                0xf8a3_a231_83ea_07a2,
+                0x07d3_2820_708b_98bf,
+                0x56b9_8420_e257_0b7d,
+                0x8ace_4715_3410_6db8,
+            ],
+        ),
+        (
+            "remove then encode again",
+            [
+                0xaf5d_6280_0a5b_708d,
+                0xe44c_6ca2_b501_8d15,
+                0xae01_aca0_e4ec_587b,
+                0x6eeb_4c6b_61b1_d424,
+                0x76c5_2757_bc8e_8e99,
+                0xaf5d_6280_0a5b_708d,
+                0xd46f_4603_5cfb_dd60,
+                0xb81f_fdbc_ff07_a06c,
+            ],
+        ),
+        (
+            "GT and a Number=G field",
+            [
+                0x6102_d01a_1763_57d9,
+                0xdc77_9993_f0da_b4b8,
+                0x46d7_4892_f04c_f9ad,
+                0x8b54_3f6b_aafa_391f,
+                0x9dc4_cd22_4eeb_c174,
+                0x6102_d01a_1763_57d9,
+                0xdfb2_0b2a_42ac_4f8f,
+                0x0310_6178_9c3f_e00b,
+            ],
+        ),
+        (
+            "END",
+            [
+                0x6efa_98f0_493b_49c8,
+                0xc114_cabe_f204_70bb,
+                0x8764_7ebc_824a_1fd3,
+                0xa285_ba42_f47e_f2b4,
+                0xc670_8a59_3fc6_fc37,
+                0x6efa_98f0_493b_49c8,
+                0xf527_53ad_be55_508d,
+                0x9c6c_8242_18c6_14fa,
+            ],
+        ),
+        (
+            "fields the output header adds",
+            [
+                0xcc5c_da4c_207b_6872,
+                0xf969_eb82_bbe9_0b12,
+                0xb11b_6ff5_cc56_fb29,
+                0x654a_b3ee_daba_39d0,
+                0x93f7_59ea_a7e7_18b7,
+                0xcc5c_da4c_207b_6872,
+                0x4bac_bf44_8e40_d5ec,
+                0x6782_efa3_970d_c0bd,
+            ],
+        ),
+        (
+            "copies dropped between records",
+            [
+                0x026b_2d15_0b46_cc0e,
+                0xbb6c_ac49_a19b_ccbe,
+                0x8550_95f9_8790_d3d3,
+                0x4e4a_9751_cd18_e427,
+                0x1bfe_4240_eb4c_7b10,
+                0x026b_2d15_0b46_cc0e,
+                0xa4c0_5e87_9f07_fb8d,
+                0x54a1_9ae3_a906_aac6,
+            ],
+        ),
+        (
+            "255 FORMAT fields",
+            [
+                0x4bb9_52f6_502a_67e8,
+                0xaafa_6d8a_d719_0314,
+                0x6626_7a44_f22d_2fd5,
+                0xc14b_793f_9df1_87b4,
+                0x6f33_6dd3_8977_1a29,
+                0x4bb9_52f6_502a_67e8,
+                0x7ccc_f13b_60b3_42c2,
+                0x3fcf_2570_01f1_fad4,
+            ],
+        ),
+    ];
+    let scenarios = edit_pins::scenarios();
+    assert_eq!(scenarios.len(), pinned.len());
+    for (scenario, (name, expected)) in scenarios.iter().zip(pinned) {
+        assert_eq!(scenario.name, name);
+        for bcf in [false, true] {
+            assert_eq!(edit_pins::run(scenario, bcf), expected, "{name}, from BCF: {bcf}");
         }
     }
 }
