@@ -1,16 +1,23 @@
-//! The transfer (`r[vcf_passthrough.transfer]`): a stored BCF record
-//! written as VCF text or as BCF in one walk over its bytes, through a
-//! [`Plan`] and without a [`DynValue`](crate::vcf::DynValue), a section
-//! index or a definition lookup per field.
+//! The transfer (`r[vcf_passthrough.transfer+2]`): a stored record written
+//! as VCF text or as BCF in one walk over its bytes, through a [`Plan`]
+//! and without a [`DynValue`](crate::vcf::DynValue), a section index or a
+//! definition lookup per field.
 //!
-//! It must write what re-encoding writes
-//! (`crate::vcf::passthrough::reencode`), so it reads values with the
-//! reader's own decoders (`TypedValue`, `BcfVec`, `BcfGt`) and writes them
-//! with the encoder's own primitives, and it returns `None` for every
+//! A walk has two halves that meet at one value. The reading half
+//! ([`Walk`]) finds a stored record's site columns, INFO fields and FORMAT
+//! columns, in BCF or in VCF text, and hands each value on as the reader's
+//! own [`Stored`]. The writing half ([`text`], [`binary`]) decodes a value
+//! with the reader's decoders (`BcfVec`, `BcfGt`, `parse_numbers`,
+//! `TextGt`) and writes it with the encoder's value writers
+//! (`super::values`), so neither half knows the other's format.
+//!
+//! The walk must write what re-encoding writes
+//! (`crate::vcf::passthrough::reencode`), and returns `None` for every
 //! record it cannot prove that of: the caller re-encodes those, which also
-//! reports whatever is wrong with them. A walk writes only into the
-//! encoder's buffers, which re-encoding starts over, so it may give up at
-//! any point.
+//! reports whatever is wrong with them, and logs what re-encoding logs
+//! (a duplicate key, a reserved integer, a key the header does not
+//! declare). A walk writes only into the encoder's buffers, which
+//! re-encoding starts over, so it may give up at any point.
 
 use super::values::{
     Filters, bcf_float_column, bcf_floats, bcf_genotypes, bcf_ids, bcf_int_column, bcf_ints,
@@ -18,6 +25,7 @@ use super::values::{
     text_str,
 };
 use super::{Edit, EncoderInner, Escape, RecordEncoder, VcfEncoderFields};
+use crate::io::text_scan::{find_byte, for_each_info_entry};
 use crate::vcf::bcf_encoding::{
     BCF_BT_NULL, FLOAT_MISSING, encode_type_byte, encode_typed_int_key, encode_typed_string,
     reserved_float, reserved_int,
@@ -25,40 +33,61 @@ use crate::vcf::bcf_encoding::{
 use crate::vcf::encoder::{BcfRecordEncoder, encode_fixed_fields};
 use crate::vcf::error::VcfError;
 use crate::vcf::field_set::FieldSet;
-use crate::vcf::passthrough::{Action, FilterAction, Pending, Plan, Shape};
-use crate::vcf::reader::access::MAX_PLOIDY;
+use crate::vcf::passthrough::{Action, FilterAction, FormatKeys, Pending, Plan, Shape};
+use crate::vcf::reader::access::{MAX_PLOIDY, Stored, StoredRepr, text_value};
 use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_typed_int};
-use crate::vcf::reader::raw::Fixed;
-use crate::vcf::reader::stored::bcf_sections;
+use crate::vcf::reader::entries::scan_cells;
+use crate::vcf::reader::file::FileShared;
+use crate::vcf::reader::locus::span_of;
+use crate::vcf::reader::raw::{Col as TextCol, Fixed};
+use crate::vcf::reader::stored::{Located, StoredBytes};
+use crate::vcf::reader::text_value::{
+    TextGt, TextNumber, parse_f32, parse_numbers, text_str as utf8,
+};
+use crate::vcf::reader::values::GtAlleles;
 use crate::vcf::record::Genotype;
 use crate::vcf::record_encoder::{ContigId, FilterId};
 use seqair_types::{SmallVec, SmolStr};
 use std::cell::Cell;
+use std::ops::{ControlFlow, Range};
 
-// r[impl vcf_passthrough.transfer]
+// r[impl vcf_passthrough.transfer+2]
 /// Write the record `enc` has stored, if the walk takes it; `false` leaves
 /// it for re-encoding, with nothing written.
 pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<bool, VcfError> {
     let record = &mut *enc.record;
-    let Pending { record: Some(raw), map: Some(map), seen, transferred, .. } = &mut record.pending
+    let Pending {
+        record: Some(raw),
+        map: Some(map),
+        seen,
+        transferred,
+        cells,
+        format_keys,
+        ints,
+        floats,
+        ends,
+        ..
+    } = &mut record.pending
     else {
         return Ok(false);
     };
-    let Some((shared, indiv)) = bcf_sections(raw.raw_bytes()) else { return Ok(false) };
+    let Some(located) = raw.located() else { return Ok(false) };
     let plan = map.plan();
     // The contig the reader gave the record, as re-encoding maps it.
-    let Some(Some(contig)) = plan.contigs.get(raw.contig().tid() as usize) else {
+    let Some(Some(contig)) = plan.contigs.get(located.contig.tid() as usize) else {
         return Ok(false);
     };
+    let walk = Walk { plan, contig, located, seen, cells, format_keys };
+    let mut parsed = Parsed { ints, floats, ends };
     match &mut enc.inner {
         EncoderInner::Vcf(vcf) => {
-            if text(vcf, plan, contig, shared, indiv, seen).is_none() {
+            if text(vcf, walk, &mut parsed).is_none() {
                 return Ok(false);
             }
             vcf.write_line()?;
         }
         EncoderInner::Bcf(bcf) => {
-            if binary(bcf, &mut record.copy.gts, plan, contig, shared, indiv, seen).is_none() {
+            if binary(bcf, &mut record.copy.gts, walk, &mut parsed).is_none() {
                 return Ok(false);
             }
             bcf.emit_inner()?;
@@ -68,22 +97,35 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<bool, VcfErr
     Ok(true)
 }
 
-/// How many alleles re-encoding the record of `shared` will count: the
-/// stored `n_allele`, less an ALT that is only `.`, and REF even where
-/// the record stores no allele.
-pub(crate) fn stored_allele_count(shared: &[u8], n_allele: u16) -> u16 {
-    let lone_dot = || {
-        let mut cur = Cur(shared.get(24..)?);
-        cur.value()?;
-        cur.value()?;
-        Some(cur.value()?.str().ok()? == ".")
-    };
-    if n_allele == 2 && lone_dot() == Some(true) { 1 } else { n_allele.max(1) }
+/// How many alleles re-encoding the stored record will count: REF even
+/// where a BCF record stores no allele, and an ALT that is only `.` is none.
+pub(crate) fn stored_allele_count(located: &Located<'_>) -> u16 {
+    match located.bytes {
+        StoredBytes::Bcf { shared, .. } => {
+            let n_allele = Fixed::parse(shared).map_or(0, |fixed| fixed.n_allele);
+            let lone_dot = || {
+                let mut cur = Cur(shared.get(24..)?);
+                cur.value()?;
+                cur.value()?;
+                Some(cur.value()?.str().ok()? == ".")
+            };
+            if n_allele == 2 && lone_dot() == Some(true) { 1 } else { n_allele.max(1) }
+        }
+        StoredBytes::Text { line, cols } => {
+            let alts = match cols.col(line, TextCol::Alt) {
+                b"." => 0,
+                alt => alt.iter().filter(|&&b| b == b',').count().saturating_add(1),
+            };
+            u16::try_from(alts.saturating_add(1)).unwrap_or(u16::MAX)
+        }
+    }
 }
 
-// r[impl vcf_passthrough.transfer.validation]
-/// The typed values not yet read of one section: every step checks its
-/// descriptor and length against the bytes left.
+// ── Reading a stored record ────────────────────────────────────────────
+
+// r[impl vcf_passthrough.transfer.validation+2]
+/// The typed values not yet read of one BCF section: every step checks
+/// its descriptor and length against the bytes left.
 struct Cur<'a>(&'a [u8]);
 
 impl<'a> Cur<'a> {
@@ -98,155 +140,358 @@ impl<'a> Cur<'a> {
         Some(value)
     }
 
-    // r[impl io.fuzz.alloc_limits]
-    /// The next field's key and what the plan does with it; `None` for a
-    /// key the plan does not know or the record holds twice. Only a key of
-    /// the plan enters `seen`, which grows to the largest id it holds: a
-    /// record cannot size it.
+    /// The next field's key and what the plan does with it.
     fn field<'p>(&mut self, actions: &'p [Action], seen: &mut FieldSet) -> Option<&'p Action> {
         let (key, len) = read_typed_int(self.0).ok()?;
         self.0 = self.0.get(len..)?;
-        let key = u32::try_from(key).ok()?;
-        let action = actions.get(key as usize)?;
-        seen.insert(key).then_some(action)
+        known(actions, u32::try_from(key).ok()?, seen)
     }
 }
 
-/// A record's site columns, read and checked, and its INFO fields unread.
+// r[impl io.fuzz.alloc_limits]
+/// What the plan does with the field of input id `key`; `None` for a key
+/// the plan does not know or the record holds twice. Only a key of the
+/// plan enters `seen`, which grows to the largest id it holds: a record
+/// cannot size it.
+#[inline]
+fn known<'p>(actions: &'p [Action], key: u32, seen: &mut FieldSet) -> Option<&'p Action> {
+    let action = actions.get(key as usize)?;
+    seen.insert(key).then_some(action)
+}
+
+/// A record's site columns, read and checked.
 struct Site<'a> {
-    fixed: Fixed,
     contig: &'a ContigId,
     /// 0-based.
     pos: i32,
+    qual: Option<f32>,
     /// None for `.`.
     ids: SmallVec<&'a str, 1>,
     /// REF, then the ALTs.
     alleles: SmallVec<&'a str, 4>,
     filters: Filters<'a>,
-    info: Cur<'a>,
 }
 
 impl<'a> Site<'a> {
-    fn read(plan: &'a Plan, contig: &'a ContigId, shared: &'a [u8]) -> Option<Self> {
-        let fixed = Fixed::parse(shared)?;
-        // `copy_record` refused the telomere, and re-encoding refuses what
-        // has no 1-based position.
-        if !(0..i32::MAX).contains(&fixed.pos) {
-            return None;
-        }
-        if fixed.qual != FLOAT_MISSING && reserved_float(f32::from_bits(fixed.qual)).is_some() {
-            return None;
-        }
-        // Re-encoding refuses a record that holds FORMAT fields for another
-        // number of samples than the header's, also where it has none.
-        if fixed.n_fmt > 0 && fixed.n_sample as usize != plan.n_samples {
-            return None;
-        }
-        let mut cur = Cur(shared.get(24..)?);
-        let id = cur.value()?.str().ok()?;
-        // Several identifiers are split, checked and joined again, and
-        // whitespace (which outside ASCII needs decoding) is refused.
-        if id.bytes().any(|b| b == b';' || !b.is_ascii_graphic()) {
-            return None;
-        }
-        let ids = [id].into_iter().filter(|id| !id.is_empty() && *id != ".").collect();
-        let mut alleles = SmallVec::new();
-        for _ in 0..fixed.n_allele {
-            alleles.push(cur.value()?.str().ok()?);
-        }
-        match &*alleles {
-            // A lone `.` is no ALT, which changes `n_allele`.
-            [] | [_, "."] => return None,
-            _ => {}
-        }
-        let mut failed: SmallVec<&FilterId, 4> = SmallVec::new();
-        // A missing element names no filter.
-        let indices = cur.value()?.numbers::<i32>().ok()?.flatten();
-        let (stored, only_pass) = (indices.clone().count(), indices.clone().eq([0]));
-        for index in indices {
-            match plan.filters.get(usize::try_from(index).ok()?)? {
-                FilterAction::Undeclared => return None,
-                FilterAction::Removed => {}
-                FilterAction::To(out) => failed.push(out),
-            }
-        }
-        // A record whose failed filters were all removed passes
-        // (`r[vcf_passthrough.field_map.removed+2]`).
-        let filters = match stored {
-            0 => Filters::Missing,
-            _ if only_pass || failed.is_empty() => Filters::Pass,
-            _ => Filters::failed(failed).ok()?,
-        };
-        Some(Self { fixed, contig, pos: fixed.pos, ids, alleles, filters, info: cur })
-    }
-
     /// The reference length of a record no END, SVLEN or LEN lengthens.
     fn reference(&self) -> &'a str {
         self.alleles.first().copied().unwrap_or_default()
     }
 
-    fn qual(&self) -> Option<f32> {
-        (self.fixed.qual != FLOAT_MISSING).then(|| f32::from_bits(self.fixed.qual))
+    fn n_allele(&self) -> Option<u16> {
+        u16::try_from(self.alleles.len()).ok()
     }
 }
 
-/// A FORMAT field the output keeps: every sample's values.
-struct Col<'a> {
+/// The ID column as the encoder takes it: `None` where it would split,
+/// check and join several identifiers, or refuse whitespace (which outside
+/// ASCII needs decoding).
+fn ids(id: &str) -> Option<SmallVec<&str, 1>> {
+    if id.bytes().any(|b| b == b';' || !b.is_ascii_graphic()) {
+        return None;
+    }
+    Some([id].into_iter().filter(|id| !id.is_empty() && *id != ".").collect())
+}
+
+/// The FILTER column of a record that names `indices`, input ids in
+/// record order.
+fn filters<'p>(plan: &'p Plan, indices: impl Iterator<Item = u32> + Clone) -> Option<Filters<'p>> {
+    let mut failed: SmallVec<&FilterId, 4> = SmallVec::new();
+    let (stored, only_pass) = (indices.clone().count(), indices.clone().eq([0]));
+    for index in indices {
+        match plan.filters.get(index as usize)? {
+            FilterAction::Undeclared => return None,
+            FilterAction::Removed => {}
+            FilterAction::To(out) => failed.push(out),
+        }
+    }
+    // A record whose failed filters were all removed passes
+    // (`r[vcf_passthrough.field_map.removed+2]`).
+    match stored {
+        0 => Some(Filters::Missing),
+        _ if only_pass || failed.is_empty() => Some(Filters::Pass),
+        _ => Filters::failed(failed).ok(),
+    }
+}
+
+/// A FORMAT field the output keeps.
+struct Column<'a> {
     out: u32,
     name: &'a SmolStr,
     shape: Shape,
-    values: TypedValue<'a>,
+    values: ColumnValues<'a>,
 }
 
-// r[impl vcf_passthrough.transfer.validation]
-/// The FORMAT fields of `indiv` that the output keeps, in record order.
-fn columns<'a>(
+enum ColumnValues<'a> {
+    /// Every sample's values under one descriptor.
+    Bcf(TypedValue<'a>),
+    /// The key's position among the FORMAT keys.
+    Text(usize),
+}
+
+/// The FORMAT fields the output keeps, in record order, and where a VCF
+/// text record's samples hold their values.
+struct Format<'a> {
+    columns: SmallVec<Column<'a>, 8>,
+    samples: &'a [u8],
+    /// Sample `s`'s value of key `k` at `s * n_keys + k`, in `samples`.
+    cells: &'a [Range<u32>],
+    n_keys: usize,
+}
+
+impl<'a> Format<'a> {
+    /// Sample `sample`'s value of `column`.
+    #[inline]
+    fn cell(&self, column: &Column<'a>, sample: usize) -> Option<Stored<'a>> {
+        Some(Stored(match column.values {
+            ColumnValues::Bcf(values) => StoredRepr::Bcf(values.sample(sample)?),
+            ColumnValues::Text(key) => {
+                let at = sample.checked_mul(self.n_keys)?.checked_add(key)?;
+                let cell = self.cells.get(at)?;
+                // A sample that dropped the field holds an empty value: missing.
+                StoredRepr::Text(Some(self.samples.get(cell.start as usize..cell.end as usize)?))
+            }
+        }))
+    }
+}
+
+/// One stored record being walked: where it is, what the plan does with
+/// it, and the walk's scratch.
+struct Walk<'a> {
     plan: &'a Plan,
-    fixed: &Fixed,
-    indiv: &'a [u8],
-    seen: &mut FieldSet,
-) -> Option<SmallVec<Col<'a>, 8>> {
-    let mut cols = SmallVec::new();
-    let mut cur = Cur(indiv);
-    seen.clear();
-    for _ in 0..fixed.n_fmt {
-        let action = cur.field(&plan.format, seen)?;
-        let values = cur.column(plan.n_samples)?;
-        match action {
-            Action::Reencode => return None,
-            // Re-encoding does not read the values of a field it drops.
-            Action::Drop { .. } => {}
-            Action::Copy { out, name, shape } => {
-                if *shape == Shape::Gt {
-                    if values.count() > MAX_PLOIDY {
-                        return None;
-                    }
-                    values.check_gt().ok()?;
+    contig: &'a ContigId,
+    located: Located<'a>,
+    seen: &'a mut FieldSet,
+    cells: &'a mut Vec<Range<u32>>,
+    format_keys: &'a mut FormatKeys,
+}
+
+impl<'a> Walk<'a> {
+    // r[impl vcf_passthrough.transfer.validation+2]
+    /// The site columns.
+    fn site(&self) -> Option<Site<'a>> {
+        let (plan, contig) = (self.plan, self.contig);
+        // `copy_record` refused the telomere, and re-encoding refuses what
+        // has no 1-based position.
+        let position = |pos: i64| i32::try_from(pos).ok().filter(|pos| (0..i32::MAX).contains(pos));
+        match self.located.bytes {
+            StoredBytes::Bcf { shared, .. } => {
+                let fixed = Fixed::parse(shared)?;
+                let qual = (fixed.qual != FLOAT_MISSING).then(|| f32::from_bits(fixed.qual));
+                if qual.is_some_and(|q| reserved_float(q).is_some()) {
+                    return None;
                 }
-                cols.push(Col { out: *out, name, shape: *shape, values });
+                let pos = position(i64::from(fixed.pos))?;
+                // Re-encoding refuses a record that holds FORMAT fields for
+                // another number of samples than the header's, also where
+                // it has none.
+                if fixed.n_fmt > 0 && fixed.n_sample as usize != plan.n_samples {
+                    return None;
+                }
+                let mut cur = Cur(shared.get(24..)?);
+                let ids = ids(cur.value()?.str().ok()?)?;
+                let mut alleles = SmallVec::new();
+                for _ in 0..fixed.n_allele {
+                    alleles.push(cur.value()?.str().ok()?);
+                }
+                match &*alleles {
+                    // A lone `.` is no ALT, which changes `n_allele`.
+                    [] | [_, "."] => return None,
+                    _ => {}
+                }
+                // A missing element names no filter.
+                let indices = cur.value()?.numbers::<i32>().ok()?.flatten();
+                // No table holds a negative index.
+                let filters = filters(plan, indices.map(|i| u32::try_from(i).unwrap_or(u32::MAX)))?;
+                Some(Site { contig, pos, qual, ids, alleles, filters })
+            }
+            StoredBytes::Text { line, cols } => {
+                let file = self.located.file;
+                let pos = position(self.located.pos?)?;
+                let column = |col| utf8(cols.col(line, col)).ok();
+                let qual = parse_f32(cols.col(line, TextCol::Qual)).ok()?;
+                let ids = ids(column(TextCol::Id)?)?;
+                let mut alleles = SmallVec::new();
+                alleles.push(column(TextCol::Ref)?);
+                match column(TextCol::Alt)? {
+                    "." => {}
+                    alt => alleles.extend(alt.split(',')),
+                }
+                // More alleles than a record counts are refused when decoded.
+                u16::try_from(alleles.len()).ok()?;
+                // The plan leaves a record with END, SVLEN or LEN to
+                // re-encoding, so REF is all of this one's length: the
+                // span a reader computes for it, and checks.
+                let reference: &str = alleles.first().copied().unwrap_or_default();
+                let rlen = i64::try_from(reference.len()).ok()?.max(1);
+                span_of(i64::from(pos), rlen).ok()?;
+                let filters = match cols.col(line, TextCol::Filter) {
+                    b"." | b"" => Filters::Missing,
+                    b"PASS" => Filters::Pass,
+                    // A name the input does not declare as a FILTER is
+                    // resolved by name, and logged.
+                    names => {
+                        let id = |name| file.fields.get(name).map(|id| id.get());
+                        let ids: Option<SmallVec<u32, 4>> =
+                            names.split(|&b| b == b';').map(id).collect();
+                        filters(plan, ids?.into_iter())?
+                    }
+                };
+                Some(Site { contig, pos, qual, ids, alleles, filters })
             }
         }
     }
-    cur.0.is_empty().then_some(cols)
+
+    // r[impl vcf_passthrough.transfer.validation+2]
+    /// Call `each` with every INFO field in record order: what the plan
+    /// does with it, and its value as stored.
+    fn info(&mut self, mut each: impl FnMut(&'a Action, Stored<'a>) -> Option<()>) -> Option<()> {
+        let (plan, seen) = (self.plan, &mut *self.seen);
+        seen.clear();
+        match self.located.bytes {
+            StoredBytes::Bcf { shared, .. } => {
+                let fixed = Fixed::parse(shared)?;
+                let mut cur = Cur(shared.get(24..)?);
+                // ID, the alleles and FILTER, which `site` read.
+                for _ in 0..usize::from(fixed.n_allele).saturating_add(2) {
+                    cur.value()?;
+                }
+                for _ in 0..fixed.n_info {
+                    let action = cur.field(&plan.info, seen)?;
+                    each(action, Stored(StoredRepr::Bcf(cur.value()?)))?;
+                }
+                cur.0.is_empty().then_some(())
+            }
+            StoredBytes::Text { line, cols } => {
+                let (info, file) = (cols.col(line, TextCol::Info), self.located.file);
+                if info == b"." {
+                    return Some(());
+                }
+                let flow = for_each_info_entry(info, |entry| {
+                    // An empty key, which re-encoding skips, is left to it.
+                    let mut field = || {
+                        let id = file.fields.get(info.get(entry.key.clone())?)?;
+                        let value = match entry.value.clone() {
+                            Some(value) => Some(info.get(value)?),
+                            None => None,
+                        };
+                        each(known(&plan.info, id.get(), seen)?, Stored(StoredRepr::Text(value)))
+                    };
+                    match field() {
+                        Some(()) => ControlFlow::Continue(()),
+                        None => ControlFlow::Break(()),
+                    }
+                });
+                flow.is_continue().then_some(())
+            }
+        }
+    }
+
+    // r[impl vcf_passthrough.transfer.validation+2]
+    /// The FORMAT fields the output keeps; none for a file without samples,
+    /// whose FORMAT data re-encoding does not read.
+    fn format(self) -> Option<Format<'a>> {
+        let Self { plan, located, seen, cells, format_keys, .. } = self;
+        let mut format = Format { columns: SmallVec::new(), samples: &[], cells: &[], n_keys: 0 };
+        if plan.n_samples == 0 {
+            return Some(format);
+        }
+        match located.bytes {
+            StoredBytes::Bcf { shared, indiv } => {
+                let fixed = Fixed::parse(shared)?;
+                let mut cur = Cur(indiv);
+                seen.clear();
+                for _ in 0..fixed.n_fmt {
+                    let action = cur.field(&plan.format, seen)?;
+                    let values = cur.column(plan.n_samples)?;
+                    match action {
+                        Action::Reencode => return None,
+                        // Re-encoding does not read the values of a field it drops.
+                        Action::Drop { .. } => {}
+                        Action::Copy { out, name, shape } => {
+                            if *shape == Shape::Gt {
+                                if values.count() > MAX_PLOIDY {
+                                    return None;
+                                }
+                                values.check_gt().ok()?;
+                            }
+                            let values = ColumnValues::Bcf(values);
+                            format.columns.push(Column { out: *out, name, shape: *shape, values });
+                        }
+                    }
+                }
+                cur.0.is_empty().then_some(format)
+            }
+            StoredBytes::Text { line, cols } => {
+                let rest = cols.rest(line);
+                let (keys, samples) = match find_byte(rest, b'\t') {
+                    Some(tab) => (rest.get(..tab)?, rest.get(tab.saturating_add(1)..)?),
+                    None => (rest, &[][..]),
+                };
+                // No keys: the samples are not read.
+                if keys.is_empty() || keys == b"." {
+                    return Some(format);
+                }
+                let slots = format_keys.resolve(keys, plan, located.file, seen)?;
+                for (key, slot) in slots.iter().enumerate() {
+                    if let Some(Action::Copy { out, name, shape }) = plan.format.get(*slot as usize)
+                    {
+                        let values = ColumnValues::Text(key);
+                        format.columns.push(Column { out: *out, name, shape: *shape, values });
+                    }
+                }
+                scan_cells(cells, samples, plan.n_samples, slots.len()).ok()?;
+                Some(Format { samples, cells, n_keys: slots.len(), ..format })
+            }
+        }
+    }
 }
 
-/// Whether re-encoding reads `value` as `shape` before it drops the field.
-fn readable(value: TypedValue<'_>, shape: Shape) -> bool {
-    match shape {
-        Shape::Flag => true,
-        Shape::Int => value.numbers::<i32>().is_ok(),
-        Shape::Float => value.numbers::<f32>().is_ok(),
-        Shape::Str => value.str().is_ok(),
-        Shape::Gt => false,
+impl FormatKeys {
+    /// The plan's slot of every key of the FORMAT column `keys`, in order;
+    /// `None` if one of them makes the record one to re-encode. FORMAT
+    /// columns repeat from record to record, so the last one's answer is
+    /// kept and most records cost one comparison.
+    fn resolve(
+        &mut self,
+        keys: &[u8],
+        plan: &Plan,
+        file: &FileShared,
+        seen: &mut FieldSet,
+    ) -> Option<&[u32]> {
+        if self.text != keys {
+            self.text.clear();
+            self.text.extend_from_slice(keys);
+            self.slots.clear();
+            seen.clear();
+            self.usable = keys.split(|&b| b == b':').all(|key| {
+                let slot = file.fields.get(key).map(|id| id.get());
+                let action = slot.and_then(|slot| known(&plan.format, slot, seen));
+                self.slots.extend(slot);
+                action.is_some_and(|action| !matches!(action, Action::Reencode))
+            });
+        }
+        self.usable.then_some(&self.slots)
     }
+}
+
+// ── Decoding one value ─────────────────────────────────────────────────
+
+/// Buffers the numbers of VCF text values are parsed into, once, before
+/// they are written.
+struct Parsed<'s> {
+    ints: &'s mut Vec<Option<i32>>,
+    floats: &'s mut Vec<Option<f32>>,
+    /// Where each sample's numbers end, for a column parsed as a whole.
+    ends: &'s mut Vec<usize>,
 }
 
 /// Set when a walk meets a reserved number, which the encoder refuses: the
 /// walk checks it once it has written, so that a number is read once.
 type Reserved = Cell<bool>;
 
-/// A number BCF stores, and whether it is one of its type's reserved values.
-trait Number: Copy {
+/// A number both formats store, and whether it is one of BCF's reserved values.
+trait Number: BcfNumber + TextNumber {
     fn is_reserved(self) -> bool;
 }
 
@@ -264,31 +509,38 @@ impl Number for f32 {
     }
 }
 
+/// A stored number vector's elements: a BCF vector's, decoded as they are
+/// read, or a VCF text value's, parsed before.
+#[derive(Clone)]
+enum Numbers<'a, T> {
+    Bcf(BcfVec<'a, T>),
+    Parsed(std::iter::Copied<std::slice::Iter<'a, Option<T>>>),
+}
+
 // r[impl vcf_passthrough.copy.values]
 /// A stored number vector as a copy writes it: one missing element where
-/// it is missing as a whole (BCF's empty vector; its lone missing value
-/// already is that). Notes a reserved number in `reserved` as it yields it.
+/// it is missing as a whole (BCF's empty vector, a VCF text key without a
+/// value; a lone missing value already is that). Notes a reserved number
+/// in `reserved` as it yields it.
 #[derive(Clone)]
 struct Whole<'a, T> {
-    values: BcfVec<'a, T>,
+    values: Numbers<'a, T>,
     missing: bool,
     reserved: &'a Reserved,
 }
 
-impl<'a, T: BcfNumber> Whole<'a, T> {
+impl<'a, T: Number> Whole<'a, T> {
     #[inline]
-    fn new(values: BcfVec<'a, T>, reserved: &'a Reserved) -> Self {
-        Self { missing: values.len() == 0, values, reserved }
-    }
-
-    /// The numbers of `value`; `None` if it holds another type.
-    #[inline]
-    fn of(value: TypedValue<'a>, reserved: &'a Reserved) -> Option<Self> {
-        Some(Self::new(value.numbers().ok()?, reserved))
+    fn new(values: Numbers<'a, T>, reserved: &'a Reserved) -> Self {
+        let len = match &values {
+            Numbers::Bcf(values) => values.len(),
+            Numbers::Parsed(values) => values.len(),
+        };
+        Self { missing: len == 0, values, reserved }
     }
 }
 
-impl<T: BcfNumber + Number> Iterator for Whole<'_, T> {
+impl<T: Number> Iterator for Whole<'_, T> {
     type Item = Option<T>;
 
     #[inline(always)]
@@ -296,7 +548,10 @@ impl<T: BcfNumber + Number> Iterator for Whole<'_, T> {
         if std::mem::take(&mut self.missing) {
             return Some(None);
         }
-        let value = self.values.next()?;
+        let value = match &mut self.values {
+            Numbers::Bcf(values) => values.next()?,
+            Numbers::Parsed(values) => values.next()?,
+        };
         if value.is_some_and(T::is_reserved) {
             self.reserved.set(true);
         }
@@ -305,34 +560,95 @@ impl<T: BcfNumber + Number> Iterator for Whole<'_, T> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.values.len().saturating_add(usize::from(self.missing));
+        let len = match &self.values {
+            Numbers::Bcf(values) => values.len(),
+            Numbers::Parsed(values) => values.len(),
+        };
+        let len = len.saturating_add(usize::from(self.missing));
         (len, Some(len))
     }
 }
 
-impl<T: BcfNumber + Number> ExactSizeIterator for Whole<'_, T> {}
+impl<T: Number> ExactSizeIterator for Whole<'_, T> {}
+
+/// Parse the numbers of the VCF text value `text` onto `parsed`; `None`
+/// for one that is not a number, or an integer in BCF's reserved band,
+/// which re-encoding reads as missing and logs.
+#[inline]
+fn parse<T: Number>(text: &[u8], parsed: &mut Vec<Option<T>>) -> Option<()> {
+    let reserved = parse_numbers(text_value(text), |v| parsed.push(v)).ok()?;
+    (!reserved).then_some(())
+}
+
+/// The numbers of `value`; `None` if it holds something else.
+#[inline]
+fn numbers<'x, T: Number>(
+    value: Stored<'x>,
+    parsed: &'x mut Vec<Option<T>>,
+    reserved: &'x Reserved,
+) -> Option<Whole<'x, T>> {
+    let values = match value.0 {
+        StoredRepr::Bcf(value) => Numbers::Bcf(value.numbers().ok()?),
+        StoredRepr::Text(text) => {
+            parsed.clear();
+            if let Some(text) = text {
+                parse(text, parsed)?;
+            }
+            Numbers::Parsed(parsed.iter().copied())
+        }
+    };
+    Some(Whole::new(values, reserved))
+}
 
 /// The string of `value` as a copy keeps it: empty for `.` or none.
 #[inline]
-fn string(value: TypedValue<'_>) -> Option<&str> {
-    let s = value.str().ok()?;
+fn string(value: Stored<'_>) -> Option<&str> {
+    let s = match value.0 {
+        StoredRepr::Bcf(value) => value.str().ok()?,
+        StoredRepr::Text(text) => utf8(text.unwrap_or_default()).ok()?,
+    };
     Some(if s == "." { "" } else { s })
 }
 
-// ── BCF to VCF text ────────────────────────────────────────────────────
+/// The genotype of `value`, its alleles checked. A BCF column's were
+/// checked when its descriptor was read.
+#[inline]
+fn genotype(value: Stored<'_>) -> Option<GtAlleles<'_>> {
+    Some(match value.0 {
+        StoredRepr::Bcf(value) => GtAlleles::Bcf(BcfGt::new(value, true)),
+        StoredRepr::Text(text) => {
+            let text = text_value(text.unwrap_or_default());
+            let (ploidy, alleles) = TextGt::check(text);
+            alleles.ok()?;
+            if ploidy > MAX_PLOIDY {
+                return None;
+            }
+            GtAlleles::Text(TextGt::new(text, true))
+        }
+    })
+}
 
-/// The record of `shared` and `indiv` as a VCF line in `vcf.buf`.
-fn text(
-    vcf: &mut VcfEncoderFields<'_>,
-    plan: &Plan,
-    contig: &ContigId,
-    shared: &[u8],
-    indiv: &[u8],
-    seen: &mut FieldSet,
-) -> Option<()> {
-    let mut site = Site::read(plan, contig, shared)?;
+/// Whether re-encoding reads the INFO `value` as `shape` before it drops
+/// the field.
+fn readable(value: Stored<'_>, shape: Shape, parsed: &mut Parsed<'_>) -> bool {
+    let reserved = Reserved::default();
+    match shape {
+        Shape::Flag => true,
+        Shape::Int => numbers(value, parsed.ints, &reserved).is_some(),
+        Shape::Float => numbers(value, parsed.floats, &reserved).is_some(),
+        Shape::Str => string(value).is_some(),
+        Shape::Gt => false,
+    }
+}
+
+// ── Writing VCF text ───────────────────────────────────────────────────
+
+/// The record `walk` reads as a VCF line in `vcf.buf`.
+fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<'_>) -> Option<()> {
+    let site = walk.site()?;
     let reference = site.reference();
     let reserved = Reserved::default();
+    let n_samples = walk.plan.n_samples;
     let buf = &mut *vcf.buf;
     buf.clear();
     buf.extend_from_slice(site.contig.name().as_bytes());
@@ -353,70 +669,56 @@ fn text(
         buf.push(b'.');
     }
     buf.push(b'\t');
-    text_qual(buf, site.qual()).ok()?;
+    text_qual(buf, site.qual).ok()?;
     buf.push(b'\t');
     site.filters.text(buf);
     buf.push(b'\t');
 
-    seen.clear();
     let mut written = false;
-    for _ in 0..site.fixed.n_info {
-        let action = site.info.field(&plan.info, seen)?;
-        let value = site.info.value()?;
+    walk.info(|action, value| {
         match action {
             Action::Reencode => return None,
-            Action::Drop { shape } if readable(value, *shape) => {}
-            Action::Drop { .. } => return None,
+            Action::Drop { shape } => return readable(value, *shape, parsed).then_some(()),
             Action::Copy { name, shape, .. } => {
                 if written {
                     buf.push(b';');
                 }
                 written = true;
                 buf.extend_from_slice(name.as_bytes());
-                match shape {
-                    Shape::Flag => {}
-                    // A FORMAT string that is missing is `.` too, which is
-                    // what an INFO one is written as.
-                    Shape::Str => {
-                        buf.push(b'=');
-                        text_str(buf, string(value)?.as_bytes(), Escape::Structure(b';'));
-                    }
-                    _ => {
-                        buf.push(b'=');
-                        text_value(buf, value, *shape, &reserved)?;
-                    }
+                if *shape != Shape::Flag {
+                    buf.push(b'=');
+                    text_value_of(buf, value, *shape, b';', parsed, &reserved)?;
                 }
             }
         }
-    }
-    if !site.info.0.is_empty() {
-        return None;
-    }
+        Some(())
+    })?;
     if !written {
         buf.push(b'.');
     }
 
-    if plan.n_samples > 0 {
-        let cols = columns(plan, &site.fixed, indiv, seen)?;
+    if n_samples > 0 {
+        let format = walk.format()?;
         buf.push(b'\t');
-        for (i, col) in cols.iter().enumerate() {
+        for (i, column) in format.columns.iter().enumerate() {
             if i > 0 {
                 buf.push(b':');
             }
-            buf.extend_from_slice(col.name.as_bytes());
+            buf.extend_from_slice(column.name.as_bytes());
         }
-        if cols.is_empty() {
+        if format.columns.is_empty() {
             buf.push(b'.');
         }
-        for sample in 0..plan.n_samples {
+        for sample in 0..n_samples {
             buf.push(b'\t');
-            for (i, col) in cols.iter().enumerate() {
+            for (i, column) in format.columns.iter().enumerate() {
                 if i > 0 {
                     buf.push(b':');
                 }
-                text_value(buf, col.values.sample(sample)?, col.shape, &reserved)?;
+                let value = format.cell(column, sample)?;
+                text_value_of(buf, value, column.shape, b':', parsed, &reserved)?;
             }
-            if cols.is_empty() {
+            if format.columns.is_empty() {
                 buf.push(b'.');
             }
         }
@@ -428,62 +730,58 @@ fn text(
     (!reserved.get()).then_some(())
 }
 
-/// One sample's value of a FORMAT field as VCF text, or an INFO field's
-/// numbers.
+/// One INFO field's value, or one sample's of a FORMAT field, as VCF text;
+/// `sep` separates the fields of its section.
 #[inline]
-fn text_value(
+fn text_value_of(
     buf: &mut Vec<u8>,
-    value: TypedValue<'_>,
+    value: Stored<'_>,
     shape: Shape,
+    sep: u8,
+    parsed: &mut Parsed<'_>,
     reserved: &Reserved,
 ) -> Option<()> {
     match shape {
-        Shape::Int => push_ints(buf, Whole::<i32>::of(value, reserved)?),
-        Shape::Float => text_floats(buf, Whole::<f32>::of(value, reserved)?).ok()?,
-        Shape::Str => text_str(buf, string(value)?.as_bytes(), Escape::Structure(b':')),
-        // `columns` checked the elements: each is an allele and a phase bit.
-        Shape::Gt => text_genotype(buf, BcfGt::new(value, true).map(|a| (a.allele, a.phased))),
+        Shape::Int => push_ints(buf, numbers(value, parsed.ints, reserved)?),
+        Shape::Float => text_floats(buf, numbers(value, parsed.floats, reserved)?).ok()?,
+        Shape::Str => text_str(buf, string(value)?.as_bytes(), Escape::Structure(sep)),
+        Shape::Gt => text_genotype(buf, genotype(value)?.map(|a| (a.allele, a.phased))),
         Shape::Flag => return None,
     }
     Some(())
 }
 
-// ── BCF to BCF ─────────────────────────────────────────────────────────
+// ── Writing BCF ────────────────────────────────────────────────────────
 
-/// The record of `shared` and `indiv` in `enc`'s two buffers, every value
-/// encoded again by the writer's rules.
+/// The record `walk` reads in `enc`'s two buffers, every value encoded by
+/// the writer's rules.
 fn binary(
     enc: &mut BcfRecordEncoder<'_>,
     gts: &mut Vec<Genotype>,
-    plan: &Plan,
-    contig: &ContigId,
-    shared: &[u8],
-    indiv: &[u8],
-    seen: &mut FieldSet,
+    mut walk: Walk<'_>,
+    parsed: &mut Parsed<'_>,
 ) -> Option<()> {
-    let mut site = Site::read(plan, contig, shared)?;
+    let site = walk.site()?;
     let rlen = i32::try_from(site.reference().len()).ok()?;
+    let n_allele = site.n_allele()?;
     let reserved = Reserved::default();
+    let n_samples = walk.plan.n_samples;
     let buf = &mut *enc.shared_buf;
     buf.clear();
     enc.indiv_buf.clear();
     let tid = i32::try_from(site.contig.tid()).ok()?;
-    encode_fixed_fields(buf, tid, site.pos, rlen, site.fixed.qual);
+    encode_fixed_fields(buf, tid, site.pos, rlen, site.qual.map_or(FLOAT_MISSING, f32::to_bits));
     bcf_ids(buf, &site.ids);
     for allele in &site.alleles {
         encode_typed_string(buf, allele.as_bytes());
     }
     site.filters.bcf(buf);
 
-    seen.clear();
     let mut n_info = 0u16;
-    for _ in 0..site.fixed.n_info {
-        let action = site.info.field(&plan.info, seen)?;
-        let value = site.info.value()?;
+    walk.info(|action, value| {
         match action {
             Action::Reencode => return None,
-            Action::Drop { shape } if readable(value, *shape) => {}
-            Action::Drop { .. } => return None,
+            Action::Drop { shape } => return readable(value, *shape, parsed).then_some(()),
             Action::Copy { out, shape, .. } => {
                 encode_typed_int_key(buf, *out);
                 match shape {
@@ -492,29 +790,28 @@ fn binary(
                         "" => encode_typed_string(buf, b"."),
                         s => encode_typed_string(buf, s.as_bytes()),
                     },
-                    Shape::Int => bcf_ints(buf, Whole::<i32>::of(value, &reserved)?),
-                    Shape::Float => bcf_floats(buf, Whole::<f32>::of(value, &reserved)?),
+                    Shape::Int => bcf_ints(buf, numbers(value, parsed.ints, &reserved)?),
+                    Shape::Float => bcf_floats(buf, numbers(value, parsed.floats, &reserved)?),
                     Shape::Gt => return None,
                 }
                 n_info = n_info.checked_add(1)?;
             }
         }
-    }
-    if !site.info.0.is_empty() {
-        return None;
-    }
+        Some(())
+    })?;
 
     let mut n_fmt = 0u8;
-    if plan.n_samples > 0 {
+    if n_samples > 0 {
+        let format = walk.format()?;
         let buf = &mut *enc.indiv_buf;
-        for col in columns(plan, &site.fixed, indiv, seen)? {
-            encode_typed_int_key(buf, col.out);
-            binary_column(buf, gts, &col, &reserved)?;
+        for column in &format.columns {
+            encode_typed_int_key(buf, column.out);
+            binary_column(buf, gts, &format, column, n_samples, parsed, &reserved)?;
             n_fmt = n_fmt.checked_add(1)?;
         }
     }
-    enc.n_allele = site.fixed.n_allele;
-    enc.n_alt = site.fixed.n_allele.saturating_sub(1);
+    enc.n_allele = n_allele;
+    enc.n_alt = n_allele.saturating_sub(1);
     enc.n_info = n_info;
     enc.n_fmt = n_fmt;
     enc.tid = site.contig.tid();
@@ -523,44 +820,83 @@ fn binary(
     (!reserved.get()).then_some(())
 }
 
+/// Every sample's numbers of `column`, by sample: a BCF column's as they
+/// are stored, a VCF text column's parsed here onto `values`, each
+/// sample's ending where `ends` says.
+fn column_numbers<'x, T: Number>(
+    format: &Format<'x>,
+    column: &Column<'x>,
+    n_samples: usize,
+    values: &'x mut Vec<Option<T>>,
+    ends: &'x mut Vec<usize>,
+    reserved: &'x Reserved,
+) -> Option<impl Fn(usize) -> Whole<'x, T>> {
+    values.clear();
+    ends.clear();
+    let stored = match column.values {
+        ColumnValues::Bcf(stored) => {
+            stored.numbers::<T>().ok()?;
+            Some(stored)
+        }
+        ColumnValues::Text(_) => {
+            for sample in 0..n_samples {
+                let StoredRepr::Text(text) = format.cell(column, sample)?.0 else { return None };
+                parse(text.unwrap_or_default(), values)?;
+                ends.push(values.len());
+            }
+            None
+        }
+    };
+    let (values, ends): (&'x [Option<T>], &'x [usize]) = (values, ends);
+    Some(move |sample: usize| {
+        let numbers = match stored.and_then(|stored| stored.sample(sample)) {
+            Some(stored) => Numbers::Bcf(BcfVec::new(stored)),
+            None => {
+                let start = sample.checked_sub(1).and_then(|s| ends.get(s)).copied().unwrap_or(0);
+                let end = ends.get(sample).copied().unwrap_or(start);
+                Numbers::Parsed(values.get(start..end).unwrap_or_default().iter().copied())
+            }
+        };
+        Whole::new(numbers, reserved)
+    })
+}
+
 /// One FORMAT field's descriptor and every sample's values, after its key.
 fn binary_column(
     buf: &mut Vec<u8>,
     gts: &mut Vec<Genotype>,
-    col: &Col<'_>,
+    format: &Format<'_>,
+    column: &Column<'_>,
+    n_samples: usize,
+    parsed: &mut Parsed<'_>,
     reserved: &Reserved,
 ) -> Option<()> {
-    let samples = || col.values.samples();
-    match col.shape {
+    let cells = || (0..n_samples).map(|sample| format.cell(column, sample));
+    match column.shape {
         Shape::Gt => {
             gts.clear();
-            for sample in samples() {
-                let alleles = BcfGt::new(sample, true);
-                let mut gt = Genotype { alleles: SmallVec::new(), phased: SmallVec::new() };
-                if !alleles.is_missing() {
-                    for (i, a) in alleles.enumerate() {
-                        if i > 0 {
-                            gt.phased.push(a.phased);
-                        }
-                        gt.alleles.push(a.allele);
-                    }
-                }
-                gts.push(gt);
+            for cell in cells() {
+                let alleles = genotype(cell?)?;
+                gts.push(if alleles.is_missing() {
+                    Genotype { alleles: SmallVec::new(), phased: SmallVec::new() }
+                } else {
+                    alleles.into_genotype()
+                });
             }
             bcf_genotypes(buf, gts);
         }
         Shape::Int => {
-            col.values.numbers::<i32>().ok()?;
-            bcf_int_column(buf, || samples().map(|s| Whole::new(BcfVec::<i32>::new(s), reserved)));
+            let sample =
+                column_numbers(format, column, n_samples, parsed.ints, parsed.ends, reserved)?;
+            bcf_int_column(buf, || (0..n_samples).map(&sample));
         }
         Shape::Float => {
-            col.values.numbers::<f32>().ok()?;
-            bcf_float_column(buf, || {
-                samples().map(|s| Whole::new(BcfVec::<f32>::new(s), reserved))
-            });
+            let sample =
+                column_numbers(format, column, n_samples, parsed.floats, parsed.ends, reserved)?;
+            bcf_float_column(buf, || (0..n_samples).map(&sample));
         }
         Shape::Str => {
-            let strings: Option<SmallVec<&str, 8>> = samples().map(string).collect();
+            let strings: Option<SmallVec<&str, 8>> = cells().map(|cell| string(cell?)).collect();
             bcf_str_column(buf, strings?.iter().map(|s| s.as_bytes()));
         }
         Shape::Flag => return None,
@@ -621,25 +957,56 @@ mod tests {
 
     /// A file without samples.
     fn sites_only() -> VcfFile {
-        bcf_of(&format!(
+        bcf_of(&sites_only_text())
+    }
+
+    fn sites_only_text() -> String {
+        format!(
             "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
 chr1\t10\trs1\tA\tG\t30\tPASS\tDP=3;AF=0.5;DB;S1=a,b
 chr1\t20\t.\tAC\tA,<DEL>\t.\tq10\tS1=x;DP=70000
 chr1\t30\t.\tT\t.\t1.5\t.\t.
 "
-        ))
+        )
     }
 
     /// A file of three samples: mixed ploidy, vectors of several lengths,
     /// missing values and dropped trailing fields.
     fn three_samples() -> VcfFile {
-        bcf_of(&format!(
+        bcf_of(&three_samples_text())
+    }
+
+    fn three_samples_text() -> String {
+        format!(
             "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC
 chr1\t10\t.\tA\tG\t30\tPASS\tDP=3\tGT:DP:AD:FO:XS\t0/1:3:1,2:0.5,1.5:ab\t1|1:.:.:.:.\t.:300:0,70000:2:c
 chr1\t20\t.\tAC\tA,<DEL>\t.\tq10\tAF=0.25,.\tGT:XS\t0/2\t1:long\t./.
 chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
 "
-        ))
+        )
+    }
+
+    fn text_file(text: &str) -> VcfFile {
+        VcfFile::from_bytes(text.as_bytes().to_vec(), None).unwrap()
+    }
+
+    /// The test file as VCF text: its header and its lines.
+    fn rastair_text() -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/vcf/rastair.vcf.gz");
+        let file = VcfFile::open(path).unwrap();
+        let mut text = file.header().to_vcf_text();
+        for raw in records(&file) {
+            text.push_str(std::str::from_utf8(raw.raw_bytes()).unwrap());
+            text.push('\n');
+        }
+        text
+    }
+
+    /// `text`'s header (through the `#CHROM` line) and its record lines.
+    fn split_header(text: &str) -> (&str, Vec<&str>) {
+        let at = text.find("#CHROM").unwrap();
+        let (header, records) = text.split_at(at + text[at..].find('\n').unwrap() + 1);
+        (header, records.lines().collect())
     }
 
     fn records(file: &VcfFile) -> Vec<Raw> {
@@ -745,8 +1112,8 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         Some(out)
     }
 
-    // r[verify vcf_passthrough.transfer]
-    // r[verify vcf_passthrough.transfer.validation]
+    // r[verify vcf_passthrough.transfer+2]
+    // r[verify vcf_passthrough.transfer.validation+2]
     /// A record damaged anywhere (bytes overwritten, counts and lengths
     /// changed, a field held twice, a key of any size, cut short), of a
     /// file with one sample, with three or with none, is written exactly as
@@ -804,7 +1171,7 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         }
     }
 
-    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.transfer+2]
     /// A sites-only file's record that claims FORMAT fields for a sample is
     /// refused by the transfer as by re-encoding.
     #[test]
@@ -844,18 +1211,30 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         }
         let pending = &writer.record.pending;
         let plan = pending.map.as_ref().unwrap().plan();
+        // The set grows by 64 ids to hold the largest it was given, and
+        // the largest the plan knows is its last.
         let ids = plan.info.len().max(plan.format.len());
-        assert!(pending.seen.capacity() < ids + 64, "{} for {ids} ids", pending.seen.capacity());
+        assert!(
+            pending.seen.capacity() <= ids.div_ceil(64) * 64,
+            "{} for {ids} ids",
+            pending.seen.capacity()
+        );
     }
 
-    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.transfer+2]
     /// The test file's records are all transferred, so the properties that
     /// compare the two paths compare two paths.
     #[test]
     fn plain_records_are_transferred() {
-        let file = file();
-        let records = records(&file);
-        for format in FORMATS {
+        let files = [
+            file(),
+            three_samples(),
+            text_file(&rastair_text()),
+            text_file(&sites_only_text()),
+            text_file(&three_samples_text()),
+        ];
+        for (file, format) in files.iter().flat_map(|file| FORMATS.map(|format| (file, format))) {
+            let records = records(file);
             let mut out = Vec::new();
             let mut writer = Writer::new(&mut out, format).write_header(file.header()).unwrap();
             for raw in &records {
@@ -866,7 +1245,188 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         }
     }
 
-    // r[verify vcf_passthrough.edit.lazy]
+    // r[verify vcf_passthrough.transfer+2]
+    // r[verify vcf_passthrough.transfer.validation+2]
+    /// A VCF line damaged anywhere (bytes overwritten, inserted or removed;
+    /// an INFO field held twice, a sample with a field too many or a sample
+    /// column too few, POS 0), read back by the reader, is written exactly
+    /// as re-encoding writes it, or refused with the error it reports.
+    #[hegel::test(test_cases = crate::pinned::cases(400))]
+    fn a_damaged_line_is_written_or_refused_as_reencoding_does(tc: TestCase) {
+        let text = match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => rastair_text(),
+            1 => sites_only_text(),
+            _ => three_samples_text(),
+        };
+        let (header, lines) = split_header(&text);
+        let mut line =
+            lines[tc.draw(gs::integers::<usize>().max_value(lines.len() - 1))].as_bytes().to_vec();
+        match tc.draw(gs::integers::<u8>().max_value(9)) {
+            0 => {
+                // The first INFO field once more.
+                let info = line.split(|&b| b == b'\t').nth(7).unwrap().to_vec();
+                let first = info.split(|&b| b == b';').next().unwrap().to_vec();
+                let at = line.windows(info.len()).position(|w| w == info).unwrap() + info.len();
+                line.splice(at..at, b";".iter().copied().chain(first));
+            }
+            1 => line.extend_from_slice(b":1"),
+            2 => {
+                let last = line.iter().rposition(|&b| b == b'\t').unwrap();
+                line.truncate(last);
+            }
+            3 => {
+                let tab = line.iter().position(|&b| b == b'\t').unwrap();
+                let end = tab + 1 + line[tab + 1..].iter().position(|&b| b == b'\t').unwrap();
+                line.splice(tab + 1..end, *b"0");
+            }
+            _ => {}
+        }
+        // What structures a line, what a number is made of, and what is no text at all.
+        let special = b"\t;:,=.|/+-0123456789eEnaifN%<>* \n\r\0\xff\xc3".to_vec();
+        for _ in 0..tc.draw(gs::integers::<usize>().max_value(3)) {
+            let at = tc.draw(gs::integers::<usize>().max_value(line.len() - 1));
+            let byte =
+                tc.draw(hegel::one_of!(gs::integers::<u8>(), gs::sampled_from(special.clone())));
+            match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => line[at] = byte,
+                1 => line.insert(at, byte),
+                _ if line.len() > 1 => drop(line.remove(at)),
+                _ => {}
+            }
+        }
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(&line);
+        bytes.push(b'\n');
+        // The reader decides what the bytes are: no file, no record, or several.
+        let Ok(file) = VcfFile::from_bytes(bytes, None) else { return };
+        let Ok(reader) = file.reader::<Raw>().open() else { return };
+        let Ok(records) = reader.into_iter().collect::<Result<Vec<Raw>, _>>() else { return };
+        for (raw, format) in records.iter().flat_map(|raw| FORMATS.map(|format| (raw, format))) {
+            assert_eq!(
+                copied(&file, raw, format, false),
+                copied(&file, raw, format, true),
+                "{format:?}: {:?}",
+                line.escape_ascii().to_string()
+            );
+        }
+    }
+
+    // r[verify vcf_passthrough.transfer+2]
+    // r[verify vcf_passthrough.copy.encoder+2]
+    /// Numbers a VCF file may spell in many ways (a sign, leading zeros, an
+    /// exponent, no digit before or after the point, infinities, NaN, what
+    /// overflows or underflows a float, what is no number, an integer BCF
+    /// reserves) are written by the transfer as re-encoding writes them.
+    #[hegel::test(test_cases = crate::pinned::cases(300))]
+    fn numbers_however_spelled_are_written_alike(tc: TestCase) {
+        // What reads as a number (`.`: missing), and what does not or is
+        // left to re-encoding; mostly the former, so that most records are
+        // transferred.
+        let ints = (
+            vec!["0", "+5", "-0", "007", "-12", "2147483647", "-2147483640", ".", "+000"],
+            vec!["2147483648", "-2147483648", "-2147483641", "99999999999", "1.5", "", "+", " 1"],
+        );
+        let floats = (
+            vec![
+                "0.10",
+                "1E3",
+                ".5",
+                "5.",
+                "-0.0",
+                "+1.25",
+                "inf",
+                "-Infinity",
+                "INF",
+                "nan",
+                "-NaN",
+                "1e-50",
+                "1e50",
+                "1.17549435e-38",
+                "3.4028235e38",
+                "7",
+                ".",
+                "1e-40",
+            ],
+            vec!["0x10", "1_0", "", "1e", "--1", "1,"],
+        );
+        let token = |tc: &TestCase, (valid, invalid): &(Vec<&'static str>, Vec<&'static str>)| {
+            let tokens =
+                if tc.draw(gs::integers::<u8>().max_value(39)) == 0 { invalid } else { valid };
+            tc.draw(gs::sampled_from(tokens.clone()))
+        };
+        let list = |tc: &TestCase, tokens: &(Vec<&'static str>, Vec<&'static str>)| {
+            let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+            (0..n).map(|_| token(tc, tokens)).collect::<Vec<_>>().join(",")
+        };
+        let sample = |tc: &TestCase| {
+            format!("0/1:{}:{}:{}", list(tc, &ints), list(tc, &ints), list(tc, &floats))
+        };
+        let text = format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n\
+             chr1\t10\t.\tA\tG\t{}\tPASS\tDP={};FA={}\tGT:DP:AD:FO\t{}\t{}\t{}\n",
+            token(&tc, &floats),
+            list(&tc, &ints),
+            list(&tc, &floats),
+            sample(&tc),
+            sample(&tc),
+            sample(&tc),
+        );
+        let file = text_file(&text);
+        let Ok(reader) = file.reader::<Raw>().open() else { return };
+        let Ok(records) = reader.into_iter().collect::<Result<Vec<Raw>, _>>() else { return };
+        for (raw, format) in records.iter().flat_map(|raw| FORMATS.map(|format| (raw, format))) {
+            assert_eq!(
+                copied(&file, raw, format, false),
+                copied(&file, raw, format, true),
+                "{format:?}\n{text}"
+            );
+        }
+    }
+
+    // r[verify vcf_passthrough.transfer+2]
+    /// The FORMAT column a writer resolved last is resolved again for
+    /// another map: two inputs that number the same keys differently,
+    /// copied in turn through one writer.
+    #[test]
+    fn a_resolved_format_column_is_not_kept_across_maps() {
+        let record = "chr1\t10\t.\tA\tG\t.\tPASS\t.\tDP:XS\t7:ab\t.:c\n";
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n";
+        let one = text_file(&format!("{HEADER}{columns}{record}"));
+        // XS before DP: the two take each other's dictionary index.
+        let swapped = HEADER
+            .replace("##FORMAT=<ID=DP,Number=1,Type=Integer,", "##FORMAT=<ID=tmp,")
+            .replace(
+                "##FORMAT=<ID=XS,Number=1,Type=String,",
+                "##FORMAT=<ID=DP,Number=1,Type=Integer,",
+            )
+            .replace("##FORMAT=<ID=tmp,", "##FORMAT=<ID=XS,Number=1,Type=String,");
+        let other = text_file(&format!("{swapped}{columns}{record}"));
+        assert_ne!(one.header().string_map().get("XS"), other.header().string_map().get("XS"));
+        let maps = [
+            crate::vcf::FieldMap::new(&one, one.header()).unwrap(),
+            crate::vcf::FieldMap::new(&other, one.header()).unwrap(),
+        ];
+        let (first, second) = (&records(&one)[0], &records(&other)[0]);
+        for format in FORMATS {
+            let written = [false, true].map(|reencode| {
+                let mut out = Vec::new();
+                let mut writer = Writer::new(&mut out, format).write_header(one.header()).unwrap();
+                for (map, raw) in [(&maps[0], first), (&maps[1], second), (&maps[0], first)] {
+                    let mut copy = writer.copy_record_with(map, raw).unwrap();
+                    if reencode {
+                        copy.reencode().unwrap();
+                    }
+                    copy.emit().unwrap();
+                }
+                assert_eq!(writer.transferred_records(), if reencode { 0 } else { 3 });
+                writer.finish().unwrap();
+                out
+            });
+            assert_eq!(written[0], written[1], "{format:?}");
+        }
+    }
+
+    // r[verify vcf_passthrough.edit.lazy+2]
     /// A stored record whose INFO cannot be read fails the first edit and
     /// then `emit`, and nothing of it is written.
     #[test]
@@ -976,7 +1536,7 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         (0..n).map(|_| tc.draw(gs::sampled_from(alphabet.clone()))).collect()
     }
 
-    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.transfer+2]
     // r[verify vcf_passthrough.copy.values]
     /// Floats of any bit pattern (NaNs, infinities, negative zero,
     /// subnormals) and strings with `;`, `:`, TAB, NUL and line ends are
@@ -1017,7 +1577,7 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
         }
     }
 
-    // r[verify vcf_passthrough.transfer]
+    // r[verify vcf_passthrough.transfer+2]
     // r[verify vcf_passthrough.copy.encoder+2]
     // r[verify vcf_passthrough.copy.values]
     /// The transfer and re-encoding write a record of special floats and
@@ -1054,6 +1614,54 @@ chr1\t30\t.\tT\t.\t1.5\t.\t.\tDP\t1\t.\t-5
                 (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
             });
             assert_eq!(digest, 0x0bca_4bc5_9adc_1954, "re-encoded: {reencode}");
+        }
+    }
+
+    // r[verify vcf_passthrough.transfer+2]
+    // r[verify vcf_passthrough.copy.encoder+2]
+    /// A VCF line whose numbers are spelled every way but the writer's
+    /// (`+007`, `0.10`, `1E3`, `.5`, `5.`, `-Inf`, what underflows and
+    /// overflows), with a flag given a value, a leading phase and a sample
+    /// that drops its trailing fields, is written by the transfer and by
+    /// re-encoding as seqair 0.11.0's `copy_record` wrote it: the VCF line
+    /// and the BCF record's bytes.
+    #[test]
+    fn a_text_record_is_reformatted_as_seqair_0_11_wrote_it() {
+        let text = format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n\
+             chr1\t10\trs7\tA\tG,<DEL>\t0.50\tq10\t\
+             DP=+007;AF=0.10,1E3;FA=.5,5.,-Inf,NaN,1e-50,1e50,-0.0;DB=1;S1=a%3Bb,c\t\
+             GT:DP:AD:FO:XS\t|0|1:+5:007,-0,.:0.10:x%y\t./.:.:.:.:.\t1\n"
+        );
+        let file = text_file(&text);
+        let raw = &records(&file)[0];
+        assert!(is_transferred(&file, raw));
+        for reencode in [false, true] {
+            let mut vcf = Vec::new();
+            let mut bcf = Vec::new();
+            for (out, format) in [(&mut vcf, OutputFormat::Vcf), (&mut bcf, OutputFormat::Bcf)] {
+                let mut writer = Writer::new(out, format).write_header(file.header()).unwrap();
+                let mut copy = writer.copy_record(raw).unwrap();
+                if reencode {
+                    copy.reencode().unwrap();
+                }
+                copy.emit().unwrap();
+                writer.finish().unwrap();
+            }
+            let vcf = String::from_utf8(vcf).unwrap();
+            assert_eq!(
+                vcf.lines().last().unwrap(),
+                "chr1\t10\trs7\tA\tG,<DEL>\t0.5\tq10\t\
+                 DP=7;AF=0.1,1000;FA=0.5,5,-inf,nan,0,inf,-0;DB;S1=a%3Bb,c\t\
+                 GT:DP:AD:FO:XS\t0|1:5:7,0,.:0.1:x%y\t./.:.:.:.:.\t1:.:.:.:.",
+                "re-encoded: {reencode}"
+            );
+            let written = VcfFile::from_bytes(bcf, None).unwrap();
+            let written = records(&written);
+            let digest = written[0].raw_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            assert_eq!(digest, 0xcf7d_4347_25d1_fe4c, "re-encoded: {reencode}");
         }
     }
 }

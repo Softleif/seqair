@@ -55,10 +55,10 @@
 
 pub(crate) mod access;
 pub(crate) mod bcf_value;
-mod entries;
+pub(crate) mod entries;
 mod error;
 mod fields;
-mod file;
+pub(crate) mod file;
 mod full;
 mod index;
 pub(crate) use index::DictId;

@@ -9,21 +9,23 @@
 //! records), and editing a copied field is encoding it again.
 //!
 //! Two paths write a copy, and they write the same bytes
-//! (`r[vcf_passthrough.transfer]`). `reencode` decodes every field to a
+//! (`r[vcf_passthrough.transfer+2]`). `reencode` decodes every field to a
 //! [`DynValue`] and encodes it through the [`RecordEdit`]: it takes every
 //! record, and it is what an edit works on. The transfer
-//! (`unified/fused.rs`) walks a BCF record's bytes once through the map's
-//! `Plan` and takes only what it can prove it writes alike; a record it
-//! leaves is re-encoded. `copy_record` keeps a BCF record's bytes in the
-//! writer and decides nothing: `emit` without an edit transfers, the first
-//! edit re-encodes (`r[vcf_passthrough.edit.lazy]`).
+//! (`unified/fused.rs`) walks a stored record, BCF or VCF text, once
+//! through the map's `Plan` and takes only what it can prove it writes
+//! alike; a record it leaves is re-encoded. `copy_record` keeps the
+//! record's bytes in the writer and decides nothing: `emit` without an
+//! edit transfers, the first edit re-encodes
+//! (`r[vcf_passthrough.edit.lazy+2]`).
 
 use super::error::{FieldMapError, KeyKind, VcfError};
 use super::field_set::FieldSet;
 use super::header::{Number, ValueType, VcfHeader};
+use super::reader::locus::span_of;
 use super::reader::raw::Fixed;
 use super::reader::rlen::RlenKeys;
-use super::reader::stored::{Source, Views, bcf_sections};
+use super::reader::stored::{Source, StoredBytes, Views};
 use super::reader::{
     Any, Column, CopySource, DictId, DynValue, FilterStatus, Raw, RecordError, SiteRef, VcfFile,
 };
@@ -125,10 +127,11 @@ pub(crate) struct Plan {
 }
 
 /// The transfer's action for a field `target` maps, read as `shape`;
-/// `rlen`: the output field takes part in the record's length.
-fn action(target: &Target, shape: Option<Shape>, rlen: bool) -> Action {
+/// `reencode`: a copy of it needs more than its value (it takes part in
+/// the record's length, or using it is logged).
+fn action(target: &Target, shape: Option<Shape>, reencode: bool) -> Action {
     match (target, shape) {
-        (Target::Copy(_), _) if rlen => Action::Reencode,
+        (Target::Copy(_), _) if reencode => Action::Reencode,
         (Target::Copy(id), Some(shape)) => {
             Action::Copy { out: id.dict_idx(), name: id.name.clone(), shape }
         }
@@ -198,7 +201,21 @@ impl FieldMap {
             n_samples: outs.len(),
         };
         let rlen = RlenKeys::from_header(&output);
+        // A VCF text record's own length depends on the input's three, by
+        // name: with one of them it is computed, checked and (an END before
+        // POS) logged as re-encoding does it.
+        let text = input.0.is_text();
+        let own = input.0.rlen_keys;
+        let rlen = RlenKeys {
+            end: rlen.end || (text && own.end),
+            svlen: rlen.svlen || (text && own.svlen),
+            len: rlen.len || (text && own.len),
+        };
+        // A key VCF reserves and the input header does not declare is
+        // logged when a record uses it: the record is re-encoded for that.
+        let declared = in_header.string_map().len();
         for id in ids {
+            let reserved = id.get() as usize >= declared;
             let declared = |kind| table.declared(kind, id).is_some();
             info.push(match table.info_def(in_header, id) {
                 Some((name, def)) if declared(KeyKind::Info) => {
@@ -214,7 +231,7 @@ impl FieldMap {
             if let (Some(target), Some((name, def))) = (info.last(), table.info_def(in_header, id))
             {
                 let rlen = (rlen.end && name == "END") || (rlen.svlen && name == "SVLEN");
-                plan.info.push(action(target, Some(shape(def.typ)), rlen));
+                plan.info.push(action(target, Some(shape(def.typ)), rlen || reserved));
             } else {
                 plan.info.push(Action::Reencode);
             }
@@ -238,7 +255,7 @@ impl FieldMap {
                     ValueType::Flag => None,
                     typ => Some(shape(typ)),
                 };
-                plan.format.push(action(target, shape, rlen.len && name == "LEN"));
+                plan.format.push(action(target, shape, (rlen.len && name == "LEN") || reserved));
             } else {
                 plan.format.push(Action::Reencode);
             }
@@ -495,8 +512,8 @@ pub(crate) enum Stage {
     Refused,
 }
 
-// r[impl vcf_passthrough.edit.lazy]
-/// The BCF record a copy has not encoded yet, kept by the writer so that a
+// r[impl vcf_passthrough.edit.lazy+2]
+/// The record a copy has not encoded yet, kept by the writer so that a
 /// [`RecordEdit`] borrows nothing else.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
@@ -508,6 +525,25 @@ pub(crate) struct Pending {
     pub(crate) seen: FieldSet,
     /// How many records the transfer wrote.
     pub(crate) transferred: u64,
+    /// The transfer's scratch for a VCF text record: where its samples hold
+    /// each FORMAT value, the last FORMAT column resolved, and the numbers
+    /// of the value or column being written.
+    pub(crate) cells: Vec<std::ops::Range<u32>>,
+    pub(crate) format_keys: FormatKeys,
+    pub(crate) ints: Vec<Option<i32>>,
+    pub(crate) floats: Vec<Option<f32>>,
+    pub(crate) ends: Vec<usize>,
+}
+
+/// A VCF text FORMAT column and what the map's plan makes of its keys.
+#[derive(Debug, Default)]
+pub(crate) struct FormatKeys {
+    /// The column, as written; empty before the first, and after the map changed.
+    pub(crate) text: Vec<u8>,
+    /// Each key's slot in the plan's FORMAT table, in order.
+    pub(crate) slots: Vec<u32>,
+    /// Whether every key is one the transfer takes.
+    pub(crate) usable: bool,
 }
 
 impl<W: Write> Writer<W, Ready> {
@@ -523,7 +559,7 @@ impl<W: Write> Writer<W, Ready> {
     /// [`VcfError::ForeignRecord`] for a record of an unrelated header (build
     /// a [`FieldMap`] for those), [`VcfError::FieldMap`] if the map cannot be
     /// built, and what [`copy_record_with`](Self::copy_record_with) fails
-    /// with; like it, what a BCF record's fields fail with is reported by
+    /// with; like it, what the record's fields fail with is reported by
     /// the first edit or by [`RecordEdit::emit`].
     pub fn copy_record(&mut self, record: &impl CopySource) -> Result<RecordEdit<'_>, VcfError> {
         let (id, file) = match record.source() {
@@ -547,7 +583,7 @@ impl<W: Write> Writer<W, Ready> {
     // r[impl vcf_passthrough.copy+2]
     // r[impl vcf_passthrough.copy.equivalence]
     // r[impl vcf_passthrough.raw]
-    // r[impl vcf_passthrough.edit.lazy]
+    // r[impl vcf_passthrough.edit.lazy+2]
     /// Begin a copy of `record`, read from `map`'s input, translated to this
     /// writer's header, `map`'s output: every column, INFO and FORMAT field,
     /// written as the writer encodes any record. The returned
@@ -555,7 +591,7 @@ impl<W: Write> Writer<W, Ready> {
     /// field where it stands or appends it, `remove_info`/`remove_format`
     /// drop one — and writes the record on `emit()`.
     ///
-    /// A BCF record's fields are read when they are needed: by `emit()`, or
+    /// The record's fields are read when they are needed: by `emit()`, or
     /// by the first edit.
     ///
     /// # Errors
@@ -563,13 +599,13 @@ impl<W: Write> Writer<W, Ready> {
     /// header, [`VcfError::ForeignRecord`] unless `record` was read with
     /// `map`'s input header, [`VcfError::UndeclaredContig`] for a contig the
     /// output does not declare, [`VcfError::TelomereRecord`] for a record at
-    /// POS 0, and [`VcfError::Read`] for a record cut short.
+    /// POS 0, and [`VcfError::Read`] for a BCF record cut short or with a
+    /// span outside VCF's range.
     ///
     /// What the fields fail with — [`VcfError::Read`] for a malformed value,
     /// [`VcfError::UndeclaredField`] for a key or filter no header declares,
-    /// and what encoding the values can fail with — is reported here for a
-    /// VCF text record, and for a BCF record by the first edit
-    /// (`key.encode`, `remove_info`, `remove_format`) or by
+    /// and what encoding the values can fail with — is reported by the
+    /// first edit (`key.encode`, `remove_info`, `remove_format`) or by
     /// [`RecordEdit::emit`], whichever reads the fields first.
     pub fn copy_record_with(
         &mut self,
@@ -615,37 +651,41 @@ impl<W: Write> Writer<W, Ready> {
         }
         let mut edit = self.edit(map.output().id());
         let (contig, bytes) = match source {
-            Source::Full(full) if file.is_text() => {
-                copy_views(&mut edit, map, full.views())?;
-                return Ok(edit);
-            }
             Source::Full(full) => (full.locus().contig(), full.raw_bytes()),
             Source::Raw(raw) => (raw.contig(), raw.raw_bytes()),
         };
         let pending = &mut edit.record.pending;
-        match &mut pending.record {
-            Some(kept) => kept.assign(bytes, file, contig, at),
-            None => pending.record = Some(Raw::of(bytes, file, contig, at)),
-        }
-        if file.is_text() {
-            reencode_stored(&mut edit, map)?;
-            return Ok(edit);
-        }
+        let kept = match &mut pending.record {
+            Some(kept) => {
+                kept.assign(bytes, file, contig, at);
+                kept
+            }
+            None => pending.record.insert(Raw::of(bytes, file, contig, at)),
+        };
         pending.stage = Stage::Stored;
         // What needs none of the record's fields is checked here; the rest
         // waits for `emit` or the first edit.
-        let malformed = |e| VcfError::from(at.error(file, e));
-        let fixed = bcf_sections(bytes)
-            .and_then(|(shared, _)| Some((Fixed::parse(shared)?, shared)))
-            .ok_or_else(|| malformed(RecordError::Truncated))?;
-        let (fixed, shared) = fixed;
+        let located =
+            kept.located().ok_or_else(|| VcfError::from(at.error(file, RecordError::Truncated)))?;
+        // A BCF record stores its span; a VCF text record's is computed
+        // from its fields, and checked with them.
+        let telomere = match located.bytes {
+            StoredBytes::Bcf { shared, .. } => {
+                let malformed = |e| VcfError::from(at.error(file, e));
+                let fixed = Fixed::parse(shared)
+                    .ok_or_else(|| malformed(RecordError::SharedTooShort { len: 0 }))?;
+                let (start, _) =
+                    span_of(i64::from(fixed.pos), i64::from(fixed.rlen)).map_err(malformed)?;
+                start.pos1().is_none()
+            }
+            StoredBytes::Text { .. } => located.pos == Some(-1),
+        };
         let contig = map.contig(contig)?;
-        let (start, _) = super::reader::locus::span_of(i64::from(fixed.pos), i64::from(fixed.rlen))
-            .map_err(malformed)?;
-        if start.pos1().is_none() {
+        if telomere {
             return Err(VcfError::TelomereRecord { contig: contig.name().clone() });
         }
-        edit.expect_alleles(super::unified::stored_allele_count(shared, fixed.n_allele));
+        let n_allele = super::unified::stored_allele_count(&located);
+        edit.expect_alleles(n_allele);
         Ok(edit)
     }
 }
@@ -656,11 +696,13 @@ impl Pending {
     fn keep_map(&mut self, map: &FieldMap) {
         if !self.map.as_ref().is_some_and(|kept| kept.is(map)) {
             self.map = Some(map.share());
+            // Resolved against the other map's plan.
+            self.format_keys.text.clear();
         }
     }
 }
 
-// r[impl vcf_passthrough.edit.lazy]
+// r[impl vcf_passthrough.edit.lazy+2]
 /// Encode the record `enc` copies, if it is still only stored, so that
 /// edits apply to it. A failure leaves it stored and refused.
 pub(crate) fn reencode(enc: &mut RecordEncoder<'_, Edit>) -> Result<(), VcfError> {

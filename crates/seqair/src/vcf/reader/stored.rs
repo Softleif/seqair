@@ -30,6 +30,8 @@ pub struct Raw {
     /// What the views of [`Self::views`] borrow, decoded there.
     site: SiteParts,
     cols: TextCols,
+    /// Whether `cols` are this record's: found once, by the first to ask.
+    located: bool,
     info_index: RefCell<SectionIndex>,
     format_index: RefCell<FormatIndex>,
 }
@@ -57,6 +59,21 @@ pub(crate) fn bcf_sections(record: &[u8]) -> Option<(&[u8], &[u8])> {
     record.get(8..)?.split_at_checked(l_shared)
 }
 
+/// A stored record, located but not decoded.
+pub(crate) struct Located<'a> {
+    pub(crate) file: &'a FileShared,
+    pub(crate) contig: &'a ContigId,
+    /// 0-based, as the reader parsed it; `None` for a VCF text POS that is
+    /// not a number.
+    pub(crate) pos: Option<i64>,
+    pub(crate) bytes: StoredBytes<'a>,
+}
+
+pub(crate) enum StoredBytes<'a> {
+    Bcf { shared: &'a [u8], indiv: &'a [u8] },
+    Text { line: &'a [u8], cols: &'a TextCols },
+}
+
 /// A record's parts as borrowed views: what a copy re-encodes from.
 pub(crate) struct Views<'a> {
     pub(crate) contig: &'a ContigId,
@@ -80,6 +97,7 @@ impl Raw {
             at,
             site: SiteParts::default(),
             cols: TextCols::default(),
+            located: false,
             info_index: RefCell::default(),
             format_index: RefCell::default(),
         }
@@ -95,6 +113,7 @@ impl Raw {
     ) {
         self.bytes.clear();
         self.bytes.extend_from_slice(bytes);
+        self.located = false;
         if !Arc::ptr_eq(&self.file, file) {
             self.file = Arc::clone(file);
         }
@@ -167,6 +186,22 @@ impl Raw {
             .ok_or_else(|| self.at.error(&self.file, RecordError::SharedTooShort { len: 0 }))
     }
 
+    /// The record's bytes by format, a text line's columns found here, for
+    /// a walk that decodes them itself; `None` for a record cut short.
+    pub(crate) fn located(&mut self) -> Option<Located<'_>> {
+        let bytes = if self.file.is_text() {
+            if !self.located {
+                self.cols.find(&self.bytes).ok()?;
+                self.located = true;
+            }
+            StoredBytes::Text { line: &self.bytes, cols: &self.cols }
+        } else {
+            let (shared, indiv) = bcf_sections(&self.bytes)?;
+            StoredBytes::Bcf { shared, indiv }
+        };
+        Some(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
+    }
+
     /// The record's site columns, decoded here, and views of its INFO and
     /// FORMAT data, indexed on first access.
     pub(crate) fn views(&mut self) -> Result<Views<'_>, VcfReadError> {
@@ -174,7 +209,10 @@ impl Raw {
         self.format_index.get_mut().reset();
         let (file, at) = (&self.file, self.at);
         let repr = if file.is_text() {
-            self.cols.find(&self.bytes).map_err(|e| at.error(file, e))?;
+            if !self.located {
+                self.cols.find(&self.bytes).map_err(|e| at.error(file, e))?;
+                self.located = true;
+            }
             self.site.decode_text(&self.bytes, &self.cols, file).map_err(|e| at.error(file, e))?;
             Repr::Text(TextRecord { line: &self.bytes, cols: &self.cols })
         } else {
