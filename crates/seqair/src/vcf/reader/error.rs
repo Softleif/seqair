@@ -336,17 +336,21 @@ pub(crate) struct RecordAt {
 
 impl RecordAt {
     pub(crate) fn error(self, file: &FileShared, source: RecordError) -> VcfReadError {
+        VcfReadError::Record { at: Box::new(self.place(file)), source }
+    }
+
+    /// Where the record is, with the names looked up in `file`.
+    pub(crate) fn place(self, file: &FileShared) -> RecordPlace {
         let locus = self.contig.and_then(|tid| file.contigs.name(tid)).and_then(|chrom| {
             let pos = VcfPos::from_one_based(self.pos?.saturating_add(1))?;
             Some((chrom, pos))
         });
-        let at = RecordPlace {
+        RecordPlace {
             number: self.ordinal.map(|o| o.saturating_add(1)),
             line: self.line,
             offset: self.offset,
             path: file.path().map(Path::to_path_buf),
             locus,
-        };
-        VcfReadError::Record { at: Box::new(at), source }
+        }
     }
 }

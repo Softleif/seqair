@@ -3,6 +3,7 @@
 use crate::{
     io::BgzfError,
     vcf::header::{Number, ValueType, VcfVersion},
+    vcf::reader::RecordPlace,
     vcf::writer::WriteError,
 };
 use seqair_types::SmolStr;
@@ -387,6 +388,86 @@ pub enum VcfError {
     /// A copied record's value could not be read.
     #[error(transparent)]
     Read(Box<crate::vcf::reader::VcfReadError>),
+
+    // r[impl vcf_passthrough.error_position]
+    /// What copying one record failed with, and which record it was: see
+    /// [`VcfError::record_at`] and [`VcfError::without_record`].
+    #[error(transparent)]
+    AtRecord(Box<AtRecord>),
+}
+
+// r[impl vcf_passthrough.error_position]
+/// An error of a copy and the record it concerns, displayed as
+/// `chr1:2: <error>`.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct AtRecord {
+    pub at: RecordPlace,
+    pub error: VcfError,
+}
+
+impl std::fmt::Display for AtRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.at.locus {
+            Some((chrom, pos)) => write!(f, "{chrom}:{pos}: {}", self.error),
+            None => write!(f, "record {}: {}", self.at, self.error),
+        }
+    }
+}
+
+/// Transparent to the error it wraps: its Display already holds the
+/// wrapped error's, so the wrapped error's source comes next.
+impl std::error::Error for AtRecord {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl VcfError {
+    // r[impl vcf_passthrough.error_position]
+    /// The record this error concerns, for an error of a copy
+    /// ([`VcfError::AtRecord`]) or of a malformed record
+    /// ([`VcfReadError::Record`](crate::vcf::VcfReadError::Record)).
+    pub fn record_at(&self) -> Option<&RecordPlace> {
+        match self {
+            Self::AtRecord(at) => Some(&at.at),
+            Self::Read(read) => match &**read {
+                crate::vcf::reader::VcfReadError::Record { at, .. } => Some(at),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // r[impl vcf_passthrough.error_position]
+    /// The error past the record it names: what to match on, as
+    /// `matches!(e.without_record(), VcfError::UndeclaredField { .. })`.
+    pub fn without_record(&self) -> &Self {
+        match self {
+            Self::AtRecord(at) => &at.error,
+            _ => self,
+        }
+    }
+
+    /// Name the record `at` in an error of copying it; sink I/O and
+    /// compression are not about the record.
+    #[cold]
+    pub(crate) fn at_record(self, at: impl FnOnce() -> RecordPlace) -> Self {
+        match self {
+            Self::Io(_) | Self::Bgzf(_) => self,
+            _ => self.naming(at),
+        }
+    }
+
+    /// Name the record `at`, unless the error names one already.
+    #[cold]
+    pub(crate) fn naming(self, at: impl FnOnce() -> RecordPlace) -> Self {
+        if self.record_at().is_some() {
+            self
+        } else {
+            Self::AtRecord(Box::new(AtRecord { at: at(), error: self }))
+        }
+    }
 }
 
 impl From<crate::vcf::reader::VcfReadError> for VcfError {
