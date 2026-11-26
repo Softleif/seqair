@@ -13,6 +13,7 @@ use crate::bam::bgzf::{Pool, Workers};
 use crate::vcf::header::HeaderId;
 use crate::vcf::passthrough::FieldMap;
 use crate::vcf::reader::{Fields, Raw, Reader};
+use crate::vcf::record_encoder::ContigId;
 use crate::vcf::{CoordinateIndex, VcfError};
 use rayon_core::ThreadPool;
 use seqair_types::SmolStr;
@@ -138,14 +139,23 @@ impl<W: Write> Writer<W, Ready> {
         }
     }
 
-    /// Write the records `job` copied, in order, as their `emit`s would have.
-    fn append(&mut self, job: &mut Job) -> Result<(), VcfError> {
-        let header = self.record.implicit.output();
-        let contig = |tid: u32| {
-            let name = header.and_then(|h| h.contig_map().name(usize::try_from(tid).ok()?));
-            SmolStr::from(name.unwrap_or_default())
-        };
-        job.inner.output().replay(&mut self.inner.output().out(), &contig)
+    /// Write the records `job` copied, in order, as their `emit`s would
+    /// have. A garbled chunk names the contig of the record it lost track
+    /// of, or with none to name, `batch`'s: where its batch starts.
+    fn append(&mut self, job: &mut Job, batch: &ContigId) -> Result<(), VcfError> {
+        match job.inner.output().replay(&mut self.inner.output().out()) {
+            Ok(()) => Ok(()),
+            Err(Replay::Write(e)) => Err(e),
+            Err(Replay::Garbled(tid)) => {
+                let header = self.record.implicit.output();
+                let named = tid.and_then(|tid| {
+                    header?.contig_map().name(usize::try_from(tid).ok()?).map(SmolStr::from)
+                });
+                Err(VcfError::NotTransferred {
+                    contig: named.unwrap_or_else(|| batch.name().clone()),
+                })
+            }
+        }
     }
 }
 
@@ -354,6 +364,7 @@ impl<'c, I, E> Threaded<'c, I, E> {
                 let n;
                 (n, input) = read_batch(reader, &mut batch, self.batch_bytes);
                 let Some(first) = batch.get(..n).and_then(<[R]>::first) else { break };
+                let contig = first.parts().1.contig().clone();
                 let map = match &map {
                     Some(map) => map.share(),
                     None => {
@@ -388,16 +399,16 @@ impl<'c, I, E> Threaded<'c, I, E> {
                     // A failed send: the copy has stopped, nobody wants the batch.
                     if reply.send(Done { worker, batch, result, panic }).is_err() {}
                 });
-                in_flight.push_back(receiver);
+                in_flight.push_back((receiver, contig));
             }
-            let Some(receiver) = in_flight.pop_front() else { break };
+            let Some((receiver, contig)) = in_flight.pop_front() else { break };
             // r[impl vcf_passthrough.copy_all.threads]
             let Ok(Done { mut worker, batch, result, panic }) = self.pool.wait(&receiver) else {
                 // Every job answers, its panics caught; one that did not
                 // panicked outside `catch_unwind`, which the scope raises.
                 resume_unwind(Box::new("a copy_all job ended without its records"));
             };
-            let appended = writer.append(&mut worker.job);
+            let appended = writer.append(&mut worker.job, &contig);
             if appended.is_err() || result.is_err() || panic.is_some() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
@@ -491,20 +502,65 @@ impl Chunk {
 
     /// Write every record to `out`, in order. `push` placed every byte the
     /// chunk holds in a record, so a record past the end, or bytes left
-    /// over, are a bug in seqair, named by the contig `contig` names; a
-    /// record cut short is not written.
-    fn replay(&self, out: &mut Out<'_>, contig: &dyn Fn(u32) -> SmolStr) -> Result<(), VcfError> {
-        let garbled = |tid| VcfError::NotTransferred { contig: contig(tid) };
+    /// over, are a bug in seqair; a record cut short is not written.
+    fn replay(&self, out: &mut Out<'_>) -> Result<(), Replay> {
         let mut rest = self.bytes.as_slice();
         for &Placed { len, tid, beg, end } in &self.records {
-            let (record, after) = rest.split_at_checked(len).ok_or_else(|| garbled(tid))?;
-            out.record(&[record], tid, beg, end)?;
+            let (record, after) = rest.split_at_checked(len).ok_or(Replay::Garbled(Some(tid)))?;
+            out.record(&[record], tid, beg, end).map_err(Replay::Write)?;
             rest = after;
         }
-        match self.records.last() {
-            Some(last) if !rest.is_empty() => Err(garbled(last.tid)),
-            None if !rest.is_empty() => Err(garbled(0)),
-            _ => Ok(()),
+        if rest.is_empty() {
+            Ok(())
+        } else {
+            Err(Replay::Garbled(self.records.last().map(|last| last.tid)))
         }
+    }
+}
+
+/// Why a chunk was not written whole.
+#[derive(Debug)]
+enum Replay {
+    Write(VcfError),
+    /// A bug in seqair: the chunk's bytes and records disagree, after the
+    /// record of this contig tid, if any.
+    Garbled(Option<u32>),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::{Chunk, Placed, Replay};
+    use crate::vcf::encoder::Out;
+
+    fn replayed(bytes: &[u8], lens: &[usize]) -> (Result<(), Replay>, Vec<u8>) {
+        let records = lens.iter().map(|&len| Placed { len, tid: 7, beg: 0, end: 1 }).collect();
+        let chunk = Chunk { bytes: bytes.to_vec(), records };
+        let mut out = Vec::new();
+        let result = chunk.replay(&mut Out::Plain(&mut out));
+        (result, out)
+    }
+
+    // r[verify vcf_passthrough.copy_all.threads]
+    /// A chunk replays its records whole; a record past its end, bytes left
+    /// over, or bytes with no record are a garbled chunk, named by the
+    /// record it lost track of, and a record cut short is not written.
+    #[test]
+    fn a_garbled_chunk_is_refused() {
+        let (result, out) = replayed(b"abcdef", &[2, 4]);
+        assert!(result.is_ok());
+        assert_eq!(out, b"abcdef");
+
+        let (result, out) = replayed(b"abcdef", &[2, 5]);
+        assert!(matches!(result, Err(Replay::Garbled(Some(7)))), "{result:?}");
+        assert_eq!(out, b"ab", "the record cut short is not written");
+
+        let (result, out) = replayed(b"abcdef", &[2, 3]);
+        assert!(matches!(result, Err(Replay::Garbled(Some(7)))), "{result:?}");
+        assert_eq!(out, b"abcde");
+
+        let (result, out) = replayed(b"abc", &[]);
+        assert!(matches!(result, Err(Replay::Garbled(None))), "{result:?}");
+        assert!(out.is_empty());
     }
 }
