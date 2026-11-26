@@ -23,23 +23,32 @@ use std::sync::Arc;
 /// read it beside the components you decide by, and hand it to
 /// [`Writer::copy_record`](crate::vcf::Writer::copy_record).
 pub struct Raw {
+    kept: Kept,
+    /// What the views of [`Self::views`] borrow, decoded there.
+    site: SiteParts,
+    info_index: RefCell<SectionIndex>,
+    format_index: RefCell<FormatIndex>,
+}
+
+/// A record as stored, with where it was read and, for VCF text, its
+/// columns once found: plain owned data, as a writer keeps the record it
+/// copies (so the writer stays `Sync`), where a [`Raw`] adds the scratch
+/// its views decode into.
+#[derive(Debug, Clone)]
+pub(crate) struct Kept {
     bytes: Vec<u8>,
     file: Arc<FileShared>,
     contig: ContigId,
     at: RecordAt,
-    /// What the views of [`Self::views`] borrow, decoded there.
-    site: SiteParts,
     cols: TextCols,
     /// Whether `cols` are this record's: found once, by the first to ask.
     located: bool,
-    info_index: RefCell<SectionIndex>,
-    format_index: RefCell<FormatIndex>,
 }
 
 /// The stored record; the buffers of its views are not part of it.
 impl Clone for Raw {
     fn clone(&self) -> Self {
-        Self::of(&self.bytes, &self.file, &self.contig, self.at)
+        Self::from_kept(self.kept.clone())
     }
 }
 
@@ -47,8 +56,8 @@ impl Clone for Raw {
 impl std::fmt::Debug for Raw {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Raw")
-            .field("contig", &self.contig.name())
-            .field("bytes", &self.bytes.len())
+            .field("contig", &self.kept.contig.name())
+            .field("bytes", &self.kept.bytes.len())
             .finish_non_exhaustive()
     }
 }
@@ -91,7 +100,7 @@ pub(crate) struct Views<'a> {
     pub(crate) samples: SamplesRef<'a>,
 }
 
-impl Raw {
+impl Kept {
     pub(crate) fn of(
         bytes: &[u8],
         file: &Arc<FileShared>,
@@ -103,11 +112,8 @@ impl Raw {
             file: Arc::clone(file),
             contig: contig.clone(),
             at,
-            site: SiteParts::default(),
             cols: TextCols::default(),
             located: false,
-            info_index: RefCell::default(),
-            format_index: RefCell::default(),
         }
     }
 
@@ -131,27 +137,86 @@ impl Raw {
         self.at = at;
     }
 
+    /// The text line's columns, found once.
+    fn find_cols(&mut self) -> Result<(), RecordError> {
+        if !self.located {
+            self.cols.find(&self.bytes)?;
+            self.located = true;
+        }
+        Ok(())
+    }
+
+    /// The record's bytes by format, a text line's columns found here, for
+    /// a walk that decodes them itself.
+    ///
+    /// # Errors
+    /// What a reader finds wrong with the record's frame: a VCF line of
+    /// too few columns, a BCF record shorter than its lengths say.
+    pub(crate) fn located(&mut self) -> Result<Located<'_>, RecordError> {
+        let bytes = if self.file.is_text() {
+            self.find_cols()?;
+            StoredBytes::Text { line: &self.bytes, cols: &self.cols }
+        } else {
+            let (shared, indiv) = bcf_sections(&self.bytes).ok_or(RecordError::Truncated)?;
+            let fixed = Fixed::parse(shared)?;
+            StoredBytes::Bcf { shared, indiv, fixed }
+        };
+        Ok(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
+    }
+}
+
+impl Raw {
+    pub(crate) fn of(
+        bytes: &[u8],
+        file: &Arc<FileShared>,
+        contig: &ContigId,
+        at: RecordAt,
+    ) -> Self {
+        Self::from_kept(Kept::of(bytes, file, contig, at))
+    }
+
+    /// A record kept by a writer, with fresh scratch for its views.
+    pub(crate) fn from_kept(kept: Kept) -> Self {
+        Self {
+            kept,
+            site: SiteParts::default(),
+            info_index: RefCell::default(),
+            format_index: RefCell::default(),
+        }
+    }
+
+    /// Overwrite with another record, keeping the buffers.
+    pub(crate) fn assign(
+        &mut self,
+        bytes: &[u8],
+        file: &Arc<FileShared>,
+        contig: &ContigId,
+        at: RecordAt,
+    ) {
+        self.kept.assign(bytes, file, contig, at);
+    }
+
     /// The record as stored: for BCF, `l_shared`, `l_indiv` and both
     /// sections; for VCF text, the line.
     pub fn raw_bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.kept.bytes
     }
 
     /// The header the record was read with.
     pub fn header_id(&self) -> HeaderId {
-        self.file.header.id()
+        self.kept.file.header.id()
     }
 
     pub(crate) fn file(&self) -> &Arc<FileShared> {
-        &self.file
+        &self.kept.file
     }
 
     pub(crate) fn contig(&self) -> &ContigId {
-        &self.contig
+        &self.kept.contig
     }
 
     pub(crate) fn at(&self) -> RecordAt {
-        self.at
+        self.kept.at
     }
 
     /// The record's contig, start and end.
@@ -160,21 +225,21 @@ impl Raw {
     /// [`VcfReadError::Record`] for a position or span outside VCF's range,
     /// a VCF text POS that is not a number, or a record cut short.
     pub fn locus(&self) -> Result<Locus, VcfReadError> {
-        let (file, at) = (&self.file, self.at);
+        let (file, at) = (&self.kept.file, self.kept.at);
         let (info_index, format_index) = (RefCell::default(), RefCell::default());
         let mut cols = TextCols::default();
         let repr = if file.is_text() {
-            cols.find(&self.bytes).map_err(|e| at.error(file, e))?;
-            Repr::Text(TextRecord { line: &self.bytes, cols: &cols })
+            cols.find(&self.kept.bytes).map_err(|e| at.error(file, e))?;
+            Repr::Text(TextRecord { line: &self.kept.bytes, cols: &cols })
         } else {
             let (shared, indiv) = self.sections()?;
             let fixed = self.fixed(shared)?;
             let info_start = shared.len();
-            Repr::Bcf(BcfRecord { bytes: &self.bytes, shared, indiv, fixed, info_start })
+            Repr::Bcf(BcfRecord { bytes: &self.kept.bytes, shared, indiv, fixed, info_start })
         };
         let raw = RawRecord {
             file,
-            contig: &self.contig,
+            contig: &self.kept.contig,
             at,
             sections: Sections::FIXED,
             site: None,
@@ -186,32 +251,12 @@ impl Raw {
     }
 
     fn sections(&self) -> Result<(&[u8], &[u8]), VcfReadError> {
-        bcf_sections(&self.bytes).ok_or_else(|| self.at.error(&self.file, RecordError::Truncated))
+        bcf_sections(&self.kept.bytes)
+            .ok_or_else(|| self.kept.at.error(&self.kept.file, RecordError::Truncated))
     }
 
     fn fixed(&self, shared: &[u8]) -> Result<Fixed, VcfReadError> {
-        Fixed::parse(shared).map_err(|e| self.at.error(&self.file, e))
-    }
-
-    /// The record's bytes by format, a text line's columns found here, for
-    /// a walk that decodes them itself.
-    ///
-    /// # Errors
-    /// What a reader finds wrong with the record's frame: a VCF line of
-    /// too few columns, a BCF record shorter than its lengths say.
-    pub(crate) fn located(&mut self) -> Result<Located<'_>, RecordError> {
-        let bytes = if self.file.is_text() {
-            if !self.located {
-                self.cols.find(&self.bytes)?;
-                self.located = true;
-            }
-            StoredBytes::Text { line: &self.bytes, cols: &self.cols }
-        } else {
-            let (shared, indiv) = bcf_sections(&self.bytes).ok_or(RecordError::Truncated)?;
-            let fixed = Fixed::parse(shared)?;
-            StoredBytes::Bcf { shared, indiv, fixed }
-        };
-        Ok(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
+        Fixed::parse(shared).map_err(|e| self.kept.at.error(&self.kept.file, e))
     }
 
     /// The record's site columns, decoded here, and views of its INFO and
@@ -219,27 +264,27 @@ impl Raw {
     pub(crate) fn views(&mut self) -> Result<Views<'_>, VcfReadError> {
         self.info_index.get_mut().reset();
         self.format_index.get_mut().reset();
-        let (file, at) = (&self.file, self.at);
+        let at = self.kept.at;
+        if self.kept.file.is_text() {
+            self.kept.find_cols().map_err(|e| at.error(&self.kept.file, e))?;
+        }
+        let Kept { bytes, file, contig, cols, .. } = &self.kept;
         let repr = if file.is_text() {
-            if !self.located {
-                self.cols.find(&self.bytes).map_err(|e| at.error(file, e))?;
-                self.located = true;
-            }
-            self.site.decode_text(&self.bytes, &self.cols, file).map_err(|e| at.error(file, e))?;
-            Repr::Text(TextRecord { line: &self.bytes, cols: &self.cols })
+            self.site.decode_text(bytes, cols, file).map_err(|e| at.error(file, e))?;
+            Repr::Text(TextRecord { line: bytes, cols })
         } else {
             let (shared, indiv) =
-                bcf_sections(&self.bytes).ok_or_else(|| at.error(file, RecordError::Truncated))?;
+                bcf_sections(bytes).ok_or_else(|| at.error(file, RecordError::Truncated))?;
             let fixed = Fixed::parse(shared).map_err(|e| at.error(file, e))?;
             let info_start = self
                 .site
                 .decode_bcf(shared, fixed.n_allele, fixed.qual, file)
                 .map_err(|e| at.error(file, e))?;
-            Repr::Bcf(BcfRecord { bytes: &self.bytes, shared, indiv, fixed, info_start })
+            Repr::Bcf(BcfRecord { bytes, shared, indiv, fixed, info_start })
         };
         let raw = RawRecord {
             file,
-            contig: &self.contig,
+            contig,
             at,
             sections: Sections::SITE.union(Sections::INFO).union(Sections::SAMPLES),
             site: Some(&self.site),
@@ -248,7 +293,7 @@ impl Raw {
             repr,
         };
         Ok(Views {
-            contig: &self.contig,
+            contig,
             start: raw.span()?.0,
             site: raw.site()?,
             info: raw.info()?,
