@@ -46,18 +46,18 @@ use crate::vcf::field_set::FieldSet;
 use crate::vcf::passthrough::{
     Action, FieldMap, FilterAction, FormatKeys, KeySlot, Plan, Shape, explain,
 };
+use crate::vcf::reader::DictId;
 use crate::vcf::reader::access::{MAX_PLOIDY, Stored, StoredRepr, text_value};
 use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_typed_int};
 use crate::vcf::reader::entries::scan_cells;
 use crate::vcf::reader::file::FileShared;
 use crate::vcf::reader::locus::span_of;
 use crate::vcf::reader::raw::{Col as TextCol, TextCols, TextRecord, text_span};
-use crate::vcf::reader::stored::{Located, StoredBytes};
+use crate::vcf::reader::stored::{Kept, Located, StoredBytes};
 use crate::vcf::reader::text_value::{
     TextGt, TextNumber, parse_f32, parse_numbers, text_str as utf8,
 };
 use crate::vcf::reader::values::GtAlleles;
-use crate::vcf::reader::{DictId, Raw};
 use crate::vcf::record::Genotype;
 use crate::vcf::record_encoder::{ContigId, FieldId, FilterId};
 use crate::vcf::unified::check_ids;
@@ -211,24 +211,24 @@ fn text_alleles<'a>(line: &'a [u8], cols: &TextCols) -> Option<SmallVec<&'a str,
 /// `map` with the walk's scratch; where `read` gives up, the error
 /// `explain` finds in the record.
 fn walk<T>(
-    record: &mut Option<Raw>,
+    record: &mut Option<Kept>,
     map: Option<&FieldMap>,
     seen: &mut FieldSet,
     cells: &mut Vec<Range<u32>>,
     format_keys: &mut FormatKeys,
     read: impl FnOnce(Walk<'_>) -> Option<T>,
 ) -> Result<T, VcfError> {
-    let (Some(raw), Some(map)) = (record, map) else {
+    let (Some(kept), Some(map)) = (record, map) else {
         return Err(VcfError::HeaderNotWritten);
     };
-    let found = raw.located().ok().and_then(|located| {
+    let found = kept.located().ok().and_then(|located| {
         // The contig the reader gave the record, as the map translates it.
         let contig = map.translated(located.contig).ok()?;
         let plan = map.plan();
         let (info, span) = (&[][..], false);
         read(Walk { map, plan, contig: &contig, located, seen, cells, format_keys, info, span })
     });
-    found.ok_or_else(|| explain(raw, map))
+    found.ok_or_else(|| explain(kept, map))
 }
 
 /// A walk over the record `enc` copies that writes nothing: `read` is

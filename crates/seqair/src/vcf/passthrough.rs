@@ -26,7 +26,7 @@ use super::header::{HeaderId, Number, ValueType, VcfHeader};
 use super::reader::file::FileShared;
 use super::reader::locus::span_of;
 use super::reader::rlen::RlenKeys;
-use super::reader::stored::{Source, StoredBytes, Views};
+use super::reader::stored::{Kept, Source, StoredBytes, Views};
 use super::reader::{CopySource, DictId, DynColumn, DynValue, FilterStatus, Raw, SiteRef, VcfFile};
 use super::record::Genotype;
 use super::record_encoder::{ContigId, FieldId, FilterId};
@@ -516,7 +516,7 @@ impl ImplicitMap {
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
     /// The record and its map, set by `copy_record`.
-    pub(crate) record: Option<Raw>,
+    pub(crate) record: Option<Kept>,
     pub(crate) map: Option<FieldMap>,
     /// Whether the caller edited the copy: the encoder's buffers then hold
     /// the fields it encoded, and the sets below what it removed.
@@ -707,7 +707,7 @@ impl<'a, O: RecordOut> Encoding<'a, O> {
                 kept.assign(bytes, file, contig, at);
                 kept
             }
-            None => pending.record.insert(Raw::of(bytes, file, contig, at)),
+            None => pending.record.insert(Kept::of(bytes, file, contig, at)),
         };
         // What needs none of the record's fields is checked here; the rest
         // waits for `emit` or the first edit.
@@ -858,9 +858,12 @@ impl Reencoder for Checks {
 }
 
 // r[impl vcf_passthrough.transfer+3]
-/// Why the transfer could not write `raw`: the error the reader's decoding
-/// or the encoder's checks find in it, the first in the order of its parts.
-pub(crate) fn explain(raw: &mut Raw, map: &FieldMap) -> VcfError {
+/// Why the transfer could not write `kept`: the error the reader's
+/// decoding or the encoder's checks find in it, the first in the order of
+/// its parts. Only a record the transfer refused comes here, so it is
+/// copied into a [`Raw`] for the reader's views.
+pub(crate) fn explain(kept: &Kept, map: &FieldMap) -> VcfError {
+    let mut raw = Raw::from_kept(kept.clone());
     let found = raw
         .views()
         .map_err(VcfError::from)
