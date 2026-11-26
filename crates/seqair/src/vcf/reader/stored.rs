@@ -70,8 +70,16 @@ pub(crate) struct Located<'a> {
 }
 
 pub(crate) enum StoredBytes<'a> {
-    Bcf { shared: &'a [u8], indiv: &'a [u8] },
-    Text { line: &'a [u8], cols: &'a TextCols },
+    /// The two sections, and the fixed fields that start the shared one.
+    Bcf {
+        shared: &'a [u8],
+        indiv: &'a [u8],
+        fixed: Fixed,
+    },
+    Text {
+        line: &'a [u8],
+        cols: &'a TextCols,
+    },
 }
 
 /// A record's parts as borrowed views: what a copy re-encodes from.
@@ -187,19 +195,24 @@ impl Raw {
     }
 
     /// The record's bytes by format, a text line's columns found here, for
-    /// a walk that decodes them itself; `None` for a record cut short.
-    pub(crate) fn located(&mut self) -> Option<Located<'_>> {
+    /// a walk that decodes them itself.
+    ///
+    /// # Errors
+    /// What a reader finds wrong with the record's frame: a VCF line of
+    /// too few columns, a BCF record shorter than its lengths say.
+    pub(crate) fn located(&mut self) -> Result<Located<'_>, RecordError> {
         let bytes = if self.file.is_text() {
             if !self.located {
-                self.cols.find(&self.bytes).ok()?;
+                self.cols.find(&self.bytes)?;
                 self.located = true;
             }
             StoredBytes::Text { line: &self.bytes, cols: &self.cols }
         } else {
-            let (shared, indiv) = bcf_sections(&self.bytes)?;
-            StoredBytes::Bcf { shared, indiv }
+            let (shared, indiv) = bcf_sections(&self.bytes).ok_or(RecordError::Truncated)?;
+            let fixed = Fixed::parse(shared).ok_or(RecordError::SharedTooShort { len: 0 })?;
+            StoredBytes::Bcf { shared, indiv, fixed }
         };
-        Some(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
+        Ok(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
     }
 
     /// The record's site columns, decoded here, and views of its INFO and

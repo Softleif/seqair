@@ -39,7 +39,7 @@ use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_t
 use crate::vcf::reader::entries::scan_cells;
 use crate::vcf::reader::file::FileShared;
 use crate::vcf::reader::locus::span_of;
-use crate::vcf::reader::raw::{Col as TextCol, Fixed};
+use crate::vcf::reader::raw::Col as TextCol;
 use crate::vcf::reader::stored::{Located, StoredBytes};
 use crate::vcf::reader::text_value::{
     TextGt, TextNumber, parse_f32, parse_numbers, text_str as utf8,
@@ -71,7 +71,7 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<bool, VcfErr
     else {
         return Ok(false);
     };
-    let Some(located) = raw.located() else { return Ok(false) };
+    let Ok(located) = raw.located() else { return Ok(false) };
     let plan = map.plan();
     // The contig the reader gave the record, as re-encoding maps it.
     let Some(Some(contig)) = plan.contigs.get(located.contig.tid() as usize) else {
@@ -101,8 +101,8 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<bool, VcfErr
 /// where a BCF record stores no allele, and an ALT that is only `.` is none.
 pub(crate) fn stored_allele_count(located: &Located<'_>) -> u16 {
     match located.bytes {
-        StoredBytes::Bcf { shared, .. } => {
-            let n_allele = Fixed::parse(shared).map_or(0, |fixed| fixed.n_allele);
+        StoredBytes::Bcf { shared, fixed, .. } => {
+            let n_allele = fixed.n_allele;
             let lone_dot = || {
                 let mut cur = Cur(shared.get(24..)?);
                 cur.value()?;
@@ -279,8 +279,7 @@ impl<'a> Walk<'a> {
         // has no 1-based position.
         let position = |pos: i64| i32::try_from(pos).ok().filter(|pos| (0..i32::MAX).contains(pos));
         match self.located.bytes {
-            StoredBytes::Bcf { shared, .. } => {
-                let fixed = Fixed::parse(shared)?;
+            StoredBytes::Bcf { shared, fixed, .. } => {
                 let qual = (fixed.qual != FLOAT_MISSING).then(|| f32::from_bits(fixed.qual));
                 if qual.is_some_and(|q| reserved_float(q).is_some()) {
                     return None;
@@ -355,8 +354,7 @@ impl<'a> Walk<'a> {
         let (plan, seen) = (self.plan, &mut *self.seen);
         seen.clear();
         match self.located.bytes {
-            StoredBytes::Bcf { shared, .. } => {
-                let fixed = Fixed::parse(shared)?;
+            StoredBytes::Bcf { fixed, .. } => {
                 let mut cur = Cur(self.info);
                 for _ in 0..fixed.n_info {
                     let action = cur.field(&plan.info, seen)?;
@@ -398,8 +396,7 @@ impl<'a> Walk<'a> {
             return Some(());
         }
         match located.bytes {
-            StoredBytes::Bcf { shared, indiv } => {
-                let fixed = Fixed::parse(shared)?;
+            StoredBytes::Bcf { indiv, fixed, .. } => {
                 let mut cur = Cur(indiv);
                 seen.clear();
                 for _ in 0..fixed.n_fmt {
@@ -488,9 +485,11 @@ struct Parsed<'s> {
     ends: &'s mut Vec<usize>,
 }
 
-/// Set when a walk meets a reserved number, which the encoder refuses: the
-/// walk checks it once it has written, so that a number is read once.
-type Reserved = Cell<bool>;
+/// Set when a walk meets, in a value it is writing, what makes the record
+/// one it must not write (a reserved number, which the encoder refuses; a
+/// string that is none): the walk checks it once it has written, so that a
+/// value is read once.
+type Refused = Cell<bool>;
 
 /// A number both formats store, and whether it is one of BCF's reserved values.
 trait Number: BcfNumber + TextNumber {
@@ -511,38 +510,26 @@ impl Number for f32 {
     }
 }
 
-/// A stored number vector's elements: a BCF vector's, decoded as they are
-/// read, or a VCF text value's, parsed before.
-#[derive(Clone)]
-enum Numbers<'a, T> {
-    Bcf(BcfVec<'a, T>),
-    Parsed(std::iter::Copied<std::slice::Iter<'a, Option<T>>>),
-}
-
 // r[impl vcf_passthrough.copy.values]
 /// A stored number vector as a copy writes it: one missing element where
 /// it is missing as a whole (BCF's empty vector, a VCF text key without a
 /// value; a lone missing value already is that). Notes a reserved number
-/// in `reserved` as it yields it.
+/// in `refused` as it yields it.
 #[derive(Clone)]
-struct Whole<'a, T> {
-    values: Numbers<'a, T>,
+struct Whole<'a, I> {
+    values: I,
     missing: bool,
-    reserved: &'a Reserved,
+    refused: &'a Refused,
 }
 
-impl<'a, T: Number> Whole<'a, T> {
+impl<'a, T: Number, I: ExactSizeIterator<Item = Option<T>>> Whole<'a, I> {
     #[inline]
-    fn new(values: Numbers<'a, T>, reserved: &'a Reserved) -> Self {
-        let len = match &values {
-            Numbers::Bcf(values) => values.len(),
-            Numbers::Parsed(values) => values.len(),
-        };
-        Self { missing: len == 0, values, reserved }
+    fn new(values: I, refused: &'a Refused) -> Self {
+        Self { missing: values.len() == 0, values, refused }
     }
 }
 
-impl<T: Number> Iterator for Whole<'_, T> {
+impl<T: Number, I: ExactSizeIterator<Item = Option<T>>> Iterator for Whole<'_, I> {
     type Item = Option<T>;
 
     #[inline(always)]
@@ -550,28 +537,21 @@ impl<T: Number> Iterator for Whole<'_, T> {
         if std::mem::take(&mut self.missing) {
             return Some(None);
         }
-        let value = match &mut self.values {
-            Numbers::Bcf(values) => values.next()?,
-            Numbers::Parsed(values) => values.next()?,
-        };
+        let value = self.values.next()?;
         if value.is_some_and(T::is_reserved) {
-            self.reserved.set(true);
+            self.refused.set(true);
         }
         Some(value)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = match &self.values {
-            Numbers::Bcf(values) => values.len(),
-            Numbers::Parsed(values) => values.len(),
-        };
-        let len = len.saturating_add(usize::from(self.missing));
+        let len = self.values.len().saturating_add(usize::from(self.missing));
         (len, Some(len))
     }
 }
 
-impl<T: Number> ExactSizeIterator for Whole<'_, T> {}
+impl<T: Number, I: ExactSizeIterator<Item = Option<T>>> ExactSizeIterator for Whole<'_, I> {}
 
 /// Parse the numbers of the VCF text value `text` onto `parsed`; `None`
 /// for one that is not a number, or an integer in BCF's reserved band,
@@ -582,24 +562,69 @@ fn parse<T: Number>(text: &[u8], parsed: &mut Vec<Option<T>>) -> Option<()> {
     (!reserved).then_some(())
 }
 
-/// The numbers of `value`; `None` if it holds something else.
-#[inline]
-fn numbers<'x, T: Number>(
-    value: Stored<'x>,
-    parsed: &'x mut Vec<Option<T>>,
-    reserved: &'x Reserved,
-) -> Option<Whole<'x, T>> {
-    let values = match value.0 {
-        StoredRepr::Bcf(value) => Numbers::Bcf(value.numbers().ok()?),
-        StoredRepr::Text(text) => {
-            parsed.clear();
-            if let Some(text) = text {
-                parse(text, parsed)?;
+/// Evaluate `$body` with `$numbers` bound to the numbers of the stored
+/// `$value` as a [`Whole`], returning `None` from the enclosing function
+/// if it holds something else. A macro, so that the stored format is
+/// matched once per value and each format's iterator reaches the writer
+/// as its own type: a loop over a BCF vector's elements and one over
+/// parsed text numbers, not one that asks which per element.
+macro_rules! with_numbers {
+    ($t:ty, $value:expr, $parsed:expr, $refused:expr, |$numbers:ident| $body:expr) => {
+        match $value.0 {
+            StoredRepr::Bcf(stored) => {
+                let $numbers = Whole::new(stored.numbers::<$t>().ok()?, $refused);
+                $body
             }
-            Numbers::Parsed(parsed.iter().copied())
+            StoredRepr::Text(text) => {
+                $parsed.clear();
+                if let Some(text) = text {
+                    parse(text, $parsed)?;
+                }
+                let $numbers = Whole::new($parsed.iter().copied(), $refused);
+                $body
+            }
         }
     };
-    Some(Whole::new(values, reserved))
+}
+
+/// [`with_numbers`] for a FORMAT column: `$samples` is bound to a closure
+/// that yields every sample's numbers. A VCF text column's are parsed
+/// here onto `$values`, each sample's ending where `$ends` says.
+macro_rules! with_column_numbers {
+    ($t:ty, $format:expr, $column:expr, $n:expr, $values:expr, $ends:expr, $refused:expr,
+     |$samples:ident| $body:expr) => {
+        match $column.values {
+            ColumnValues::Bcf(stored) => {
+                // The column's type is checked once; each sample is read as its own vector.
+                stored.numbers::<$t>().ok()?;
+                let $samples =
+                    || stored.samples().map(|s| Whole::new(BcfVec::<$t>::new(s), $refused));
+                $body
+            }
+            ColumnValues::Text(_) => {
+                $values.clear();
+                $ends.clear();
+                for sample in 0..$n {
+                    let StoredRepr::Text(text) = $format.cell($column, sample)?.0 else {
+                        return None;
+                    };
+                    parse(text.unwrap_or_default(), $values)?;
+                    $ends.push($values.len());
+                }
+                let (values, ends) = (&*$values, &*$ends);
+                let $samples = || {
+                    (0..$n).map(|sample: usize| {
+                        let start =
+                            sample.checked_sub(1).and_then(|s| ends.get(s)).copied().unwrap_or(0);
+                        let end = ends.get(sample).copied().unwrap_or(start);
+                        let sample = values.get(start..end).unwrap_or_default();
+                        Whole::new(sample.iter().copied(), $refused)
+                    })
+                };
+                $body
+            }
+        }
+    };
 }
 
 /// The string of `value` as a copy keeps it: empty for `.` or none.
@@ -633,14 +658,25 @@ fn genotype(value: Stored<'_>) -> Option<GtAlleles<'_>> {
 /// Whether re-encoding reads the INFO `value` as `shape` before it drops
 /// the field.
 fn readable(value: Stored<'_>, shape: Shape, parsed: &mut Parsed<'_>) -> bool {
-    let reserved = Reserved::default();
-    match shape {
-        Shape::Flag => true,
-        Shape::Int => numbers(value, parsed.ints, &reserved).is_some(),
-        Shape::Float => numbers(value, parsed.floats, &reserved).is_some(),
-        Shape::Str => string(value).is_some(),
-        Shape::Gt => false,
-    }
+    let refused = Refused::default();
+    // A number vector as a copy writes it is never empty: reading it is the check.
+    let mut read = || {
+        match shape {
+            Shape::Flag => {}
+            Shape::Int => {
+                with_numbers!(i32, value, parsed.ints, &refused, |v| debug_assert!(v.len() > 0));
+            }
+            Shape::Float => {
+                with_numbers!(f32, value, parsed.floats, &refused, |v| debug_assert!(v.len() > 0));
+            }
+            Shape::Str => {
+                string(value)?;
+            }
+            Shape::Gt => return None,
+        }
+        Some(())
+    };
+    read().is_some()
 }
 
 // ── Writing VCF text ───────────────────────────────────────────────────
@@ -649,7 +685,7 @@ fn readable(value: Stored<'_>, shape: Shape, parsed: &mut Parsed<'_>) -> bool {
 fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<'_>) -> Option<()> {
     let site = walk.site()?;
     let reference = site.reference();
-    let reserved = Reserved::default();
+    let refused = Refused::default();
     let n_samples = walk.plan.n_samples;
     let buf = &mut *vcf.buf;
     buf.clear();
@@ -689,7 +725,7 @@ fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<
                 buf.extend_from_slice(name.as_bytes());
                 if *shape != Shape::Flag {
                     buf.push(b'=');
-                    text_value_of(buf, value, *shape, b';', parsed, &reserved)?;
+                    text_value_of(buf, value, *shape, b';', parsed, &refused)?;
                 }
             }
         }
@@ -720,7 +756,7 @@ fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<
                     buf.push(b':');
                 }
                 let value = format.cell(column, sample)?;
-                text_value_of(buf, value, column.shape, b':', parsed, &reserved)?;
+                text_value_of(buf, value, column.shape, b':', parsed, &refused)?;
             }
             if format.columns.is_empty() {
                 buf.push(b'.');
@@ -731,7 +767,7 @@ fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<
     vcf.tid = site.contig.tid();
     vcf.pos_0based = u32::try_from(site.pos).ok()?;
     vcf.rlen = u32::try_from(reference.len()).ok()?;
-    (!reserved.get()).then_some(())
+    (!refused.get()).then_some(())
 }
 
 /// One INFO field's value, or one sample's of a FORMAT field, as VCF text;
@@ -743,11 +779,13 @@ fn text_value_of(
     shape: Shape,
     sep: u8,
     parsed: &mut Parsed<'_>,
-    reserved: &Reserved,
+    refused: &Refused,
 ) -> Option<()> {
     match shape {
-        Shape::Int => push_ints(buf, numbers(value, parsed.ints, reserved)?),
-        Shape::Float => text_floats(buf, numbers(value, parsed.floats, reserved)?).ok()?,
+        Shape::Int => with_numbers!(i32, value, parsed.ints, refused, |v| push_ints(buf, v)),
+        Shape::Float => {
+            with_numbers!(f32, value, parsed.floats, refused, |v| text_floats(buf, v).ok()?);
+        }
         Shape::Str => text_str(buf, string(value)?.as_bytes(), Escape::Structure(sep)),
         Shape::Gt => text_genotype(buf, genotype(value)?.map(|a| (a.allele, a.phased))),
         Shape::Flag => return None,
@@ -768,7 +806,7 @@ fn binary(
     let site = walk.site()?;
     let rlen = i32::try_from(site.reference().len()).ok()?;
     let n_allele = site.n_allele()?;
-    let reserved = Reserved::default();
+    let refused = Refused::default();
     let n_samples = walk.plan.n_samples;
     let buf = &mut *enc.shared_buf;
     buf.clear();
@@ -794,8 +832,12 @@ fn binary(
                         "" => encode_typed_string(buf, b"."),
                         s => encode_typed_string(buf, s.as_bytes()),
                     },
-                    Shape::Int => bcf_ints(buf, numbers(value, parsed.ints, &reserved)?),
-                    Shape::Float => bcf_floats(buf, numbers(value, parsed.floats, &reserved)?),
+                    Shape::Int => {
+                        with_numbers!(i32, value, parsed.ints, &refused, |v| bcf_ints(buf, v))
+                    }
+                    Shape::Float => {
+                        with_numbers!(f32, value, parsed.floats, &refused, |v| bcf_floats(buf, v));
+                    }
                     Shape::Gt => return None,
                 }
                 n_info = n_info.checked_add(1)?;
@@ -812,7 +854,7 @@ fn binary(
         let buf = &mut *enc.indiv_buf;
         for column in &format.columns {
             encode_typed_int_key(buf, column.out);
-            binary_column(buf, gts, &format, column, n_samples, parsed, &reserved)?;
+            binary_column(buf, gts, &format, column, n_samples, parsed, &refused)?;
             n_fmt = n_fmt.checked_add(1)?;
         }
     }
@@ -823,48 +865,7 @@ fn binary(
     enc.tid = site.contig.tid();
     enc.pos_0based = site.pos;
     enc.rlen = rlen;
-    (!reserved.get()).then_some(())
-}
-
-/// Every sample's numbers of `column`, by sample: a BCF column's as they
-/// are stored, a VCF text column's parsed here onto `values`, each
-/// sample's ending where `ends` says.
-fn column_numbers<'x, T: Number>(
-    format: &Format<'x>,
-    column: &Column<'x>,
-    n_samples: usize,
-    values: &'x mut Vec<Option<T>>,
-    ends: &'x mut Vec<usize>,
-    reserved: &'x Reserved,
-) -> Option<impl Fn(usize) -> Whole<'x, T>> {
-    values.clear();
-    ends.clear();
-    let stored = match column.values {
-        ColumnValues::Bcf(stored) => {
-            stored.numbers::<T>().ok()?;
-            Some(stored)
-        }
-        ColumnValues::Text(_) => {
-            for sample in 0..n_samples {
-                let StoredRepr::Text(text) = format.cell(column, sample)?.0 else { return None };
-                parse(text.unwrap_or_default(), values)?;
-                ends.push(values.len());
-            }
-            None
-        }
-    };
-    let (values, ends): (&'x [Option<T>], &'x [usize]) = (values, ends);
-    Some(move |sample: usize| {
-        let numbers = match stored.and_then(|stored| stored.sample(sample)) {
-            Some(stored) => Numbers::Bcf(BcfVec::new(stored)),
-            None => {
-                let start = sample.checked_sub(1).and_then(|s| ends.get(s)).copied().unwrap_or(0);
-                let end = ends.get(sample).copied().unwrap_or(start);
-                Numbers::Parsed(values.get(start..end).unwrap_or_default().iter().copied())
-            }
-        };
-        Whole::new(numbers, reserved)
-    })
+    (!refused.get()).then_some(())
 }
 
 /// One FORMAT field's descriptor and every sample's values, after its key.
@@ -875,7 +876,7 @@ fn binary_column(
     column: &Column<'_>,
     n_samples: usize,
     parsed: &mut Parsed<'_>,
-    reserved: &Reserved,
+    refused: &Refused,
 ) -> Option<()> {
     let cells = || (0..n_samples).map(|sample| format.cell(column, sample));
     match column.shape {
@@ -891,20 +892,37 @@ fn binary_column(
             }
             bcf_genotypes(buf, gts);
         }
-        Shape::Int => {
-            let sample =
-                column_numbers(format, column, n_samples, parsed.ints, parsed.ends, reserved)?;
-            bcf_int_column(buf, || (0..n_samples).map(&sample));
-        }
-        Shape::Float => {
-            let sample =
-                column_numbers(format, column, n_samples, parsed.floats, parsed.ends, reserved)?;
-            bcf_float_column(buf, || (0..n_samples).map(&sample));
-        }
-        Shape::Str => {
-            let strings: Option<SmallVec<&str, 8>> = cells().map(|cell| string(cell?)).collect();
-            bcf_str_column(buf, strings?.iter().map(|s| s.as_bytes()));
-        }
+        Shape::Int => with_column_numbers!(
+            i32,
+            format,
+            column,
+            n_samples,
+            parsed.ints,
+            parsed.ends,
+            refused,
+            |samples| bcf_int_column(buf, samples)
+        ),
+        Shape::Float => with_column_numbers!(
+            f32,
+            format,
+            column,
+            n_samples,
+            parsed.floats,
+            parsed.ends,
+            refused,
+            |samples| bcf_float_column(buf, samples)
+        ),
+        // Read twice, for the width and for the bytes, with no list between.
+        Shape::Str => bcf_str_column(
+            buf,
+            cells().map(|cell| match cell.and_then(string) {
+                Some(s) => s.as_bytes(),
+                None => {
+                    refused.set(true);
+                    &[]
+                }
+            }),
+        ),
         Shape::Flag => return None,
     }
     Some(())

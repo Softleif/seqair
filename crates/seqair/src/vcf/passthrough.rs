@@ -23,11 +23,10 @@ use super::error::{FieldMapError, KeyKind, VcfError};
 use super::field_set::FieldSet;
 use super::header::{Number, ValueType, VcfHeader};
 use super::reader::locus::span_of;
-use super::reader::raw::Fixed;
 use super::reader::rlen::RlenKeys;
 use super::reader::stored::{Source, StoredBytes, Views};
 use super::reader::{
-    Any, Column, CopySource, DictId, DynValue, FilterStatus, Raw, RecordError, SiteRef, VcfFile,
+    Any, Column, CopySource, DictId, DynValue, FilterStatus, Raw, SiteRef, VcfFile,
 };
 use super::record::Genotype;
 use super::record_encoder::{ContigId, FieldId, FilterId, FormatEncoder, InfoEncoder};
@@ -665,15 +664,12 @@ impl<W: Write> Writer<W, Ready> {
         pending.stage = Stage::Stored;
         // What needs none of the record's fields is checked here; the rest
         // waits for `emit` or the first edit.
-        let located =
-            kept.located().ok_or_else(|| VcfError::from(at.error(file, RecordError::Truncated)))?;
+        let malformed = |e| VcfError::from(at.error(file, e));
+        let located = kept.located().map_err(malformed)?;
         // A BCF record stores its span; a VCF text record's is computed
         // from its fields, and checked with them.
         let telomere = match located.bytes {
-            StoredBytes::Bcf { shared, .. } => {
-                let malformed = |e| VcfError::from(at.error(file, e));
-                let fixed = Fixed::parse(shared)
-                    .ok_or_else(|| malformed(RecordError::SharedTooShort { len: 0 }))?;
+            StoredBytes::Bcf { fixed, .. } => {
                 let (start, _) =
                     span_of(i64::from(fixed.pos), i64::from(fixed.rlen)).map_err(malformed)?;
                 start.pos1().is_none()
