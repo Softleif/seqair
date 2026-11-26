@@ -15,9 +15,11 @@ use crate::vcf::passthrough::FieldMap;
 use crate::vcf::reader::{Fields, Raw, Reader};
 use crate::vcf::{CoordinateIndex, VcfError};
 use rayon_core::ThreadPool;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
@@ -188,17 +190,20 @@ impl<W: Write, R: Copied> CopyAll<W, R> {
     /// the edits `each` made, [`Keep::No`] leaves it out. Then finish the
     /// writer, as [`Writer::finish`].
     ///
-    /// A state serves the records of one batch at a time, in order, and
-    /// other batches before and after: it holds scratch, never what one
-    /// record decides for another (that needs the loop over `copy_record`).
+    /// `init` runs on the calling thread, once per batch in flight (at most
+    /// a few times the threads asked for), and each state is reused for
+    /// the batches after: it sees the records of one batch at a time, in
+    /// order, and holds scratch, never what one record decides for another
+    /// (that needs the loop over `copy_record`).
     ///
     /// # Errors
     /// The first error in record order: reading, what
     /// [`copy_record`](Writer::copy_record) and `emit` fail with, what
     /// `each` returns, writing. The records before it are written and none
     /// after; the writer is dropped unfinished, so the output has no BGZF
-    /// EOF marker and no index. A panic in `init` or `each` reaches the
-    /// caller once the jobs in flight have ended.
+    /// EOF marker and no index. A panic in `each` reaches the caller once
+    /// the jobs in flight have ended, the records before it written; one in
+    /// `init`, the batches before it.
     pub fn run<S, I, E>(self, init: I, each: E) -> Result<(W, Option<CoordinateIndex>), VcfError>
     where
         S: Send,
@@ -276,11 +281,26 @@ impl<S> Worker<S> {
 }
 
 /// A batch back from its job: the worker, whose chunk holds the copies,
-/// the records' buffers for reuse, and where the job stopped.
+/// the records' buffers for reuse, and where the job stopped: at an error,
+/// or at a panic in `each`, raised again on the calling thread once the
+/// copies before it are written.
 struct Done<R, S> {
     worker: Worker<S>,
     batch: Vec<R>,
     result: Result<(), VcfError>,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+/// Cancels the jobs not yet started when the calling thread unwinds (a
+/// panic in `init`, or one raised again from a job).
+struct CancelOnUnwind<'c>(&'c AtomicBool);
+
+impl Drop for CancelOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What every job of a threaded copy shares.
@@ -313,6 +333,7 @@ impl<'c, I, E> Threaded<'c, I, E> {
         I: Fn() -> S,
         E: Fn(&mut S, &R::Decided, &mut RecordEdit<'_>) -> Result<Keep, VcfError> + Sync,
     {
+        let _cancel = CancelOnUnwind(self.cancel);
         let mut in_flight = VecDeque::new();
         let (mut spare_batches, mut spare_workers) = (Vec::new(), Vec::new());
         let mut map: Option<FieldMap> = None;
@@ -344,25 +365,37 @@ impl<'c, I, E> Threaded<'c, I, E> {
                 let (each, cancel) = (self.each, self.cancel);
                 scope.spawn(move |_| {
                     let mut worker = worker;
-                    let result = if cancel.load(Ordering::Relaxed) {
-                        Ok(())
+                    let copied = if cancel.load(Ordering::Relaxed) {
+                        Ok(Ok(()))
                     } else {
-                        worker.copy(batch.get(..n).unwrap_or_default(), &map, each)
+                        let records = batch.get(..n).unwrap_or_default();
+                        catch_unwind(AssertUnwindSafe(|| worker.copy(records, &map, each)))
+                    };
+                    let (result, panic) = match copied {
+                        Ok(result) => (result, None),
+                        Err(panic) => (Ok(()), Some(panic)),
                     };
                     // A failed send: the copy has stopped, nobody wants the batch.
-                    if reply.send(Done { worker, batch, result }).is_err() {}
+                    if reply.send(Done { worker, batch, result, panic }).is_err() {}
                 });
                 in_flight.push_back(receiver);
             }
             let Some(receiver) = in_flight.pop_front() else { break };
             // r[impl vcf_passthrough.copy_all.threads]
-            // A job that sent nothing panicked; the scope raises its panic.
-            let Done { mut worker, batch, result } =
-                self.pool.wait(&receiver).map_err(|_| VcfError::CopyJobLost)?;
-            if let Err(e) = writer.append(&mut worker.job).and(result) {
+            let Ok(Done { mut worker, batch, result, panic }) = self.pool.wait(&receiver) else {
+                // Every job answers, its panics caught; one that did not
+                // panicked outside `catch_unwind`, which the scope raises.
+                resume_unwind(Box::new("a copy_all job ended without its records"));
+            };
+            let appended = writer.append(&mut worker.job);
+            if appended.is_err() || result.is_err() || panic.is_some() {
                 self.cancel.store(true, Ordering::Relaxed);
-                return Err(e);
             }
+            appended?;
+            if let Some(panic) = panic {
+                resume_unwind(panic);
+            }
+            result?;
             spare_batches.push(batch);
             spare_workers.push(worker);
         }
