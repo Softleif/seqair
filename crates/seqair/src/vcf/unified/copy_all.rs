@@ -160,23 +160,25 @@ impl Job {
 impl<W: Write, R: Copied> CopyAll<W, R> {
     // r[impl vcf_passthrough.copy_all.threads]
     /// Copy with up to a few times `n` batches of records in flight on the
-    /// rayon pool the calling thread runs in, else rayon's global pool.
-    /// Without this (or [`threads_in`](Self::threads_in)), the calling
-    /// thread copies.
+    /// rayon pool the calling thread runs in, else rayon's global pool. `n`
+    /// counts up to 255, as a reader's [`threads`](crate::vcf::ReaderBuilder::threads)
+    /// does; more is 255. Without this (or [`threads_in`](Self::threads_in)),
+    /// the calling thread copies.
     pub fn threads(mut self, n: NonZeroUsize) -> Self {
         self.workers = Workers::count(n.get(), None);
         self
     }
 
     // r[impl vcf_passthrough.copy_all.threads]
-    /// [`threads`](Self::threads) on `pool`.
+    /// [`threads`](Self::threads) on `pool` (`n` up to 255 too).
     pub fn threads_in(mut self, n: NonZeroUsize, pool: impl Into<Arc<ThreadPool>>) -> Self {
         self.workers = Workers::count(n.get(), Some(pool.into()));
         self
     }
 
     /// Batches of about `bytes` of records instead of 256 KiB (at least one
-    /// record each): for tests that need many batches.
+    /// record each): for tests that need many batches. Not part of the
+    /// public API: it may change or go in any release.
     #[doc(hidden)]
     pub fn batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;

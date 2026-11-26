@@ -190,8 +190,9 @@ impl<R: Read> Read for Counting<'_, R> {
 }
 
 impl Workers {
-    /// [`Self::Inline`] for `n = 0`, else up to `n` (at most 255) jobs in
-    /// flight on `pool`, or on the current pool for `None`.
+    /// [`Self::Inline`] for `n = 0`, else up to `n` jobs in flight on
+    /// `pool`, or on the current pool for `None`. `n` is capped at 255, as a
+    /// reader's `threads(n)` caps it; the public methods that take it say so.
     pub(crate) fn count(n: usize, pool: Option<Arc<ThreadPool>>) -> Self {
         match std::num::NonZeroUsize::new(n) {
             None => Self::Inline,
