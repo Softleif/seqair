@@ -2990,6 +2990,24 @@ chr1\t50\t.\tG\tT\t.\tPASS\tFA=1,.,3;DP=.\tPS:GT\t7:0|1\t.:1\t9
         }
     }
 
+    // r[verify vcf_passthrough.edit.remove+2]
+    /// A removal reads the site columns too: a VCF line whose QUAL is not a
+    /// number fails `remove_info` with the error `emit` reports.
+    #[test]
+    fn a_removal_reads_the_site_columns() {
+        let text = format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr1\t10\t.\tA\tG\tabc\tPASS\tDP=3\n"
+        );
+        let file = text_file(&text);
+        let map = FieldMap::new(&file, file.header()).unwrap();
+        let raw = &records(&file)[0];
+        let got = copy_with(&map, raw, OutputFormat::Vcf, &[Op::RemoveInfo("DP")], false);
+        let emitted = copy_with(&map, raw, OutputFormat::Vcf, &[], false).written.unwrap_err();
+        assert_eq!(got.ops, [Err(emitted.clone())]);
+        assert_eq!(got.written.unwrap_err(), emitted);
+    }
+
     // r[verify vcf_passthrough.edit.lazy+3]
     /// A stored record whose INFO cannot be read takes an edit, which
     /// reads none of it, and fails `emit`; a removal, which looks for its
