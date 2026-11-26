@@ -77,7 +77,7 @@ pub(super) fn transfer(enc: &mut RecordEncoder<'_, Edit>) -> Result<bool, VcfErr
     let Some(Some(contig)) = plan.contigs.get(located.contig.tid() as usize) else {
         return Ok(false);
     };
-    let walk = Walk { plan, contig, located, seen, cells, format_keys };
+    let walk = Walk { plan, contig, located, seen, cells, format_keys, info: &[] };
     let mut parsed = Parsed { ints, floats, ends };
     match &mut enc.inner {
         EncoderInner::Vcf(vcf) => {
@@ -195,6 +195,7 @@ fn ids(id: &str) -> Option<SmallVec<&str, 1>> {
 
 /// The FILTER column of a record that names `indices`, input ids in
 /// record order.
+#[inline]
 fn filters<'p>(plan: &'p Plan, indices: impl Iterator<Item = u32> + Clone) -> Option<Filters<'p>> {
     let mut failed: SmallVec<&FilterId, 4> = SmallVec::new();
     let (stored, only_pass) = (indices.clone().count(), indices.clone().eq([0]));
@@ -231,6 +232,7 @@ enum ColumnValues<'a> {
 
 /// The FORMAT fields the output keeps, in record order, and where a VCF
 /// text record's samples hold their values.
+#[derive(Default)]
 struct Format<'a> {
     columns: SmallVec<Column<'a>, 8>,
     samples: &'a [u8],
@@ -264,12 +266,14 @@ struct Walk<'a> {
     seen: &'a mut FieldSet,
     cells: &'a mut Vec<Range<u32>>,
     format_keys: &'a mut FormatKeys,
+    /// A BCF record's INFO fields, where `site` stopped reading.
+    info: &'a [u8],
 }
 
 impl<'a> Walk<'a> {
     // r[impl vcf_passthrough.transfer.validation+2]
     /// The site columns.
-    fn site(&self) -> Option<Site<'a>> {
+    fn site(&mut self) -> Option<Site<'a>> {
         let (plan, contig) = (self.plan, self.contig);
         // `copy_record` refused the telomere, and re-encoding refuses what
         // has no 1-based position.
@@ -303,6 +307,7 @@ impl<'a> Walk<'a> {
                 let indices = cur.value()?.numbers::<i32>().ok()?.flatten();
                 // No table holds a negative index.
                 let filters = filters(plan, indices.map(|i| u32::try_from(i).unwrap_or(u32::MAX)))?;
+                self.info = cur.0;
                 Some(Site { contig, pos, qual, ids, alleles, filters })
             }
             StoredBytes::Text { line, cols } => {
@@ -345,17 +350,14 @@ impl<'a> Walk<'a> {
     // r[impl vcf_passthrough.transfer.validation+2]
     /// Call `each` with every INFO field in record order: what the plan
     /// does with it, and its value as stored.
+    #[inline]
     fn info(&mut self, mut each: impl FnMut(&'a Action, Stored<'a>) -> Option<()>) -> Option<()> {
         let (plan, seen) = (self.plan, &mut *self.seen);
         seen.clear();
         match self.located.bytes {
             StoredBytes::Bcf { shared, .. } => {
                 let fixed = Fixed::parse(shared)?;
-                let mut cur = Cur(shared.get(24..)?);
-                // ID, the alleles and FILTER, which `site` read.
-                for _ in 0..usize::from(fixed.n_allele).saturating_add(2) {
-                    cur.value()?;
-                }
+                let mut cur = Cur(self.info);
                 for _ in 0..fixed.n_info {
                     let action = cur.field(&plan.info, seen)?;
                     each(action, Stored(StoredRepr::Bcf(cur.value()?)))?;
@@ -388,13 +390,12 @@ impl<'a> Walk<'a> {
     }
 
     // r[impl vcf_passthrough.transfer.validation+2]
-    /// The FORMAT fields the output keeps; none for a file without samples,
-    /// whose FORMAT data re-encoding does not read.
-    fn format(self) -> Option<Format<'a>> {
+    /// Fill `format` with the FORMAT fields the output keeps; none for a
+    /// file without samples, whose FORMAT data re-encoding does not read.
+    fn format(self, format: &mut Format<'a>) -> Option<()> {
         let Self { plan, located, seen, cells, format_keys, .. } = self;
-        let mut format = Format { columns: SmallVec::new(), samples: &[], cells: &[], n_keys: 0 };
         if plan.n_samples == 0 {
-            return Some(format);
+            return Some(());
         }
         match located.bytes {
             StoredBytes::Bcf { shared, indiv } => {
@@ -420,7 +421,7 @@ impl<'a> Walk<'a> {
                         }
                     }
                 }
-                cur.0.is_empty().then_some(format)
+                cur.0.is_empty().then_some(())
             }
             StoredBytes::Text { line, cols } => {
                 let rest = cols.rest(line);
@@ -430,7 +431,7 @@ impl<'a> Walk<'a> {
                 };
                 // No keys: the samples are not read.
                 if keys.is_empty() || keys == b"." {
-                    return Some(format);
+                    return Some(());
                 }
                 let slots = format_keys.resolve(keys, plan, located.file, seen)?;
                 for (key, slot) in slots.iter().enumerate() {
@@ -441,7 +442,8 @@ impl<'a> Walk<'a> {
                     }
                 }
                 scan_cells(cells, samples, plan.n_samples, slots.len()).ok()?;
-                Some(Format { samples, cells, n_keys: slots.len(), ..format })
+                (format.samples, format.cells, format.n_keys) = (samples, cells, slots.len());
+                Some(())
             }
         }
     }
@@ -698,7 +700,9 @@ fn text(vcf: &mut VcfEncoderFields<'_>, mut walk: Walk<'_>, parsed: &mut Parsed<
     }
 
     if n_samples > 0 {
-        let format = walk.format()?;
+        // Filled in place: it is some hundred bytes a record would move.
+        let mut format = Format::default();
+        walk.format(&mut format)?;
         buf.push(b'\t');
         for (i, column) in format.columns.iter().enumerate() {
             if i > 0 {
@@ -802,7 +806,9 @@ fn binary(
 
     let mut n_fmt = 0u8;
     if n_samples > 0 {
-        let format = walk.format()?;
+        // Filled in place: it is some hundred bytes a record would move.
+        let mut format = Format::default();
+        walk.format(&mut format)?;
         let buf = &mut *enc.indiv_buf;
         for column in &format.columns {
             encode_typed_int_key(buf, column.out);
