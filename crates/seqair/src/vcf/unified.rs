@@ -14,8 +14,7 @@ use super::record_encoder::{
 };
 use super::writer::{needs_percent, percent_encode_into, push_percent, write_float_g};
 use super::{IndexKind, OutputFormat};
-use crate::bam::bgzf::Workers;
-use crate::bam::bgzf_writer::BgzfSink;
+use crate::bam::bgzf_writer::{BgzfSink, Compressors};
 use crate::io::IndexBuilder;
 use crate::io::{BgzfWriter, CompressionLevel};
 use seqair_types::{Pos1, SmallVec, SmolStr};
@@ -420,16 +419,10 @@ impl RlenState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Compression {
     level: CompressionLevel,
-    workers: Workers,
-}
-
-impl Default for Compression {
-    fn default() -> Self {
-        Self { level: CompressionLevel::default(), workers: Workers::Inline }
-    }
+    workers: Compressors,
 }
 
 // r[impl vcf_writer.buffered_output]
@@ -656,39 +649,43 @@ impl<W: Write> Writer<W> {
         self
     }
 
-    // r[impl record_encoder.compression_threads+2]
-    /// Compress BGZF blocks (`VcfGz`, `Bcf`) with up to a few times
-    /// `threads` blocks in flight on the rayon pool the writing thread runs
-    /// in, else rayon's global pool: threads shared with the program's other
-    /// rayon work, whose jobs a block waits behind. Defaults to `0`: compress
-    /// on the calling thread. Plain VCF is not compressed and ignores this.
+    // r[impl record_encoder.compression_threads+3]
+    /// Compress BGZF blocks (`VcfGz`, `Bcf`) on `threads` threads of the
+    /// writer's own (a rayon pool it starts in
+    /// [`write_header`](Self::write_header), which reports a failure to start
+    /// it). Defaults to `0`: compress on the calling thread. Plain VCF is
+    /// not compressed and ignores this.
     ///
     /// The calling thread keeps encoding records and writes the compressed
     /// blocks in order, so the output — and the coordinate index — is
     /// byte-identical to the single-threaded writer's.
     #[must_use]
     pub fn compression_threads(mut self, threads: usize) -> Self {
-        self.compression.workers = Workers::count(threads, None);
+        self.compression.workers = Compressors::threads(threads);
         self
     }
 
-    // r[impl record_encoder.compression_threads+2]
-    /// [`compression_threads`](Self::compression_threads) on `pool`, so a
-    /// program that keeps its own rayon pool compresses on its threads.
+    // r[impl record_encoder.compression_threads+3]
+    /// Compress with up to a few times `threads` blocks in flight on `pool`,
+    /// a rayon pool shared with other work, instead of threads of the
+    /// writer's own. Blocks then wait behind the pool's other jobs, and a job
+    /// that blocks until this writer has written (a producer on a bounded
+    /// channel to the writing thread) can stop it for good: share a pool only
+    /// with work that does not wait for the writer.
     #[must_use]
     pub fn compression_threads_in(
         mut self,
         threads: usize,
         pool: impl Into<std::sync::Arc<rayon_core::ThreadPool>>,
     ) -> Self {
-        self.compression.workers = Workers::count(threads, Some(pool.into()));
+        self.compression.workers = Compressors::threads_in(threads, pool.into());
         self
     }
 
     /// Rebuild the BGZF sink, still unwritten, with the configured settings.
     fn apply_compression(self) -> Result<Self, VcfError> {
         let Compression { level, workers } = &self.compression;
-        if *level == CompressionLevel::default() && matches!(workers, Workers::Inline) {
+        if *level == CompressionLevel::default() && matches!(workers, Compressors::Inline) {
             return Ok(self);
         }
         let (level, workers) = (*level, workers.clone());

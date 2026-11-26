@@ -10,7 +10,7 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 fn all<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
 fn owned<T: Send + Unpin + UnwindSafe>() {}
 
-// r[verify bgzf.writer.parallel+2]
+// r[verify bgzf.writer.parallel+3]
 #[test]
 fn writers_keep_their_auto_traits() {
     owned::<Writer<Vec<u8>>>();

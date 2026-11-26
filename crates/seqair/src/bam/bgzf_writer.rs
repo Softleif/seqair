@@ -19,13 +19,15 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use super::bgzf::{BgzfError, Pool, VirtualOffset, Workers};
+use super::bgzf::{BgzfError, Pool, SharedPool, VirtualOffset};
 use crate::io::IndexBuilder;
+use rayon_core::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use tracing::warn;
 
 // r[impl bgzf.writer.compression_level]
@@ -386,7 +388,7 @@ fn compress_on_pool_thread(
     })
 }
 
-// r[impl bgzf.writer.parallel+2]
+// r[impl bgzf.writer.parallel+3]
 // r[impl bgzf.writer.parallel.identical_output]
 /// BGZF writer that compresses blocks as jobs on a rayon pool and writes
 /// them to the inner stream in order, from the calling thread.
@@ -551,7 +553,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
             let wait = if all { outstanding > 0 } else { outstanding >= self.max_in_flight };
             let rx = self.done.get_mut().map_err(|_| BgzfError::CompressionWorkerLost)?;
             let done = if wait {
-                // r[impl bgzf.writer.parallel+2]
+                // r[impl bgzf.writer.parallel+3]
                 self.pool.wait(rx).map_err(|_| BgzfError::CompressionWorkerLost)?
             } else {
                 match rx.try_recv() {
@@ -659,26 +661,69 @@ pub(crate) enum BgzfSink<W: Write> {
     Parallel(ParallelBgzfWriter<W>),
 }
 
-impl<W: Write> BgzfSink<W> {
-    /// Serial for [`Workers::Inline`], else on the pool `workers` names.
-    pub(crate) fn new(inner: W, level: CompressionLevel, workers: Workers) -> Self {
-        match workers.pool() {
-            None => Self::Serial(BgzfWriter::with_compression_level(inner, level)),
-            Some((pool, n)) => Self::Parallel(ParallelBgzfWriter::new(inner, level, pool, n)),
-        }
+/// Where a BGZF writer compresses its blocks.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Compressors {
+    /// On the writing thread.
+    #[default]
+    Inline,
+    /// On a rayon pool of this many threads, the writer's own, started with
+    /// its stream: nothing else runs there, so no other job can hold a
+    /// block back, and the writer uses no more threads than this.
+    Own(NonZeroUsize),
+    /// With up to a few times `n` blocks in flight on a caller's pool.
+    Shared(NonZeroUsize, SharedPool),
+}
+
+impl Compressors {
+    /// `n` threads of the writer's own; inline for 0.
+    pub(crate) fn threads(n: usize) -> Self {
+        NonZeroUsize::new(n).map_or(Self::Inline, Self::Own)
     }
 
-    /// The same stream at `level` on `workers`, before anything is written.
+    /// `n` blocks' worth of jobs on `pool`; inline for 0.
+    pub(crate) fn threads_in(n: usize, pool: Arc<ThreadPool>) -> Self {
+        NonZeroUsize::new(n).map_or(Self::Inline, |n| Self::Shared(n, SharedPool(pool)))
+    }
+}
+
+impl<W: Write> BgzfSink<W> {
+    // r[impl bgzf.writer.parallel+3]
+    /// Serial for [`Compressors::Inline`], else on the pool `compressors`
+    /// names, started here for [`Compressors::Own`].
+    pub(crate) fn new(
+        inner: W,
+        level: CompressionLevel,
+        compressors: Compressors,
+    ) -> Result<Self, BgzfError> {
+        let (pool, n) = match compressors {
+            Compressors::Inline => {
+                return Ok(Self::Serial(BgzfWriter::with_compression_level(inner, level)));
+            }
+            Compressors::Own(n) => {
+                let pool = ThreadPoolBuilder::new()
+                    .num_threads(n.get())
+                    .thread_name(|i| format!("seqair-bgzf-{i}"))
+                    .build()
+                    .map_err(|source| BgzfError::CompressionPool { source })?;
+                (Arc::new(pool), n)
+            }
+            Compressors::Shared(n, SharedPool(pool)) => (pool, n),
+        };
+        Ok(Self::Parallel(ParallelBgzfWriter::new(inner, level, Pool::Given(pool), n.get())))
+    }
+
+    /// The same stream at `level` on `compressors`, before anything is written.
     pub(crate) fn with_compression(
         self,
         level: CompressionLevel,
-        workers: Workers,
+        compressors: Compressors,
     ) -> Result<Self, BgzfError> {
         let inner = match self {
             Self::Serial(w) => w.into_unwritten_inner()?,
             Self::Parallel(w) => w.into_unwritten_inner()?,
         };
-        Ok(Self::new(inner, level, workers))
+        Self::new(inner, level, compressors)
     }
 
     #[expect(
@@ -1099,7 +1144,7 @@ mod tests {
         assert_eq!(CompressionLevel::default(), CompressionLevel::Level6);
     }
 
-    // r[verify bgzf.writer.parallel+2]
+    // r[verify bgzf.writer.parallel+3]
     // r[verify bgzf.writer.parallel.identical_output]
     // r[verify bgzf.writer.parallel.index_offsets]
     /// The parallel writer produces the serial writer's bytes, and every index
@@ -1143,7 +1188,7 @@ mod tests {
         assert_eq!(parallel_bytes, serial_bytes, "parallel output is byte-identical");
     }
 
-    // r[verify bgzf.writer.parallel+2]
+    // r[verify bgzf.writer.parallel+3]
     /// Dropping the parallel writer without `finish` still writes every block.
     #[test]
     fn parallel_writer_drop_flushes() {
@@ -1174,7 +1219,7 @@ mod tests {
         }
     }
 
-    // r[verify bgzf.writer.parallel+2]
+    // r[verify bgzf.writer.parallel+3]
     /// A failed block stops the stream for good: later calls fail instead of
     /// waiting for a block that will never be written, and drop returns.
     #[test]

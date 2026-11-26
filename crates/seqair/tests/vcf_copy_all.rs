@@ -260,7 +260,7 @@ fn inputs(text: &str) -> Vec<VcfFile> {
 
 // r[verify vcf_passthrough.copy_all]
 // r[verify vcf_passthrough.copy_all.threads]
-// r[verify bgzf.writer.parallel+2]
+// r[verify bgzf.writer.parallel+3]
 /// Every record copied by `copy_all` — inline, on the current or the global
 /// pool, or on a given pool of one to four threads, in batches of any size,
 /// with or without a closure that filters or edits, compressing inline or on
@@ -291,9 +291,9 @@ fn copy_all_is_the_copy_record_loop(tc: TestCase) {
     }
 }
 
-// r[verify bgzf.writer.parallel+2]
+// r[verify bgzf.writer.parallel+3]
 // r[verify bgzf.writer.parallel.identical_output]
-// r[verify record_encoder.compression_threads+2]
+// r[verify record_encoder.compression_threads+3]
 /// The `copy_record` loop compressing on the current pool, the global pool
 /// or a given one of one to four threads, with any number of blocks in
 /// flight — and from the only thread of a pool — writes the bytes and the
@@ -318,7 +318,7 @@ fn compressed_output_is_the_same_on_every_pool(tc: TestCase) {
 }
 
 // r[verify vcf_passthrough.copy_all.threads]
-// r[verify bgzf.writer.parallel+2]
+// r[verify bgzf.writer.parallel+3]
 /// `copy_all` called from the only thread of a pool — copying and
 /// compressing on that pool, named or current — and from a job on a pool
 /// of one thread finishes, with the loop's bytes.
