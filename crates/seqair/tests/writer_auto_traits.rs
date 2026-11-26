@@ -1,8 +1,10 @@
-//! The writers keep the auto traits seqair 0.11.0 gave them, whatever
-//! they compress on and whatever record they keep for a copy: a held pool
-//! (`compression_threads_in`) and a stored copy take none away. A
-//! `RecordEdit` borrows the writer's output as a `dyn Write`, so it is
-//! `Unpin` only, as in 0.11.0.
+//! Auto traits the writers and the reader builders must keep. The writers
+//! keep exactly those of seqair 0.11.0, whatever they compress on and
+//! whatever record they keep for a copy. The reader builders that take a
+//! pool are pinned at what they are now: since the pool they hold became
+//! unwind-safe they are `UnwindSafe` and `RefUnwindSafe`, which 0.11.0's
+//! were not, and that addition must stay. A `RecordEdit` borrows the
+//! writer's output as a `dyn Write`, so it is `Unpin` only, as in 0.11.0.
 
 use seqair::bam::{BamWriter, BamWriterBuilder, ToWriter};
 use seqair::vcf::{Ready, RecordEdit, Writer};
@@ -53,4 +55,19 @@ fn writers_keep_the_auto_traits_of_0_11_0() {
     assert_eq!(traits!(RecordEdit<'static>), (false, false, true, false, false));
     assert_eq!(traits!(BamWriterBuilder<'static, ToWriter<Vec<u8>>>), ALL);
     assert_eq!(traits!(BamWriter<Vec<u8>>), ALL);
+}
+
+/// The reader builders that take a pool (`threads_in`) hold it unwind-safe,
+/// so they have all five, two more than in 0.11.0. A `StreamReaderBuilder`
+/// holds its input as a `Read + Send` trait object, so it is `Send` and
+/// `Unpin` only, as in 0.11.0.
+#[test]
+fn reader_builders_have_all_auto_traits_with_a_pool() {
+    use seqair::bam::bgzf::BgzfStreamBuilder;
+    use seqair::reader::AlignmentStreamBuilder;
+    use seqair::vcf::{Raw, ReaderBuilder, StreamReaderBuilder};
+    assert_eq!(traits!(ReaderBuilder<'static, Raw>), ALL);
+    assert_eq!(traits!(BgzfStreamBuilder<std::fs::File>), ALL);
+    assert_eq!(traits!(AlignmentStreamBuilder<std::fs::File>), ALL);
+    assert_eq!(traits!(StreamReaderBuilder<Raw>), (true, false, true, false, false));
 }
