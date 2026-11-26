@@ -256,20 +256,29 @@ pub(super) fn holds(
     kind: KeyKind,
     out: u32,
 ) -> Result<bool, VcfError> {
-    inspect(enc, |mut walk| match kind {
-        KeyKind::Format => {
-            let mut format = Format::default();
-            walk.format(&mut format)?;
-            Some(format.columns.iter().any(|column| column.out == out))
-        }
-        _ => {
-            let mut held = false;
-            walk.info(|field, _| {
-                held |= matches!(field, Field::Kept { out: kept, .. } if kept == out);
-                Some(())
-            })?;
-            Some(held)
-        }
+    if kind == KeyKind::Format {
+        return Ok(stored_format(enc)?.contains(&out));
+    }
+    inspect(enc, |mut walk| {
+        let mut held = false;
+        walk.info(|field, _| {
+            held |= matches!(field, Field::Kept { out: kept, .. } if kept == out);
+            Some(())
+        })?;
+        Some(held)
+    })
+}
+
+/// The output ids of the stored record's FORMAT fields the output keeps,
+/// in record order.
+///
+/// # Errors
+/// What the record's site columns and FORMAT fields cannot be read for.
+fn stored_format(enc: &mut RecordEncoder<'_, Edit>) -> Result<SmallVec<u32, 8>, VcfError> {
+    inspect(enc, |walk| {
+        let mut format = Format::default();
+        walk.format(&mut format)?;
+        Some(format.columns.iter().map(|column| column.out).collect())
     })
 }
 
@@ -324,11 +333,7 @@ pub(super) fn format_room(enc: &mut RecordEncoder<'_, Edit>, id: &FieldId) -> Re
     if encoded.saturating_add(stored_at_most) < usize::from(MAX_FORMAT_FIELDS) {
         return Ok(());
     }
-    let stored = inspect(enc, |walk| {
-        let mut format = Format::default();
-        walk.format(&mut format)?;
-        Some(format.columns.iter().map(|column| column.out).collect::<SmallVec<u32, 8>>())
-    })?;
+    let stored = stored_format(enc)?;
     let removed = &enc.record.pending.removed_format;
     let (mut count, mut present) = (encoded, present);
     for out in stored.into_iter().filter(|&out| !removed.contains(out)) {
