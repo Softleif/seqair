@@ -2524,6 +2524,9 @@ impl RecordEncoder<'_, Edit> {
     /// Remove INFO field `key` from the record, keeping the others in order;
     /// whether it was there.
     ///
+    /// Only the stored record's INFO keys are read for the answer: `true`
+    /// says nothing of its values, which [`emit`](Self::emit) may refuse.
+    ///
     /// # Errors
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
     /// stored record's INFO keys fail to be read with.
@@ -2543,6 +2546,9 @@ impl RecordEncoder<'_, Edit> {
     // r[impl vcf_passthrough.edit.remove+2]
     /// Remove FORMAT field `key` from the record, for every sample, keeping
     /// the others in order; whether it was there.
+    ///
+    /// Only the stored record's FORMAT keys are read for the answer: `true`
+    /// says nothing of its values, which [`emit`](Self::emit) may refuse.
     ///
     /// # Errors
     /// [`VcfError::ForeignKey`] for a key of another header, and what the
