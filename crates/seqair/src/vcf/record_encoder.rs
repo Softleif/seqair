@@ -442,12 +442,14 @@ pub trait InfoEncoder {
 // ── FormatEncoder trait ────────────────────────────────────────────────
 
 // r[impl record_encoder.format_methods+3]
-/// Object-safe trait for encoding FORMAT fields. Every method fails with
+/// Object-safe trait for encoding FORMAT fields. Every method takes one entry
+/// per sample of the header ([`n_samples`](Self::n_samples)) and fails with
+/// [`VcfError::SampleCountMismatch`] for any other count, first; then with
 /// [`VcfError::ForeignKey`] for a key of another header and, for arrays, with
 /// [`VcfError::CountMismatch`] for a sample whose count its `Number` does not
 /// allow, before writing anything.
 pub trait FormatEncoder {
-    /// Encode a GT FORMAT field for all samples. Slice length MUST equal sample count.
+    /// Encode a GT FORMAT field for all samples, one genotype per sample.
     fn format_gt(&mut self, id: &FieldId, gts: &[Genotype]) -> Result<(), VcfError>;
     /// Encode a scalar integer FORMAT field for all samples.
     fn format_int(&mut self, id: &FieldId, values: &[i32]) -> Result<(), VcfError>;
@@ -461,14 +463,14 @@ pub trait FormatEncoder {
     /// (`None`): `.` in VCF text, the float missing value in BCF.
     fn format_float_opt(&mut self, id: &FieldId, values: &[Option<f32>]) -> Result<(), VcfError>;
     /// Encode a multi-valued integer FORMAT field. `per_sample` holds one slice
-    /// per sample (its length MUST equal the sample count); each inner slice is
+    /// per sample; each inner slice is
     /// that sample's values. For BCF a single integer type is chosen across all
     /// samples' values (smallest that fits), the stored width is the longest
     /// inner slice, and shorter samples are padded with the integer
     /// end-of-vector sentinel for that type.
     fn format_ints(&mut self, id: &FieldId, per_sample: &[&[i32]]) -> Result<(), VcfError>;
     /// Encode a multi-valued float FORMAT field. `per_sample` holds one slice
-    /// per sample (its length MUST equal the sample count); each inner slice is
+    /// per sample; each inner slice is
     /// that sample's values. For BCF the stored width is the longest inner
     /// slice, shorter samples padded with the float end-of-vector sentinel.
     fn format_floats(&mut self, id: &FieldId, per_sample: &[&[f32]]) -> Result<(), VcfError>;
@@ -487,8 +489,8 @@ pub trait FormatEncoder {
         id: &FieldId,
         per_sample: &[&[Option<i32>]],
     ) -> Result<(), VcfError>;
-    /// Encode a string FORMAT field — one string per sample (its length MUST
-    /// equal the sample count). For BCF the stored width is the longest string,
+    /// Encode a string FORMAT field, one string per sample. For BCF the
+    /// stored width is the longest string,
     /// shorter samples NUL-padded.
     fn format_string(&mut self, id: &FieldId, values: &[&str]) -> Result<(), VcfError>;
     fn n_allele(&self) -> usize;
@@ -640,7 +642,8 @@ impl FormatKey<OptArr<i32>> {
     /// markers, one inner slice per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `per_sample.len() != n_samples`,
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `per_sample.len() != n_samples`,
     /// and [`crate::vcf::VcfEncodeError::ReservedIntValue`] for a reserved concrete element.
     pub fn encode(
         &self,
@@ -657,7 +660,8 @@ impl FormatKey<OptArr<f32>> {
     /// markers, one inner slice per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `per_sample.len() != n_samples`,
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `per_sample.len() != n_samples`,
     /// and [`crate::vcf::VcfEncodeError::ReservedFloatValue`] for a reserved concrete element.
     pub fn encode(
         &self,
@@ -679,7 +683,8 @@ impl FormatKey<Gt> {
     /// samples may differ in ploidy (`r[record_encoder.mixed_ploidy]`).
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `gts.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `gts.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),
@@ -693,7 +698,8 @@ impl FormatKey<Scalar<i32>> {
     /// Encode a scalar integer FORMAT field. `values` must have exactly one entry per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `values.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `values.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),
@@ -708,7 +714,8 @@ impl FormatKey<Scalar<i32>> {
     /// integer width in BCF. `values` must have exactly one entry per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `values.len() != n_samples`,
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `values.len() != n_samples`,
     /// and [`crate::vcf::VcfEncodeError::ReservedIntValue`] for a concrete value
     /// BCF reserves.
     pub fn encode_opt(
@@ -724,7 +731,8 @@ impl FormatKey<Scalar<f32>> {
     /// Encode a scalar float FORMAT field. `values` must have exactly one entry per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `values.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `values.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),
@@ -739,7 +747,8 @@ impl FormatKey<Scalar<f32>> {
     /// must have exactly one entry per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `values.len() != n_samples`,
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `values.len() != n_samples`,
     /// and [`crate::vcf::VcfEncodeError::ReservedFloatValue`] for a concrete
     /// value BCF reserves.
     pub fn encode_opt(
@@ -756,7 +765,8 @@ impl FormatKey<Arr<i32>> {
     /// one slice per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `per_sample.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `per_sample.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),
@@ -771,7 +781,8 @@ impl FormatKey<Arr<f32>> {
     /// one slice per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `per_sample.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `per_sample.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),
@@ -789,7 +800,8 @@ impl FormatKey<Arr<i32>> {
     /// `&[&[i32]]`.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if the header declares anything
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if the
+    /// header declares anything
     /// other than exactly one sample.
     pub fn encode_single_sample(
         &self,
@@ -806,7 +818,8 @@ impl FormatKey<Arr<f32>> {
     /// `&[&[f32]]`.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if the header declares anything
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if the
+    /// header declares anything
     /// other than exactly one sample.
     pub fn encode_single_sample(
         &self,
@@ -822,7 +835,8 @@ impl FormatKey<OptArr<f32>> {
     /// per-element missing markers.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if the header declares anything
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if the
+    /// header declares anything
     /// other than exactly one sample, and [`crate::vcf::VcfEncodeError::ReservedFloatValue`]
     /// if a concrete element is a reserved BCF float pattern. `None` elements are the
     /// missing marker by construction and are always accepted.
@@ -839,7 +853,8 @@ impl FormatKey<Str> {
     /// Encode a string FORMAT field. `values` must have exactly one string per sample.
     ///
     /// # Errors
-    /// Returns [`VcfError::SampleCountMismatch`] if `values.len() != n_samples`.
+    /// Returns [`VcfError::SampleCountMismatch`], checked by the [`FormatEncoder`] method, if
+    /// `values.len() != n_samples`.
     pub fn encode(
         &self,
         enc: &mut (impl FormatEncoder + ?Sized),

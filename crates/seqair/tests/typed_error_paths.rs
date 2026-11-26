@@ -641,7 +641,7 @@ fn writing_a_record_the_store_does_not_hold_names_the_index() {
     assert_eq!(reported, idx, "the error must name the index it was given");
 }
 
-// r[verify bam_writer.error_poisoning]
+// r[verify bam_writer.error_poisoning+2]
 /// A real I/O failure poisons the writer: the first error carries the BGZF
 /// write failure, and every later write returns `Poisoned` without reaching
 /// the sink at all.
@@ -740,7 +740,7 @@ impl WriteFailure {
     }
 }
 
-// r[verify bam_writer.error_poisoning]
+// r[verify bam_writer.error_poisoning+2]
 /// Whichever way the first write fails, and however many records preceded it,
 /// every subsequent write returns `Poisoned` — never the original error again,
 /// and never a success.
