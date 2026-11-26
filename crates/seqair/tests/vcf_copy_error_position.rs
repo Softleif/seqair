@@ -30,7 +30,11 @@ mod pinned;
 use copy_all::{many_records, n};
 use hegel::prelude::*;
 use seqair::io::BgzfWriter;
-use seqair::vcf::{Keep, Locus, OutputFormat, Raw, VcfError, VcfFile, Writer};
+use seqair::vcf::record_encoder::FormatFieldDef;
+use seqair::vcf::{
+    Arr, Genotype, Keep, Locus, Number, OptArr, OutputFormat, Raw, Scalar, Str, VcfError, VcfFile,
+    Writer,
+};
 use std::io::{Read as _, Write};
 
 const FORMATS: [OutputFormat; 3] = [OutputFormat::Vcf, OutputFormat::VcfGz, OutputFormat::Bcf];
@@ -261,33 +265,59 @@ fn a_failed_write_names_no_record() {
 }
 
 // r[verify vcf_passthrough.error_position]
+// r[verify record_encoder.format_methods+3]
 /// A FORMAT edit with a value too many or too few, in the loop over
 /// `copy_record`, fails with `SampleCountMismatch` naming the record it was
-/// made on, whichever FORMAT handle made it.
-#[hegel::test(test_cases = pinned::cases(40))]
+/// made on, whichever FORMAT handle made it: scalars and their `_opt`
+/// forms, GT, arrays, arrays with missing elements, strings, and a single
+/// sample's values on a record of several.
+#[hegel::test(test_cases = pinned::cases(60))]
 fn a_sample_count_mismatch_names_its_record(tc: TestCase) {
-    let n_samples = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let handle = tc.draw(gs::integers::<u8>().max_value(12));
+    // A single sample's values are wrong only where there are several.
+    let fewest = if handle >= 10 { 2 } else { 1 };
+    let n_samples = tc.draw(gs::integers::<usize>().min_value(fewest).max_value(3));
     let records = tc.draw(gs::integers::<usize>().min_value(1).max_value(50));
     let text = many_records(records, n_samples, tc.draw(gs::integers::<u64>()));
     let k = tc.draw(gs::integers::<usize>().max_value(records - 1));
     let wrong = if tc.draw(gs::booleans()) { n_samples + 1 } else { n_samples - 1 };
-    let handle = tc.draw(gs::integers::<u8>().max_value(2));
     let file = VcfFile::from_bytes(text.into_bytes(), None).unwrap();
-    let header = file.header();
+    let mut b = file.header().to_builder().formats();
+    let ff = b.register_format(&FormatFieldDef::<Scalar<f32>>::new("FF", "f")).unwrap();
+    let any = Number::Unknown;
+    let ia = b.register_format(&FormatFieldDef::<Arr<i32>>::with_number("IA", any, "f")).unwrap();
+    let fa = b.register_format(&FormatFieldDef::<Arr<f32>>::with_number("FA", any, "f")).unwrap();
+    let oi =
+        b.register_format(&FormatFieldDef::<OptArr<i32>>::with_number("OI", any, "f")).unwrap();
+    let of =
+        b.register_format(&FormatFieldDef::<OptArr<f32>>::with_number("OF", any, "f")).unwrap();
+    let ss = b.register_format(&FormatFieldDef::<Str>::with_number("SS", any, "f")).unwrap();
+    let header = b.build().unwrap();
     let dp: seqair::vcf::FormatInt = header.format_key("DP").unwrap();
     let gt: seqair::vcf::FormatGt = header.format_key("GT").unwrap();
     for format in FORMATS {
-        let mut writer = Writer::new(Vec::new(), format).write_header(header).unwrap();
+        let mut writer = Writer::new(Vec::new(), format).write_header(&header).unwrap();
         let mut reader = file.reader::<(Locus, Raw)>().open().unwrap();
         let mut i = 0;
         let mut failed = None;
         while let Some((locus, raw)) = reader.next_record().unwrap() {
             let mut edit = writer.copy_record(raw).unwrap();
             if i == k {
+                let e = &mut edit;
                 let result = match handle {
-                    0 => dp.encode(&mut edit, &vec![1; wrong]),
-                    1 => dp.encode_opt(&mut edit, &vec![None; wrong]),
-                    _ => gt.encode(&mut edit, &vec![seqair::vcf::Genotype::haploid(0); wrong]),
+                    0 => dp.encode(e, &vec![1; wrong]),
+                    1 => dp.encode_opt(e, &vec![None; wrong]),
+                    2 => gt.encode(e, &vec![Genotype::haploid(0); wrong]),
+                    3 => ff.encode(e, &vec![0.5; wrong]),
+                    4 => ff.encode_opt(e, &vec![Some(0.5); wrong]),
+                    5 => ia.encode(e, &vec![&[1, 2][..]; wrong]),
+                    6 => fa.encode(e, &vec![&[0.5][..]; wrong]),
+                    7 => oi.encode(e, &vec![&[Some(1), None][..]; wrong]),
+                    8 => of.encode(e, &vec![&[None][..]; wrong]),
+                    9 => ss.encode(e, &vec!["x"; wrong]),
+                    10 => ia.encode_single_sample(e, &[1]),
+                    11 => fa.encode_single_sample(e, &[0.5]),
+                    _ => of.encode_single_sample(e, &[Some(0.5)]),
                 };
                 let error = result.unwrap_err();
                 failed = Some((error, locus.contig().name().clone(), locus.start().to_string()));
