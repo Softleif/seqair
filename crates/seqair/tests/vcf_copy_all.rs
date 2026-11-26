@@ -51,6 +51,31 @@ fn pools() -> &'static [Arc<ThreadPool>] {
     })
 }
 
+/// Fails the test process if it is still alive after `limit`: a deadlock
+/// would otherwise hang the run instead of failing it.
+struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
+
+impl Watchdog {
+    #[allow(clippy::print_stderr, clippy::exit, reason = "the watchdog's whole job")]
+    fn new(limit: std::time::Duration) -> Self {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("still running after {limit:?}: deadlocked");
+                std::process::exit(101);
+            }
+        });
+        Self(Some(done))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // Dropping the sender ends the watch.
+        drop(self.0.take());
+    }
+}
+
 fn n(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
@@ -204,7 +229,13 @@ fn index_bytes(index: Option<seqair::vcf::CoordinateIndex>) -> Result<Vec<u8>, V
 
 /// `n` simple records on two contigs, sorted, some failing q10, from `seed`:
 /// many of them, where `vcf_text` makes few with every kind of field.
-fn many_records(n: usize, n_samples: usize, mut seed: u64) -> String {
+fn many_records(n: usize, n_samples: usize, seed: u64) -> String {
+    many_records_with(n, n_samples, seed, false)
+}
+
+/// [`many_records`], with one record in about forty longer than a 64 KiB
+/// BGZF block where `big`.
+fn many_records_with(n: usize, n_samples: usize, mut seed: u64, big: bool) -> String {
     let mut next = move |m: u64| {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) % m
@@ -233,7 +264,11 @@ fn many_records(n: usize, n_samples: usize, mut seed: u64) -> String {
         }
         pos += 1 + next(400);
         let filter = if next(3) == 0 { "q10" } else { "PASS" };
-        let s1 = "abcdefgh".get(..1 + next(8) as usize).unwrap();
+        let s1 = if big && next(40) == 0 {
+            "x".repeat(70_000 + next(5_000) as usize)
+        } else {
+            "abcdefgh".get(..1 + next(8) as usize).unwrap().to_owned()
+        };
         text.push_str(&format!(
             "{contig}\t{pos}\t.\tA\tC\t{}\t{filter}\tDP={};S1={s1}",
             next(99),
@@ -273,20 +308,34 @@ fn copy_all_is_the_copy_record_loop(tc: TestCase) {
     } else {
         let n = tc.draw(gs::integers::<usize>().max_value(600));
         let n_samples = tc.draw(gs::integers::<usize>().max_value(2));
-        many_records(n, n_samples, tc.draw(gs::integers::<u64>()))
+        let big = tc.draw(gs::booleans());
+        many_records_with(n, n_samples, tc.draw(gs::integers::<u64>()), big)
     };
     let threads = tc.draw(arb_threads());
     let compression = tc.draw(arb_threads());
-    let batch = tc.draw(gs::optional(gs::integers::<usize>().min_value(1).max_value(4096)));
+    // Mostly small, so a case has many batches; now and then the default.
+    let batch = match tc.draw(gs::integers::<u8>().max_value(4)) {
+        0 => None,
+        _ => Some(tc.draw(gs::integers::<usize>().min_value(1).max_value(4096))),
+    };
     let each = tc.draw(gs::sampled_from(vec![Each::All, Each::Pass, Each::Edit]));
+    // Some cases run on a thread of a pool, which `Current` then names.
+    let inside = tc.draw(gs::optional(gs::sampled_from(pools().to_vec())));
     for file in inputs(&text) {
         let keys = Keys::of(file.header());
         let rule =
             |_: &Locus, site: &Site, edit: &mut RecordEdit<'_>| decide(each, &keys, site, edit);
         for format in FORMATS {
             let expected = sequential(&file, format, &Threads::Inline, rule);
-            let got = parallel(&file, format, &compression, &threads, batch, rule);
-            assert_eq!(got, expected, "{format:?} {threads:?} {compression:?} {batch:?} {each:?}");
+            let copy = || parallel(&file, format, &compression, &threads, batch, rule);
+            let got = match &inside {
+                Some(pool) => pool.install(copy),
+                None => copy(),
+            };
+            assert_eq!(
+                got, expected,
+                "{format:?} {threads:?} {compression:?} {batch:?} {each:?} inside={inside:?}"
+            );
         }
     }
 }
@@ -320,10 +369,12 @@ fn compressed_output_is_the_same_on_every_pool(tc: TestCase) {
 // r[verify vcf_passthrough.copy_all.threads]
 // r[verify bgzf.writer.parallel+3]
 /// `copy_all` called from the only thread of a pool — copying and
-/// compressing on that pool, named or current — and from a job on a pool
-/// of one thread finishes, with the loop's bytes.
+/// compressing on that pool, named or current — from a job on a pool of
+/// one thread, and from a thread of another pool finishes, with the loop's
+/// bytes.
 #[test]
 fn copy_all_from_a_pool_thread_does_not_deadlock() {
+    let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
     let file = VcfFile::from_bytes(many_records(2000, 1, 7).into_bytes(), None).unwrap();
     let one = Arc::clone(&pools()[0]);
     let all = |_: &Locus, _: &Site, _: &mut RecordEdit<'_>| Ok(Keep::Yes);
@@ -342,6 +393,10 @@ fn copy_all_from_a_pool_thread_does_not_deadlock() {
             });
             assert_eq!(rx.recv().unwrap(), expected, "{format:?} spawned");
         }
+        // From a thread of pool A, copying and compressing on pool B.
+        let b = Threads::Given(n(3), Arc::clone(&pools()[1]));
+        let got = pools()[2].install(|| parallel(&file, format, &b, &b, Some(512), all));
+        assert_eq!(got, expected, "{format:?} from pool A on pool B");
         // A job of the global pool, copying on the global pool.
         let (got, ()) =
             rayon_core::join(|| parallel(&file, format, &current, &current, Some(512), all), || ());
@@ -410,33 +465,131 @@ fn a_read_error_ends_the_copy_where_the_loop_ends() {
     }
 }
 
+/// What a closure that panics at the `nth` record leaves: the bytes, and
+/// the panic's message.
+fn panicked(copy: impl FnOnce(&mut Vec<u8>)) -> (Vec<u8>, String) {
+    let mut bytes = Vec::new();
+    let caught = catch_unwind(AssertUnwindSafe(|| copy(&mut bytes)));
+    let payload = caught.expect_err("the panic reaches the caller");
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|m| (*m).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    (bytes, message)
+}
+
 // r[verify vcf_passthrough.copy_all.failure]
-/// A panic in `each` reaches the caller of `run`, and does not hang it.
+/// A panic in `each` at one record reaches the caller of `run` without
+/// hanging it, the records before it written as the loop that panics there
+/// writes them.
 #[test]
-fn a_panic_in_each_reaches_the_caller() {
-    let file = VcfFile::from_bytes(many_records(500, 0, 3).into_bytes(), None).unwrap();
-    let calls = AtomicUsize::new(0);
-    let panicking = |_: &Locus, _: &Site, _: &mut RecordEdit<'_>| {
-        assert!(calls.fetch_add(1, Ordering::Relaxed) != 321, "each gave up");
+fn a_panic_in_each_reaches_the_caller_and_leaves_what_the_loop_leaves() {
+    let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
+    let file = VcfFile::from_bytes(many_records(900, 1, 3).into_bytes(), None).unwrap();
+    let loci: Vec<Locus> =
+        file.reader::<Locus>().open().unwrap().records().map(Result::unwrap).collect();
+    let at = loci[611].clone();
+    let panicking = |locus: &Locus, _: &Site, _: &mut RecordEdit<'_>| {
+        assert!(*locus != at, "each gave up");
         Ok(Keep::Yes)
     };
-    for copying in [
-        Threads::Inline,
-        Threads::Current(n(4)),
-        Threads::Given(n(4), Arc::clone(&pools()[0])),
-        Threads::Given(n(4), Arc::clone(&pools()[3])),
-    ] {
-        calls.store(0, Ordering::Relaxed);
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            parallel(&file, OutputFormat::Bcf, &copying, &copying, Some(100), panicking)
-        }));
-        let payload = caught.expect_err("the panic reaches the caller");
-        let message = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-        assert_eq!(message, Some("each gave up"), "{copying:?}");
+    for format in FORMATS {
+        let (expected, message) = panicked(|out| {
+            let mut writer = Writer::new(out, format).write_header(file.header()).unwrap();
+            let mut reader = file.reader::<Record>().open().unwrap();
+            while let Some(((locus, site), raw)) = reader.next_record().unwrap() {
+                let mut edit = writer.copy_record(raw).unwrap();
+                if panicking(locus, site, &mut edit).unwrap() == Keep::Yes {
+                    edit.emit().unwrap();
+                }
+            }
+        });
+        assert_eq!(message, "each gave up");
+        for copying in [
+            Threads::Inline,
+            Threads::Current(n(4)),
+            Threads::Given(n(4), Arc::clone(&pools()[0])),
+            Threads::Given(n(4), Arc::clone(&pools()[3])),
+        ] {
+            let (bytes, message) = panicked(|out| {
+                let writer = Writer::new(out, format).write_header(file.header()).unwrap();
+                let copy =
+                    writer.copy_all(file.reader::<Record>().open().unwrap()).batch_bytes(100);
+                let copy = match &copying {
+                    Threads::Inline => copy,
+                    Threads::Current(n) => copy.threads(*n),
+                    Threads::Given(n, pool) => copy.threads_in(*n, Arc::clone(pool)),
+                };
+                let result =
+                    copy.run(|| (), |(), (locus, site), edit| panicking(locus, site, edit));
+                assert!(result.is_ok());
+            });
+            assert_eq!(message, "each gave up", "{format:?} {copying:?}");
+            assert_eq!(bytes, expected, "{format:?} {copying:?}");
+        }
     }
+}
+
+// r[verify vcf_passthrough.copy_all.failure]
+/// A panic in `init` reaches the caller of `run` without hanging it.
+#[test]
+fn a_panic_in_init_reaches_the_caller() {
+    let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
+    let file = VcfFile::from_bytes(many_records(900, 0, 4).into_bytes(), None).unwrap();
+    for copying in
+        [Threads::Inline, Threads::Current(n(4)), Threads::Given(n(3), Arc::clone(&pools()[1]))]
+    {
+        let inits = AtomicUsize::new(0);
+        let (_, message) = panicked(|out| {
+            let writer = Writer::new(out, OutputFormat::Bcf).write_header(file.header()).unwrap();
+            let copy = writer.copy_all(file.reader::<Raw>().open().unwrap()).batch_bytes(100);
+            let copy = match &copying {
+                Threads::Inline => copy,
+                Threads::Current(n) => copy.threads(*n),
+                Threads::Given(n, pool) => copy.threads_in(*n, Arc::clone(pool)),
+            };
+            // The inline copy makes one state; a threaded one a few.
+            let last = if matches!(copying, Threads::Inline) { 0 } else { 2 };
+            let init = || assert!(inits.fetch_add(1, Ordering::Relaxed) != last, "init gave up");
+            let result = copy.run(init, |(), (), _| Ok(Keep::Yes));
+            assert!(result.is_ok());
+        });
+        assert_eq!(message, "init gave up", "{copying:?}");
+    }
+}
+
+// r[verify bgzf.writer.parallel+3]
+// r[verify record_encoder.compression_threads+3]
+/// `compression_threads(n)` compresses on threads of the writer's own: a
+/// writer outside any pool finishes while every thread of rayon's global
+/// pool is blocked until it has (as producers on a bounded channel to the
+/// writing thread are).
+#[test]
+fn compression_threads_do_not_wait_for_the_global_pool() {
+    let _watchdog = Watchdog::new(std::time::Duration::from_secs(120));
+    let file = VcfFile::from_bytes(many_records(3000, 1, 8).into_bytes(), None).unwrap();
+    let all = |_: &Locus, _: &Site, _: &mut RecordEdit<'_>| Ok(Keep::Yes);
+    let expected = sequential(&file, OutputFormat::Bcf, &Threads::Inline, all);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Arc::new(std::sync::Mutex::new(blocked));
+    let (started, running) = std::sync::mpsc::channel::<()>();
+    let threads = rayon_core::current_num_threads();
+    for _ in 0..threads {
+        let (blocked, started) = (Arc::clone(&blocked), started.clone());
+        rayon_core::spawn(move || {
+            started.send(()).unwrap();
+            // Every global thread waits here until the write is done.
+            let wait = blocked.lock().unwrap();
+            assert!(wait.recv().is_err(), "released by dropping the sender");
+        });
+    }
+    for _ in 0..threads {
+        running.recv().unwrap();
+    }
+    let got = sequential(&file, OutputFormat::Bcf, &Threads::Current(n(2)), all);
+    drop(release);
+    assert_eq!(got, expected);
 }
 
 /// Counts WARN events, from every thread it is the default of.
