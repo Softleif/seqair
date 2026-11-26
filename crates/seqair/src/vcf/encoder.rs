@@ -4,6 +4,7 @@
 use super::bcf_encoding::*;
 use super::error::VcfError;
 use super::field_set::FieldSet;
+use super::unified::Chunk;
 use crate::bam::bgzf_writer::BgzfSink;
 use crate::io::{IndexBuilder, VirtualOffset};
 use std::io::Write;
@@ -260,10 +261,8 @@ impl FieldTracker {
 pub struct BcfRecordEncoder<'a> {
     pub(crate) shared_buf: &'a mut Vec<u8>,
     pub(crate) indiv_buf: &'a mut Vec<u8>,
-    #[allow(dead_code, reason = "read via unified.rs do_emit_bcf through BgzfWrite dyn trait")]
-    pub(crate) bgzf: &'a mut dyn BgzfWrite,
-    #[allow(dead_code, reason = "read via unified.rs do_emit_bcf")]
-    pub(crate) index: Option<&'a mut IndexBuilder>,
+    /// Where the record goes once emitted.
+    pub(crate) out: Out<'a>,
     // Record state
     pub(crate) n_allele: u16,
     pub(crate) n_alt: u16,
@@ -295,6 +294,56 @@ pub(crate) trait BgzfWrite {
     fn flush_if_needed(&mut self, upcoming: usize) -> Result<(), crate::io::BgzfError>;
     #[allow(dead_code, reason = "called through dyn BgzfWrite in unified.rs")]
     fn write_all(&mut self, data: &[u8]) -> Result<(), crate::io::BgzfError>;
+}
+
+/// Where an encoded record goes: a plain VCF sink, a BGZF stream and the
+/// index it co-produces, or the buffer a `copy_all` job writes into.
+pub(crate) enum Out<'a> {
+    Plain(&'a mut dyn Write),
+    Bgzf { bgzf: &'a mut dyn BgzfWrite, index: Option<&'a mut IndexBuilder> },
+    Chunk(&'a mut Chunk),
+}
+
+impl Out<'_> {
+    // r[impl bcf_writer.bgzf_blocks]
+    // r[impl vcf_writer.index_amend_last]
+    /// Write one record, `parts` in order, and index it at `tid:beg-end`.
+    /// Records written to a [`Chunk`] and written again from it with one
+    /// part each come out as they would have here: a BGZF stream cuts its
+    /// blocks by the record's whole length, whatever its parts.
+    pub(crate) fn record(
+        &mut self,
+        parts: &[&[u8]],
+        tid: u32,
+        beg: u64,
+        end: u64,
+    ) -> Result<(), VcfError> {
+        match self {
+            Self::Plain(w) => {
+                for part in parts {
+                    w.write_all(part).map_err(VcfError::Io)?;
+                }
+            }
+            Self::Bgzf { bgzf, index } => {
+                let total = parts.iter().map(|p| p.len()).fold(0usize, usize::saturating_add);
+                bgzf.flush_if_needed(total)?;
+                // A new block may have started: name the previous record's
+                // end by it, as htslib's `vcf_write` does and `bcftools index`
+                // names it reading the file back.
+                if let Some(index) = index {
+                    index.amend_last(bgzf.index_offset());
+                }
+                for part in parts {
+                    bgzf.write_all(part)?;
+                }
+                if let Some(index) = index {
+                    index.push(tid, beg, end, bgzf.index_offset())?;
+                }
+            }
+            Self::Chunk(chunk) => chunk.push(parts, tid, beg, end),
+        }
+        Ok(())
+    }
 }
 
 impl<W: Write> BgzfWrite for BgzfSink<W> {
@@ -343,27 +392,11 @@ impl<'a> BcfRecordEncoder<'a> {
         let l_indiv = u32::try_from(self.indiv_buf.len()).map_err(|_| {
             VcfError::RecordTooLarge { section: "individual", size: self.indiv_buf.len() }
         })?;
-        let total =
-            8usize.saturating_add(self.shared_buf.len()).saturating_add(self.indiv_buf.len());
-
-        self.bgzf.flush_if_needed(total)?;
-        // r[impl vcf_writer.index_amend_last]
-        // A new block may have started: name the previous record's end by it,
-        // as `bcftools index` names it reading the file back.
-        if let Some(ref mut index) = self.index {
-            index.amend_last(self.bgzf.index_offset());
-        }
-        self.bgzf.write_all(&l_shared.to_le_bytes())?;
-        self.bgzf.write_all(&l_indiv.to_le_bytes())?;
-        self.bgzf.write_all(self.shared_buf)?;
-        self.bgzf.write_all(self.indiv_buf)?;
-
-        // Index co-production
-        if let Some(ref mut index) = self.index {
-            let beg = self.pos_0based as u64;
-            let end = beg.saturating_add(self.rlen as u64);
-            index.push(self.tid, beg, end, self.bgzf.index_offset())?;
-        }
+        let beg = self.pos_0based as u64;
+        let end = beg.saturating_add(self.rlen as u64);
+        let parts: [&[u8]; 4] =
+            [&l_shared.to_le_bytes(), &l_indiv.to_le_bytes(), self.shared_buf, self.indiv_buf];
+        self.out.record(&parts, self.tid, beg, end)?;
 
         Ok(())
     }
@@ -544,8 +577,7 @@ mod tests {
         BcfRecordEncoder {
             shared_buf: shared,
             indiv_buf: indiv,
-            bgzf: bgzf_buf,
-            index: None,
+            out: Out::Bgzf { bgzf: bgzf_buf, index: None },
             n_allele: 0,
             n_alt: 0,
             n_info: 0,

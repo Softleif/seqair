@@ -2,7 +2,7 @@
 
 use super::alleles::Alleles;
 use super::bcf_encoding::*;
-use super::encoder::{BcfRecordEncoder, BcfValue, BgzfWrite, ContigHandle, FieldTracker};
+use super::encoder::{BcfRecordEncoder, BcfValue, ContigHandle, FieldTracker, Out};
 use super::error::KeyKind;
 use super::error::{RecordIdProblem, VcfError};
 use super::field_set::FieldSet;
@@ -63,8 +63,11 @@ pub struct Edit;
 /// ```
 pub type RecordEdit<'a> = RecordEncoder<'a, Edit>;
 
+mod copy_all;
 mod fused;
 mod values;
+
+pub(crate) use copy_all::Chunk;
 
 use values::{
     Filters, bcf_float_column, bcf_floats, bcf_genotypes, bcf_ids, bcf_int_column, bcf_ints,
@@ -482,19 +485,36 @@ impl<W: Write> Drop for PlainOutput<W> {
     }
 }
 
-enum WriterInner<W: Write> {
-    Vcf {
-        output: PlainOutput<W>,
-        buf: Vec<u8>,
-        fmt_keys: Vec<SmolStr>,
-        sample_bufs: Vec<Vec<u8>>,
-        n_samples: u32,
-        info_tracker: FieldTracker,
-        fmt_seen: FieldSet,
-    },
-    VcfGz {
+/// Where a writer's records go.
+#[expect(clippy::large_enum_variant, reason = "one per writer, never moved per record")]
+enum Output<W: Write> {
+    Plain(PlainOutput<W>),
+    Bgzf {
         bgzf: BgzfSink<W>,
         index: Option<IndexBuilder>,
+    },
+    /// A `copy_all` job's writer: the records it copies, kept for the
+    /// writer that runs the copy to write in order. `inner` is never written.
+    Chunk {
+        chunk: Chunk,
+        inner: W,
+    },
+}
+
+impl<W: Write> Output<W> {
+    fn out(&mut self) -> Out<'_> {
+        match self {
+            Self::Plain(output) => Out::Plain(output),
+            Self::Bgzf { bgzf, index } => Out::Bgzf { bgzf, index: index.as_mut() },
+            Self::Chunk { chunk, .. } => Out::Chunk(chunk),
+        }
+    }
+}
+
+enum WriterInner<W: Write> {
+    /// VCF text, plain or BGZF-compressed.
+    Vcf {
+        output: Output<W>,
         buf: Vec<u8>,
         fmt_keys: Vec<SmolStr>,
         sample_bufs: Vec<Vec<u8>>,
@@ -503,8 +523,7 @@ enum WriterInner<W: Write> {
         fmt_seen: FieldSet,
     },
     Bcf {
-        bgzf: BgzfSink<W>,
-        index: Option<IndexBuilder>,
+        output: Output<W>,
         shared_buf: Vec<u8>,
         indiv_buf: Vec<u8>,
         n_samples: u32,
@@ -514,67 +533,71 @@ enum WriterInner<W: Write> {
 }
 
 impl<W: Write> WriterInner<W> {
+    fn vcf(output: Output<W>, n_samples: u32) -> Self {
+        Self::Vcf {
+            output,
+            buf: Vec::with_capacity(4096),
+            fmt_keys: Vec::with_capacity(8),
+            sample_bufs: Vec::new(),
+            n_samples,
+            info_tracker: FieldTracker::default(),
+            fmt_seen: FieldSet::default(),
+        }
+    }
+
+    fn bcf(output: Output<W>, n_samples: u32) -> Self {
+        Self::Bcf {
+            output,
+            shared_buf: Vec::with_capacity(4096),
+            indiv_buf: Vec::with_capacity(4096),
+            n_samples,
+            info_tracker: FieldTracker::default(),
+            fmt_tracker: FieldTracker::default(),
+        }
+    }
+
+    fn output(&mut self) -> &mut Output<W> {
+        match self {
+            Self::Vcf { output, .. } | Self::Bcf { output, .. } => output,
+        }
+    }
+
     // r[impl record_encoder.buffer_reuse]
     // r[impl bcf_writer.buffer_reuse]
     /// An encoder over the writer's buffers, holding no record yet:
     /// [`EncoderInner::begin`] starts one.
     fn encoder(&mut self) -> EncoderInner<'_> {
         match self {
-            Self::Bcf {
-                bgzf,
-                index,
-                shared_buf,
-                indiv_buf,
-                n_samples,
-                info_tracker,
-                fmt_tracker,
-            } => EncoderInner::Bcf(BcfRecordEncoder {
-                shared_buf,
-                indiv_buf,
-                bgzf,
-                index: index.as_mut(),
-                n_allele: 0,
-                n_alt: 0,
-                n_info: 0,
-                n_fmt: 0,
-                n_sample: *n_samples,
-                tid: 0,
-                pos_0based: 0,
-                rlen: 0,
-                alleles_start: 0,
-                editing: false,
-                info_tracker,
-                fmt_tracker,
-            }),
+            Self::Bcf { output, shared_buf, indiv_buf, n_samples, info_tracker, fmt_tracker } => {
+                EncoderInner::Bcf(BcfRecordEncoder {
+                    shared_buf,
+                    indiv_buf,
+                    out: output.out(),
+                    n_allele: 0,
+                    n_alt: 0,
+                    n_info: 0,
+                    n_fmt: 0,
+                    n_sample: *n_samples,
+                    tid: 0,
+                    pos_0based: 0,
+                    rlen: 0,
+                    alleles_start: 0,
+                    editing: false,
+                    info_tracker,
+                    fmt_tracker,
+                })
+            }
             Self::Vcf { output, buf, fmt_keys, sample_bufs, n_samples, info_tracker, fmt_seen } => {
                 EncoderInner::Vcf(VcfEncoderFields::new(
                     buf,
                     fmt_keys,
                     sample_bufs,
-                    VcfOutput::Plain(output),
+                    output.out(),
                     *n_samples,
                     info_tracker,
                     fmt_seen,
                 ))
             }
-            Self::VcfGz {
-                bgzf,
-                index,
-                buf,
-                fmt_keys,
-                sample_bufs,
-                n_samples,
-                info_tracker,
-                fmt_seen,
-            } => EncoderInner::Vcf(VcfEncoderFields::new(
-                buf,
-                fmt_keys,
-                sample_bufs,
-                VcfOutput::Bgzf { bgzf, index: index.as_mut() },
-                *n_samples,
-                info_tracker,
-                fmt_seen,
-            )),
         }
     }
 }
@@ -583,35 +606,12 @@ impl<W: Write> WriterInner<W> {
 impl<W: Write> Writer<W> {
     /// Create a writer for the given output format. No header is needed at this point.
     pub fn new(inner: W, format: OutputFormat) -> Self {
+        let bgzf =
+            |inner| Output::Bgzf { bgzf: BgzfSink::Serial(BgzfWriter::new(inner)), index: None };
         let inner = match format {
-            OutputFormat::Vcf => WriterInner::Vcf {
-                output: PlainOutput::new(inner),
-                buf: Vec::with_capacity(4096),
-                fmt_keys: Vec::with_capacity(8),
-                sample_bufs: Vec::new(),
-                n_samples: 0,
-                info_tracker: FieldTracker::default(),
-                fmt_seen: FieldSet::default(),
-            },
-            OutputFormat::VcfGz => WriterInner::VcfGz {
-                bgzf: BgzfSink::Serial(BgzfWriter::new(inner)),
-                index: None,
-                buf: Vec::with_capacity(4096),
-                fmt_keys: Vec::with_capacity(8),
-                sample_bufs: Vec::new(),
-                n_samples: 0,
-                info_tracker: FieldTracker::default(),
-                fmt_seen: FieldSet::default(),
-            },
-            OutputFormat::Bcf => WriterInner::Bcf {
-                bgzf: BgzfSink::Serial(BgzfWriter::new(inner)),
-                index: None,
-                shared_buf: Vec::with_capacity(4096),
-                indiv_buf: Vec::with_capacity(4096),
-                n_samples: 0,
-                info_tracker: FieldTracker::default(),
-                fmt_tracker: FieldTracker::default(),
-            },
+            OutputFormat::Vcf => WriterInner::vcf(Output::Plain(PlainOutput::new(inner)), 0),
+            OutputFormat::VcfGz => WriterInner::vcf(bgzf(inner), 0),
+            OutputFormat::Bcf => WriterInner::bcf(bgzf(inner), 0),
         };
         Writer {
             inner,
@@ -683,22 +683,25 @@ impl<W: Write> Writer<W> {
         if *level == CompressionLevel::default() && matches!(workers, Workers::Inline) {
             return Ok(self);
         }
+        let (level, workers) = (*level, workers.clone());
         let Writer { inner, contig_names, header, compression, index_kind, record, _state } = self;
-        let Compression { level, workers } = compression.clone();
+        let rebuilt = |output| match output {
+            Output::Bgzf { bgzf, index } => {
+                Ok(Output::Bgzf { bgzf: bgzf.with_compression(level, workers.clone())?, index })
+            }
+            other => Ok::<_, VcfError>(other),
+        };
         let inner = match inner {
-            WriterInner::Vcf { .. } => inner,
-            WriterInner::VcfGz {
-                bgzf,
-                index,
+            WriterInner::Vcf {
+                output,
                 buf,
                 fmt_keys,
                 sample_bufs,
                 n_samples,
                 info_tracker,
                 fmt_seen,
-            } => WriterInner::VcfGz {
-                bgzf: bgzf.with_compression(level, workers.clone())?,
-                index,
+            } => WriterInner::Vcf {
+                output: rebuilt(output)?,
                 buf,
                 fmt_keys,
                 sample_bufs,
@@ -707,16 +710,14 @@ impl<W: Write> Writer<W> {
                 fmt_seen,
             },
             WriterInner::Bcf {
-                bgzf,
-                index,
+                output,
                 shared_buf,
                 indiv_buf,
                 n_samples,
                 info_tracker,
                 fmt_tracker,
             } => WriterInner::Bcf {
-                bgzf: bgzf.with_compression(level, workers.clone())?,
-                index,
+                output: rebuilt(output)?,
                 shared_buf,
                 indiv_buf,
                 n_samples,
@@ -743,11 +744,11 @@ impl<W: Write> Writer<W> {
         // Indexed by rid: a parsed header's contig dictionary may have holes.
         let n_refs = header.contig_map().len();
         // Only compressed output is indexed; plain VCF needs no contig names.
-        let contig_names: Vec<SmolStr> = match writer.inner {
-            WriterInner::Vcf { .. } => Vec::new(),
+        let contig_names: Vec<SmolStr> = match writer.inner.output() {
+            Output::Plain(_) | Output::Chunk { .. } => Vec::new(),
             // A hole names no contig and no record can use its rid; the index
             // needs a name per rid, so it gets an empty one.
-            _ => (0..n_refs)
+            Output::Bgzf { .. } => (0..n_refs)
                 .map(|rid| header.contig_map().name(rid).map(SmolStr::from).unwrap_or_default())
                 .collect(),
         };
@@ -766,22 +767,17 @@ impl<W: Write> Writer<W> {
             header.contig_defs().values().filter_map(|contig| contig.length).max()
         };
 
+        let is_bcf = matches!(writer.inner, WriterInner::Bcf { .. });
         match &mut writer.inner {
-            WriterInner::Vcf { output, n_samples, .. } => {
+            WriterInner::Vcf { n_samples, .. } | WriterInner::Bcf { n_samples, .. } => {
+                *n_samples = header_n_samples;
+            }
+        }
+        match writer.inner.output() {
+            Output::Plain(output) => {
                 output.write_all(header_text.as_bytes()).map_err(VcfError::Io)?;
-                *n_samples = header_n_samples;
             }
-            WriterInner::VcfGz { bgzf, index, n_samples, .. } => {
-                bgzf.write_all(header_text.as_bytes())?;
-                *index = Some(match writer.index_kind {
-                    IndexKind::Csi => {
-                        IndexBuilder::csi(n_refs, 14, max_ref_len, bgzf.index_offset())
-                    }
-                    IndexKind::Tbi => IndexBuilder::tbi(n_refs, bgzf.index_offset()),
-                });
-                *n_samples = header_n_samples;
-            }
-            WriterInner::Bcf { bgzf, index, n_samples, .. } => {
+            Output::Bgzf { bgzf, index } if is_bcf => {
                 // r[impl bcf_writer.magic]
                 bgzf.write_all(b"BCF\x02\x02")?;
                 let l_text = header_text.len().checked_add(1).ok_or(VcfError::HeaderTooLarge)?;
@@ -790,8 +786,18 @@ impl<W: Write> Writer<W> {
                 bgzf.write_all(header_text.as_bytes())?;
                 bgzf.write_all(&[0u8])?;
                 *index = Some(IndexBuilder::csi(n_refs, 14, max_ref_len, bgzf.index_offset()));
-                *n_samples = header_n_samples;
             }
+            Output::Bgzf { bgzf, index } => {
+                bgzf.write_all(header_text.as_bytes())?;
+                *index = Some(match writer.index_kind {
+                    IndexKind::Csi => {
+                        IndexBuilder::csi(n_refs, 14, max_ref_len, bgzf.index_offset())
+                    }
+                    IndexKind::Tbi => IndexBuilder::tbi(n_refs, bgzf.index_offset()),
+                });
+            }
+            // A job's writer starts `Ready` (`Writer::detached`).
+            Output::Chunk { .. } => {}
         }
 
         Ok(Writer {
@@ -878,33 +884,15 @@ impl<W: Write> Writer<W, Ready> {
     /// without choosing a serializer or re-supplying contig names.
     pub fn finish(self) -> Result<(W, Option<CoordinateIndex>), VcfError> {
         let contig_names = self.contig_names;
-        let kind = self.index_kind;
-        match self.inner {
-            WriterInner::Vcf { output, .. } => {
-                // r[impl vcf_writer.buffered_output]
-                Ok((output.into_inner()?, None))
-            }
-            WriterInner::VcfGz { mut bgzf, mut index, .. } => {
+        let (output, format, kind) = match self.inner {
+            WriterInner::Vcf { output, .. } => (output, OutputFormat::VcfGz, self.index_kind),
+            WriterInner::Bcf { output, .. } => (output, OutputFormat::Bcf, IndexKind::Csi),
+        };
+        match output {
+            // r[impl vcf_writer.buffered_output]
+            Output::Plain(output) => Ok((output.into_inner()?, None)),
+            Output::Bgzf { mut bgzf, mut index } => {
                 // r[impl vcf_writer.finish+2]
-                // r[impl vcf_writer.index_amend_last]
-                // End the last block first, so the index ends at the next
-                // block's start, as htslib's `sam_idx_save` does.
-                if let Some(ref mut idx) = index {
-                    bgzf.flush_if_needed(usize::MAX)?;
-                    let voff = bgzf.index_offset();
-                    idx.amend_last(voff);
-                    idx.finish(voff)?;
-                }
-                let inner = bgzf.finish(index.as_mut())?;
-                let index = index.map(|builder| CoordinateIndex {
-                    builder,
-                    format: OutputFormat::VcfGz,
-                    kind,
-                    contig_names,
-                });
-                Ok((inner, index))
-            }
-            WriterInner::Bcf { mut bgzf, mut index, .. } => {
                 // r[impl bcf_writer.finish]
                 // r[impl vcf_writer.index_amend_last]
                 // End the last block first, so the index ends at the next
@@ -916,14 +904,11 @@ impl<W: Write> Writer<W, Ready> {
                     idx.finish(voff)?;
                 }
                 let inner = bgzf.finish(index.as_mut())?;
-                let index = index.map(|builder| CoordinateIndex {
-                    builder,
-                    format: OutputFormat::Bcf,
-                    kind: IndexKind::Csi,
-                    contig_names,
-                });
+                let index =
+                    index.map(|builder| CoordinateIndex { builder, format, kind, contig_names });
                 Ok((inner, index))
             }
+            Output::Chunk { inner, .. } => Ok((inner, None)),
         }
     }
 }
@@ -1026,51 +1011,13 @@ impl CoordinateIndex {
     }
 }
 
-// ── VCF text output abstraction ────────────────────────────────────────
-
-enum VcfOutput<'a> {
-    Plain(&'a mut dyn Write),
-    Bgzf { bgzf: &'a mut dyn BgzfWrite, index: Option<&'a mut IndexBuilder> },
-}
-
-impl VcfOutput<'_> {
-    fn write_line(&mut self, buf: &[u8]) -> Result<(), VcfError> {
-        match self {
-            VcfOutput::Plain(w) => w.write_all(buf).map_err(VcfError::Io),
-            VcfOutput::Bgzf { bgzf, index } => {
-                bgzf.flush_if_needed(buf.len())?;
-                // r[impl vcf_writer.index_amend_last]
-                // A new block may have started: name the previous record's
-                // end by it, as htslib's `vcf_write` does.
-                if let Some(idx) = index {
-                    idx.amend_last(bgzf.index_offset());
-                }
-                bgzf.write_all(buf)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn push_index(&mut self, tid: u32, beg: u64, end: u64) -> Result<(), VcfError> {
-        match self {
-            VcfOutput::Plain(_) => Ok(()),
-            VcfOutput::Bgzf { bgzf, index } => {
-                if let Some(idx) = index {
-                    idx.push(tid, beg, end, bgzf.index_offset())?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 // ── VCF text encoder fields ────────────────────────────────────────────
 
 struct VcfEncoderFields<'a> {
     buf: &'a mut Vec<u8>,
     fmt_keys: &'a mut Vec<SmolStr>,
     sample_bufs: &'a mut Vec<Vec<u8>>,
-    output: VcfOutput<'a>,
+    output: Out<'a>,
     n_allele: u16,
     n_alt: u16,
     info_count: u16,
@@ -1095,7 +1042,7 @@ impl<'a> VcfEncoderFields<'a> {
         buf: &'a mut Vec<u8>,
         fmt_keys: &'a mut Vec<SmolStr>,
         sample_bufs: &'a mut Vec<Vec<u8>>,
-        output: VcfOutput<'a>,
+        output: Out<'a>,
         n_samples: u32,
         info_tracker: &'a mut FieldTracker,
         fmt_seen: &'a mut FieldSet,
@@ -2699,8 +2646,7 @@ impl VcfEncoderFields<'_> {
     fn write_line(&mut self) -> Result<(), VcfError> {
         let beg = u64::from(self.pos_0based);
         let end = beg.saturating_add(u64::from(self.rlen));
-        self.output.write_line(self.buf)?;
-        self.output.push_index(self.tid, beg, end)
+        self.output.record(&[self.buf], self.tid, beg, end)
     }
 }
 
