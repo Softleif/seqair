@@ -62,6 +62,13 @@ impl std::fmt::Debug for Raw {
     }
 }
 
+/// A stored BCF record's shared and individual sections and its fixed
+/// fields: a record shorter than its lengths say is cut short.
+fn bcf_frame(record: &[u8]) -> Result<(&[u8], &[u8], Fixed), RecordError> {
+    let (shared, indiv) = bcf_sections(record).ok_or(RecordError::Truncated)?;
+    Ok((shared, indiv, Fixed::parse(shared)?))
+}
+
 /// A BCF record's shared and individual sections, by its `l_shared`.
 pub(crate) fn bcf_sections(record: &[u8]) -> Option<(&[u8], &[u8])> {
     let l_shared = usize::try_from(u32::from_le_bytes(*record.first_chunk::<4>()?)).ok()?;
@@ -157,8 +164,7 @@ impl Kept {
             self.find_cols()?;
             StoredBytes::Text { line: &self.bytes, cols: &self.cols }
         } else {
-            let (shared, indiv) = bcf_sections(&self.bytes).ok_or(RecordError::Truncated)?;
-            let fixed = Fixed::parse(shared)?;
+            let (shared, indiv, fixed) = bcf_frame(&self.bytes)?;
             StoredBytes::Bcf { shared, indiv, fixed }
         };
         Ok(Located { file: &self.file, contig: &self.contig, pos: self.at.pos, bytes })
@@ -232,8 +238,8 @@ impl Raw {
             cols.find(&self.kept.bytes).map_err(|e| at.error(file, e))?;
             Repr::Text(TextRecord { line: &self.kept.bytes, cols: &cols })
         } else {
-            let (shared, indiv) = self.sections()?;
-            let fixed = self.fixed(shared)?;
+            let (shared, indiv, fixed) =
+                bcf_frame(&self.kept.bytes).map_err(|e| at.error(file, e))?;
             let info_start = shared.len();
             Repr::Bcf(BcfRecord { bytes: &self.kept.bytes, shared, indiv, fixed, info_start })
         };
@@ -250,15 +256,6 @@ impl Raw {
         raw.locus()
     }
 
-    fn sections(&self) -> Result<(&[u8], &[u8]), VcfReadError> {
-        bcf_sections(&self.kept.bytes)
-            .ok_or_else(|| self.kept.at.error(&self.kept.file, RecordError::Truncated))
-    }
-
-    fn fixed(&self, shared: &[u8]) -> Result<Fixed, VcfReadError> {
-        Fixed::parse(shared).map_err(|e| self.kept.at.error(&self.kept.file, e))
-    }
-
     /// The record's site columns, decoded here, and views of its INFO and
     /// FORMAT data, indexed on first access.
     pub(crate) fn views(&mut self) -> Result<Views<'_>, VcfReadError> {
@@ -273,9 +270,7 @@ impl Raw {
             self.site.decode_text(bytes, cols, file).map_err(|e| at.error(file, e))?;
             Repr::Text(TextRecord { line: bytes, cols })
         } else {
-            let (shared, indiv) =
-                bcf_sections(bytes).ok_or_else(|| at.error(file, RecordError::Truncated))?;
-            let fixed = Fixed::parse(shared).map_err(|e| at.error(file, e))?;
+            let (shared, indiv, fixed) = bcf_frame(bytes).map_err(|e| at.error(file, e))?;
             let info_start = self
                 .site
                 .decode_bcf(shared, fixed.n_allele, fixed.qual, file)
