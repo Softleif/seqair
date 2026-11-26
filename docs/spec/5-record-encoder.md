@@ -116,7 +116,7 @@ State transitions MUST consume the encoder by value and return the encoder in th
 - `ids(self, ids)` on `Begun` → `Result<Begun, VcfError>`, optional, since the ID column is checked (`r[record_encoder.record_id]`)
 - `filter_pass(self)` / `no_filter(self)` on `Begun` → `Filtered`; `filter_fail(self, filters)` → `Result<Filtered, VcfError>`, since its handles are checked (`r[record_encoder.foreign_keys]`)
 - `begin_samples(self)` on `Filtered` → `WithSamples` (the sample count is the header's)
-- `writer.copy_record(record)` / `copy_record_with(map, record)` → `Result<RecordEncoder<Edit>, VcfError>` (`r[vcf_passthrough.copy+2]`), open for edits; nothing is encoded until the first edit or `emit` (`r[vcf_passthrough.edit.lazy]`)
+- `writer.copy_record(record)` / `copy_record_with(map, record)` → `Result<RecordEncoder<Edit>, VcfError>` (`r[vcf_passthrough.copy+2]`), open for edits; nothing is encoded until the first edit or `emit` (`r[vcf_passthrough.edit.lazy+2]`)
 - `emit(self)` on `Filtered` (no samples), `WithSamples` or `Edit` → consumed (borrow released)
 
 r[record_encoder.typestate_must_use]

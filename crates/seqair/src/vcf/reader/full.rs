@@ -1,4 +1,4 @@
-//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+3]`).
+//! [`FullRecord`]: every part of a record (`r[vcf_fields.full_record+4]`).
 
 use super::error::VcfReadError;
 use super::fields::{Fields, PlanContext, PlanError, Sections};
@@ -9,7 +9,7 @@ use super::samples::Samples;
 use super::site::Site;
 use crate::vcf::header::HeaderId;
 
-// r[impl vcf_fields.full_record+3]
+// r[impl vcf_fields.full_record+4]
 /// Every part of a record, plus its bytes as stored and its header's id,
 /// which [`Writer::copy_record`](crate::vcf::Writer::copy_record) checks.
 #[derive(Clone)]
@@ -68,17 +68,6 @@ impl FullRecord {
         &self,
     ) -> (&std::sync::Arc<super::file::FileShared>, super::error::RecordAt) {
         (self.info.file(), self.info.at())
-    }
-
-    /// The parts a copy re-encodes from.
-    pub(crate) fn views(&self) -> super::stored::Views<'_> {
-        super::stored::Views {
-            contig: self.locus.contig(),
-            start: self.locus.start(),
-            site: self.site.view(),
-            info: self.info.view(),
-            samples: self.samples.view(),
-        }
     }
 }
 

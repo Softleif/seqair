@@ -635,7 +635,7 @@ assert!(index.is_some());
 
 A record that is only passed on need not be decoded: [`Raw`] holds its bytes
 as stored and is copied the same way, and a tuple puts the components a
-decision reads beside it. A BCF record emitted without an edit is then
+decision reads beside it. A record emitted without an edit is then
 written in one walk over its bytes, with the same output as a `FullRecord`'s:
 
 ```rust

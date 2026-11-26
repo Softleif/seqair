@@ -83,7 +83,7 @@ mod phase {
     }
     impl Sealed for super::Filtered {}
     impl Sealed for super::WithSamples {}
-    // r[impl vcf_passthrough.edit.lazy]
+    // r[impl vcf_passthrough.edit.lazy+2]
     impl Sealed for super::Edit {
         #[inline]
         fn before_field(enc: &mut RecordEncoder<'_, Self>) -> Result<(), VcfError> {
@@ -750,14 +750,14 @@ impl<W: Write> Writer<W, Ready> {
         })
     }
 
-    /// How many copies were transferred (`r[vcf_passthrough.transfer]`)
+    /// How many copies were transferred (`r[vcf_passthrough.transfer+2]`)
     /// instead of re-encoded: for tests and measurements of the two paths.
     #[doc(hidden)]
     pub fn transferred_records(&self) -> u64 {
         self.record.pending.transferred
     }
 
-    // r[impl vcf_passthrough.edit.lazy]
+    // r[impl vcf_passthrough.edit.lazy+2]
     /// An edit of a copy that holds no record yet; `header` is the written one.
     pub(crate) fn edit(&mut self, header: HeaderId) -> RecordEdit<'_> {
         let mut inner = self.inner.encoder();
@@ -2382,11 +2382,11 @@ impl RecordEncoder<'_, Edit> {
     }
 
     // r[impl vcf_passthrough.edit.emit]
-    // r[impl vcf_passthrough.transfer]
+    // r[impl vcf_passthrough.transfer+2]
     /// Write the record (see [`RecordEncoder::<WithSamples>::emit`]).
     ///
     /// # Errors
-    /// For a copy of a BCF record that no edit has read yet, also what its
+    /// For a copy that no edit has read yet, also what the record's
     /// fields fail with (see
     /// [`Writer::copy_record_with`](super::Writer::copy_record_with)): a
     /// malformed value is [`VcfError::Read`]. Nothing of a failed record is
