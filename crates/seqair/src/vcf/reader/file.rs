@@ -590,8 +590,9 @@ pub(crate) fn read_bcf_header(
             crate::vcf::VcfHeaderError::TextTooLarge { len: l_text, max: MAX_HEADER_TEXT }.into()
         );
     }
-    let mut text = vec![0u8; l_text];
-    stream.read_exact_into(&mut text)?;
+    // r[impl vcf_reader.limits.growth]
+    let mut text = Vec::new();
+    stream.read_extend(&mut text, l_text)?;
     let text = std::str::from_utf8(&text).map_err(|source| OpenError::HeaderNotUtf8 { source })?;
     let header = VcfHeader::parse(text)?;
     let len = (BCF_MAGIC.len() as u64).saturating_add(4).saturating_add(l_text as u64);

@@ -14,6 +14,7 @@ use super::raw::{BcfRecord, Col, Fixed, RawRecord, Repr, TextCols, TextRecord, p
 use super::region::{Match, Region};
 use super::rlen::{RlenColumns, text_rlen};
 use super::site::{SiteParts, bcf_info_start};
+use crate::bam::bgzf::stream::reserve_toward;
 use crate::bam::bgzf::{BgzfError, BgzfStream, SharedPool, VirtualOffset, Workers};
 use crate::io::text_scan::find_byte;
 use crate::vcf::header::VcfHeader;
@@ -339,10 +340,10 @@ impl Framed {
     }
 
     // r[impl vcf_reader.limits.growth]
-    /// Append the next bytes to `out` until it holds `len`. `out` grows with
-    /// what arrives, not to `len` up front, doubling but never past `len`: a
-    /// record that claims more than the input holds allocates at most twice
-    /// what the input holds, and a whole one no more than its length.
+    /// Append the next bytes to `out` until it holds `len`, growing it as
+    /// they arrive ([`reserve_toward`]): a record that claims more than the
+    /// input holds allocates at most twice what the input holds, and a
+    /// whole one no more than its length.
     fn read_extend(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), BgzfError> {
         while let Some(rest) = len.checked_sub(out.len())
             && rest > 0
@@ -352,11 +353,7 @@ impl Framed {
             if n == 0 {
                 return Err(BgzfError::UnexpectedEof);
             }
-            if out.spare_capacity_mut().len() < n {
-                let need = out.len().saturating_add(n);
-                let want = out.len().saturating_mul(2).clamp(need, len);
-                out.reserve_exact(want.saturating_sub(out.len()));
-            }
+            reserve_toward(out, n, len);
             out.extend_from_slice(available.get(..n).unwrap_or_default());
             self.advance(n);
         }
