@@ -40,11 +40,9 @@ use tracing::warn;
 #[cfg(test)]
 pub(crate) mod oracle;
 
-/// Where an input id's field goes in the output.
-#[derive(Debug, Clone)]
+/// Where an input id's field goes in the output, while the map is built.
 enum Target {
-    /// To this output field. Its `Number` is `.`: copied values are not
-    /// counted (`r[vcf_passthrough.copy.values+2]`).
+    /// To this output field.
     Copy(FieldId),
     /// Nowhere: the input header declares it, the output removed it.
     Removed,
@@ -72,11 +70,7 @@ pub struct FieldMap {
 struct Inner {
     input: VcfFile,
     output: Arc<VcfHeader>,
-    /// By input dictionary id (the header's and, for VCF text, the reserved).
-    info: Vec<Target>,
-    format: Vec<Target>,
-    /// By input dictionary id: the output FILTER, `None` where removed.
-    filters: Vec<Option<FilterId>>,
+    /// What becomes of every input field, FILTER and contig, by its id.
     plan: Plan,
     warned: AtomicBool,
 }
@@ -91,11 +85,12 @@ pub(crate) enum Shape {
     Gt,
 }
 
-/// What the transfer does with one input field.
+/// What a copy does with one input field.
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
-    /// Write it as this output field.
-    Copy { out: u32, name: SmolStr, shape: Shape },
+    /// Write it as this output field. Its `Number` is `.`: copied values
+    /// are not counted (`r[vcf_passthrough.copy.values+2]`).
+    Copy { id: FieldId, shape: Shape },
     /// Leave it out; an INFO value is still read as `shape` reads it, as
     /// every INFO field of a record is.
     Drop { shape: Shape },
@@ -132,13 +127,11 @@ pub(crate) struct Plan {
     pub(crate) span_format: FieldSet,
 }
 
-/// The transfer's action for a field `target` maps, read as `shape`
-/// (`None`: a FORMAT flag, which no header declares and no copy holds).
-fn action(target: &Target, shape: Option<Shape>) -> Action {
+/// What a copy does with a field `target` maps, read as `shape` (`None`:
+/// a FORMAT flag, which no header declares and no copy holds).
+fn action(target: Target, shape: Option<Shape>) -> Action {
     match (target, shape) {
-        (Target::Copy(id), Some(shape)) => {
-            Action::Copy { out: id.dict_idx(), name: id.name.clone(), shape }
-        }
+        (Target::Copy(id), Some(shape)) => Action::Copy { id, shape },
         (Target::Copy(_) | Target::Removed, shape) => {
             Action::Drop { shape: shape.unwrap_or(Shape::Flag) }
         }
@@ -198,7 +191,6 @@ impl FieldMap {
         }
         let table = &input.0.fields;
         let ids = (0..table.base()).filter_map(|i| DictId::new(u32::try_from(i).ok()?));
-        let (mut info, mut format) = (Vec::new(), Vec::new());
         let mut plan = Plan {
             info: Vec::new(),
             format: Vec::new(),
@@ -212,79 +204,55 @@ impl FieldMap {
         let own = if input.0.is_text() { input.0.rlen_keys } else { RlenKeys::default() };
         for id in ids {
             let declared = |kind| table.declared(kind, id).is_some();
-            info.push(match table.info_def(in_header, id) {
+            plan.info.push(match table.info_def(in_header, id) {
                 Some((name, def)) if declared(KeyKind::Info) => {
+                    if (own.end && name == "END") || (own.svlen && name == "SVLEN") {
+                        plan.span_info.insert(id.get());
+                    }
                     let declared = in_header.infos().contains_key(name);
-                    if replaced(KeyKind::Info, name) {
+                    let target = if replaced(KeyKind::Info, name) {
                         Target::Removed
                     } else {
                         target(&output, KeyKind::Info, name, def.typ, def.number, declared)?
-                    }
+                    };
+                    action(target, Some(shape(def.typ)))
                 }
-                _ => Target::ByName,
+                _ => Action::ByName,
             });
-            if let (Some(target), Some((name, def))) = (info.last(), table.info_def(in_header, id))
-            {
-                plan.info.push(action(target, Some(shape(def.typ))));
-                if (own.end && name == "END") || (own.svlen && name == "SVLEN") {
-                    plan.span_info.insert(id.get());
-                }
-            } else {
-                plan.info.push(Action::ByName);
-            }
-            format.push(match table.format_def(in_header, id) {
+            plan.format.push(match table.format_def(in_header, id) {
                 Some((name, def)) if declared(KeyKind::Format) => {
+                    if own.len && name == "LEN" {
+                        plan.span_format.insert(id.get());
+                    }
                     let declared = in_header.formats().contains_key(name);
-                    if replaced(KeyKind::Format, name) {
+                    let target = if replaced(KeyKind::Format, name) {
                         Target::Removed
                     } else {
                         target(&output, KeyKind::Format, name, def.typ, def.number, declared)?
-                    }
+                    };
+                    let shape = match def.typ {
+                        _ if table.is_genotype(id) => Some(Shape::Gt),
+                        ValueType::Flag => None,
+                        typ => Some(shape(typ)),
+                    };
+                    action(target, shape)
                 }
-                _ => Target::ByName,
+                _ => Action::ByName,
             });
-            if let (Some(target), Some((name, def))) =
-                (format.last(), table.format_def(in_header, id))
-            {
-                let shape = match def.typ {
-                    _ if table.is_genotype(id) => Some(Shape::Gt),
-                    ValueType::Flag => None,
-                    typ => Some(shape(typ)),
+        }
+        plan.filters = (0..in_header.string_map().len())
+            .map(|i| {
+                let Some(Some(filter)) = input.0.filters.get(i) else {
+                    return FilterAction::Undeclared;
                 };
-                plan.format.push(action(target, shape));
-                if own.len && name == "LEN" {
-                    plan.span_format.insert(id.get());
+                match output.filter(filter.name()) {
+                    Ok(out) if !replaced(KeyKind::Filter, filter.name()) => FilterAction::To(out),
+                    _ => FilterAction::Removed,
                 }
-            } else {
-                plan.format.push(Action::ByName);
-            }
-        }
-        let mut filters = vec![None; in_header.string_map().len()];
-        for name in in_header.filters().keys() {
-            if let (Ok(input_id), Ok(out)) = (in_header.filter(name), output.filter(name))
-                && !replaced(KeyKind::Filter, name)
-                && let Some(slot) = filters.get_mut(input_id.dict_idx() as usize)
-            {
-                *slot = Some(out);
-            }
-        }
-        plan.filters = (0..filters.len())
-            .map(|i| match (input.0.filters.get(i), filters.get(i)) {
-                (Some(Some(_)), Some(Some(out))) => FilterAction::To(out.clone()),
-                (Some(Some(_)), _) => FilterAction::Removed,
-                _ => FilterAction::Undeclared,
             })
             .collect();
         plan.contigs = contigs;
-        let inner = Inner {
-            input: input.clone(),
-            output,
-            info,
-            format,
-            filters,
-            plan,
-            warned: AtomicBool::new(false),
-        };
+        let inner = Inner { input: input.clone(), output, plan, warned: AtomicBool::new(false) };
         Ok(Self { inner: Arc::new(inner), drop_undeclared: false })
     }
 
@@ -348,11 +316,12 @@ impl FieldMap {
         id: DictId,
         name: &str,
     ) -> Result<Option<Cow<'_, FieldId>>, VcfError> {
-        let table = if kind == KeyKind::Info { &self.inner.info } else { &self.inner.format };
+        let plan = &self.inner.plan;
+        let table = if kind == KeyKind::Info { &plan.info } else { &plan.format };
         match table.get(id.get() as usize) {
-            Some(Target::Copy(out)) => return Ok(Some(Cow::Borrowed(out))),
-            Some(Target::Removed) => return Ok(None),
-            Some(Target::ByName) | None => {}
+            Some(Action::Copy { id, .. }) => return Ok(Some(Cow::Borrowed(id))),
+            Some(Action::Drop { .. }) => return Ok(None),
+            Some(Action::ByName) | None => {}
         }
         // r[impl vcf_passthrough.undeclared+2]
         // Neither header defines it here: the reader read it as a String.
@@ -405,12 +374,18 @@ impl FieldMap {
         // then read the column as written.
         let filters = site.filters();
         let Some(names) = filters.names_with_undeclared() else {
-            out.extend(
-                failed.filter_map(|f| self.inner.filters.get(f.dict_idx() as usize)?.clone()),
-            );
+            out.extend(failed.filter_map(|f| self.filter(f.dict_idx())));
             return Ok(out);
         };
         self.filters_named(names)
+    }
+
+    /// The output filter of the input FILTER `index`, unless it is removed.
+    fn filter(&self, index: u32) -> Option<FilterId> {
+        match self.inner.plan.filters.get(index as usize)? {
+            FilterAction::To(out) => Some(out.clone()),
+            FilterAction::Removed | FilterAction::Undeclared => None,
+        }
     }
 
     // r[impl vcf_passthrough.undeclared+2]
@@ -425,9 +400,7 @@ impl FieldMap {
         for name in names {
             let utf8 = std::str::from_utf8(name).ok();
             let mapped = match utf8.map(|n| (n, self.input().filter(n))) {
-                Some((_, Ok(id))) => {
-                    self.inner.filters.get(id.dict_idx() as usize).cloned().flatten()
-                }
+                Some((_, Ok(id))) => self.filter(id.dict_idx()),
                 Some((n, Err(_))) if let Ok(id) = self.output().filter(n) => Some(id),
                 _ => {
                     let name = utf8.map_or_else(
