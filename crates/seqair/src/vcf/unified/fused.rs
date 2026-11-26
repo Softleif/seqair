@@ -51,7 +51,7 @@ use crate::vcf::reader::bcf_value::{BcfGt, BcfNumber, BcfVec, TypedValue, read_t
 use crate::vcf::reader::entries::scan_cells;
 use crate::vcf::reader::file::FileShared;
 use crate::vcf::reader::locus::span_of;
-use crate::vcf::reader::raw::{Col as TextCol, TextRecord, text_span};
+use crate::vcf::reader::raw::{Col as TextCol, TextCols, TextRecord, text_span};
 use crate::vcf::reader::stored::{Located, StoredBytes};
 use crate::vcf::reader::text_value::{
     TextGt, TextNumber, parse_f32, parse_numbers, text_str as utf8,
@@ -157,28 +157,54 @@ struct Written {
     n_format: u8,
 }
 
-/// How many alleles the stored record has for the encoder's counts: REF
-/// even where a BCF record stores no allele, and an ALT that is only `.`
-/// is none.
+/// How many alleles the stored record has for the encoder's counts, as
+/// the walk writes them.
 pub(crate) fn stored_allele_count(located: &Located<'_>) -> u16 {
-    match located.bytes {
+    let n = match located.bytes {
         StoredBytes::Bcf { shared, fixed, .. } => {
-            let lone_dot = || {
+            written_alleles(usize::from(fixed.n_allele), || {
                 let mut cur = Cur(shared.get(24..)?);
+                // ID, REF, then the one ALT.
                 cur.value()?;
                 cur.value()?;
-                Some(cur.value()?.str().ok()? == ".")
-            };
-            if fixed.n_allele == 2 && lone_dot() == Some(true) { 1 } else { fixed.n_allele.max(1) }
+                cur.value()?.str().ok()
+            })
         }
-        StoredBytes::Text { line, cols } => {
-            let alts = match cols.col(line, TextCol::Alt) {
-                b"." => 0,
-                alt => alt.iter().filter(|&&b| b == b',').count().saturating_add(1),
-            };
-            u16::try_from(alts.saturating_add(1)).unwrap_or(u16::MAX)
-        }
+        StoredBytes::Text { line, cols } => text_alleles(line, cols).map_or(1, |a| a.len()),
+    };
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// How many of a record's `n` stored alleles a copy writes: REF alone
+/// where it stores none (an empty one) or where its one ALT is `.`, as
+/// htslib writes a text ALT of `.`. `lone_alt` reads that ALT, and only
+/// for a record of two.
+#[inline]
+fn written_alleles<'a>(n: usize, lone_alt: impl FnOnce() -> Option<&'a str>) -> usize {
+    match n {
+        0 => 1,
+        2 if lone_alt() == Some(".") => 1,
+        n => n,
     }
+}
+
+/// `alleles` as a copy writes them ([`written_alleles`]).
+#[inline]
+fn write_alleles(alleles: &mut SmallVec<&str, 4>) {
+    let n = written_alleles(alleles.len(), || alleles.get(1).copied());
+    if alleles.is_empty() {
+        alleles.push("");
+    }
+    alleles.truncate(n);
+}
+
+/// A VCF line's REF and ALTs, as a copy writes them.
+fn text_alleles<'a>(line: &'a [u8], cols: &TextCols) -> Option<SmallVec<&'a str, 4>> {
+    let mut alleles: SmallVec<&str, 4> = SmallVec::new();
+    alleles.push(utf8(cols.col(line, TextCol::Ref)).ok()?);
+    alleles.extend(utf8(cols.col(line, TextCol::Alt)).ok()?.split(','));
+    write_alleles(&mut alleles);
+    Some(alleles)
 }
 
 /// Hand `read` the walk over the record a copy stores, read through
@@ -584,6 +610,16 @@ impl<'a> Cur<'a> {
         self.column(1)
     }
 
+    /// A BCF record's `n` alleles, as a copy writes them.
+    fn alleles(&mut self, n: u16) -> Option<SmallVec<&'a str, 4>> {
+        let mut alleles = SmallVec::new();
+        for _ in 0..n {
+            alleles.push(self.value()?.str().ok()?);
+        }
+        write_alleles(&mut alleles);
+        Some(alleles)
+    }
+
     /// The values of `n` samples under one descriptor.
     fn column(&mut self, n: usize) -> Option<TypedValue<'a>> {
         let (value, len) = TypedValue::parse_column(self.0, n).ok()?;
@@ -794,17 +830,7 @@ impl<'a> Walk<'a> {
                 }
                 let mut cur = Cur(shared.get(24..)?);
                 let id = cur.value()?.str().ok()?;
-                let mut alleles: SmallVec<&str, 4> = SmallVec::new();
-                for _ in 0..fixed.n_allele {
-                    alleles.push(cur.value()?.str().ok()?);
-                }
-                match &*alleles {
-                    // No allele is an empty REF; a lone `.` is no ALT, as
-                    // htslib writes a text ALT of `.`.
-                    [] => alleles.push(""),
-                    [_, "."] => alleles.truncate(1),
-                    _ => {}
-                }
+                let alleles = cur.alleles(fixed.n_allele)?;
                 // A missing element names no filter.
                 let indices = cur.value()?.numbers::<i32>().ok()?.flatten();
                 let (stored, only_pass) = (indices.clone().count(), indices.clone().eq([0]));
@@ -831,12 +857,7 @@ impl<'a> Walk<'a> {
                 let pos = position(self.located.pos?)?;
                 let column = |col| utf8(cols.col(line, col)).ok();
                 let id = column(TextCol::Id)?;
-                let mut alleles: SmallVec<&str, 4> = SmallVec::new();
-                alleles.push(column(TextCol::Ref)?);
-                match column(TextCol::Alt)? {
-                    "." => {}
-                    alt => alleles.extend(alt.split(',')),
-                }
+                let alleles = text_alleles(line, cols)?;
                 // More alleles than a record counts are refused when decoded.
                 u16::try_from(alleles.len()).ok()?;
                 let qual = parse_f32(cols.col(line, TextCol::Qual)).ok()?;
