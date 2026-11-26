@@ -37,7 +37,7 @@ pub(crate) enum StoredRepr<'a> {
 }
 
 /// The text of a value as it parses: an empty value is `.`.
-fn text_value(value: &[u8]) -> &[u8] {
+pub(crate) fn text_value(value: &[u8]) -> &[u8] {
     if value.is_empty() { b"." } else { value }
 }
 

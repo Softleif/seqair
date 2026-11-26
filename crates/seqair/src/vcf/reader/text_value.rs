@@ -113,6 +113,19 @@ pub(crate) fn parse_i32(token: &[u8]) -> Result<Option<i32>, TextValueError> {
     if token == b"." {
         return Ok(None);
     }
+    // Up to nine digits cannot overflow, which is nearly every integer a
+    // file holds: read without the UTF-8 check and the overflow checks.
+    let (negative, digits) = match token.split_first() {
+        Some((&b'-', digits)) => (true, digits),
+        Some((&b'+', digits)) => (false, digits),
+        _ => (false, token),
+    };
+    if (1..=9).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) {
+        let magnitude = digits
+            .iter()
+            .fold(0i32, |n, &d| n.wrapping_mul(10).wrapping_add(i32::from(d.wrapping_sub(b'0'))));
+        return Ok(Some(if negative { magnitude.wrapping_neg() } else { magnitude }));
+    }
     // `i32::from_str` is exactly this grammar: `[+-]?[0-9]+`, no whitespace.
     let s = std::str::from_utf8(token).map_err(|_| TextValueError::invalid_integer(token))?;
     let value = |v| reserved_int(v).is_none().then_some(v);
@@ -153,6 +166,27 @@ fn split_comma(rest: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
+// r[impl vcf_values.text_numbers+2]
+/// Parse every element of the `,`-separated `value` (`""` is one empty,
+/// invalid element) and hand each to `each`, `.` as `None`; whether one
+/// other than `.` reads as missing (an integer in BCF's reserved band).
+#[inline]
+pub(crate) fn parse_numbers<T: TextNumber>(
+    value: &[u8],
+    mut each: impl FnMut(Option<T>),
+) -> Result<bool, TextValueError> {
+    let mut reserved = false;
+    let mut rest = Some(value);
+    while let Some(r) = rest {
+        let (token, tail) = split_comma(r);
+        let element = T::parse_text(token)?;
+        reserved |= element.is_none() && token != b".";
+        each(element);
+        rest = tail;
+    }
+    Ok(reserved)
+}
+
 /// A `,`-separated number vector, missing elements (`.`) as `None`. Built
 /// from text [`TextVec::parse`] checked; an element it would reject reads as
 /// missing.
@@ -175,14 +209,7 @@ impl<'a, T: TextNumber> TextVec<'a, T> {
     /// integer in BCF's reserved band).
     pub(crate) fn parse(value: &'a [u8]) -> Result<(Self, bool), TextValueError> {
         let mut len = 0usize;
-        let mut reserved = false;
-        let mut rest = Some(value);
-        while let Some(r) = rest {
-            let (token, tail) = split_comma(r);
-            reserved |= T::parse_text(token)?.is_none() && token != b".";
-            len = len.saturating_add(1);
-            rest = tail;
-        }
+        let reserved = parse_numbers::<T>(value, |_| len = len.saturating_add(1))?;
         Ok((Self { rest: Some(value), len, _t: PhantomData }, reserved))
     }
 
@@ -388,6 +415,27 @@ mod tests {
         let text = format!("{sign}{zeros}{digits}");
         let expected = (v >= i32::MIN + 8).then_some(v);
         assert_eq!(parse_i32(text.as_bytes()).unwrap(), expected, "{text}");
+    }
+
+    // r[verify vcf_values.text_numbers+2]
+    /// Any token reads as `i32::from_str` reads it, whichever way
+    /// `parse_i32` takes for its length: the value (missing in BCF's
+    /// reserved band), out of range, or not an integer.
+    #[hegel::test]
+    fn integers_read_as_std_parses_them(tc: TestCase) {
+        let token = tc.draw(gs::vecs(gs::sampled_from(b"0123456789+-. x".to_vec())).max_size(12));
+        tc.assume(token != b".");
+        let std = std::str::from_utf8(&token).unwrap().parse::<i32>();
+        match (parse_i32(&token), std) {
+            (Ok(v), Ok(e)) => assert_eq!(v, reserved_int(e).is_none().then_some(e)),
+            (Err(TextValueError::IntegerOutOfRange { .. }), Err(e)) => {
+                assert!(matches!(e.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow))
+            }
+            (Err(TextValueError::InvalidInteger { .. }), Err(e)) => {
+                assert!(!matches!(e.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow))
+            }
+            (got, std) => panic!("{}: {got:?} vs {std:?}", token.escape_ascii()),
+        }
     }
 
     // r[verify vcf_values.text_numbers+2]
