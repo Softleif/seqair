@@ -658,7 +658,7 @@ impl<W: Write> Writer<W> {
     /// Compress BGZF blocks (`VcfGz`, `Bcf`) on `threads` threads of the
     /// writer's own (a rayon pool it starts in
     /// [`write_header`](Self::write_header), which reports a failure to start
-    /// it). Defaults to `0`: compress on the calling thread. Plain VCF is
+    /// it, before writing anything, and drops `W`). Defaults to `0`: compress on the calling thread. Plain VCF is
     /// not compressed and ignores this.
     ///
     /// The calling thread keeps encoding records and writes the compressed

@@ -407,11 +407,10 @@ pub(crate) struct ParallelBgzfWriter<W: Write> {
     inner: Option<W>,
     buf: Vec<u8>,
     level: CompressionLevel,
-    // The pool and the channel are wrapped in `AssertUnwindSafe` so the
-    // writers keep the auto traits they have without a pool; nothing a panic
-    // could leave half-updated lives in them.
-    pool: AssertUnwindSafe<Pool>,
-    /// Cloned into every job, which answers on it.
+    pool: Pool,
+    /// Cloned into every job, which answers on it. Wrapped, as `done` is,
+    /// so the writers keep the auto traits they have without a pool;
+    /// nothing a panic could leave half-updated lives in either.
     reply: AssertUnwindSafe<mpsc::Sender<Done>>,
     /// Behind a `Mutex` only so the writer stays `Sync`, as the serial one is;
     /// just the owning thread ever locks it.
@@ -451,7 +450,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
             inner: Some(inner),
             buf: Vec::with_capacity(MAX_UNCOMPRESSED_SIZE),
             level,
-            pool: AssertUnwindSafe(pool),
+            pool,
             reply: AssertUnwindSafe(reply),
             done: AssertUnwindSafe(Mutex::new(done)),
             ready: VecDeque::new(),
@@ -687,30 +686,33 @@ impl Compressors {
     }
 }
 
-impl<W: Write> BgzfSink<W> {
+impl Compressors {
     // r[impl bgzf.writer.parallel+3]
-    /// Serial for [`Compressors::Inline`], else on the pool `compressors`
-    /// names, started here for [`Compressors::Own`].
-    pub(crate) fn new(
-        inner: W,
-        level: CompressionLevel,
-        compressors: Compressors,
-    ) -> Result<Self, BgzfError> {
-        let (pool, n) = match compressors {
-            Compressors::Inline => {
-                return Ok(Self::Serial(BgzfWriter::with_compression_level(inner, level)));
-            }
-            Compressors::Own(n) => {
+    /// The pool to compress on and the blocks' worth of jobs in flight;
+    /// `None` inline. Starts the writer's own pool for [`Self::Own`].
+    pub(crate) fn start(self) -> Result<Option<(Pool, usize)>, BgzfError> {
+        Ok(match self {
+            Self::Inline => None,
+            Self::Own(n) => {
                 let pool = ThreadPoolBuilder::new()
                     .num_threads(n.get())
                     .thread_name(|i| format!("seqair-bgzf-{i}"))
                     .build()
                     .map_err(|source| BgzfError::CompressionPool { source })?;
-                (Arc::new(pool), n)
+                Some((Pool::Given(SharedPool(Arc::new(pool))), n.get()))
             }
-            Compressors::Shared(n, SharedPool(pool)) => (pool, n),
-        };
-        Ok(Self::Parallel(ParallelBgzfWriter::new(inner, level, Pool::Given(pool), n.get())))
+            Self::Shared(n, pool) => Some((Pool::Given(pool), n.get())),
+        })
+    }
+}
+
+impl<W: Write> BgzfSink<W> {
+    /// Serial for `None`, else on the pool [`Compressors::start`] started.
+    pub(crate) fn on(inner: W, level: CompressionLevel, pool: Option<(Pool, usize)>) -> Self {
+        match pool {
+            None => Self::Serial(BgzfWriter::with_compression_level(inner, level)),
+            Some((pool, n)) => Self::Parallel(ParallelBgzfWriter::new(inner, level, pool, n)),
+        }
     }
 
     /// The same stream at `level` on `compressors`, before anything is written.
@@ -719,11 +721,12 @@ impl<W: Write> BgzfSink<W> {
         level: CompressionLevel,
         compressors: Compressors,
     ) -> Result<Self, BgzfError> {
+        let pool = compressors.start()?;
         let inner = match self {
             Self::Serial(w) => w.into_unwritten_inner()?,
             Self::Parallel(w) => w.into_unwritten_inner()?,
         };
-        Self::new(inner, level, compressors)
+        Ok(Self::on(inner, level, pool))
     }
 
     #[expect(

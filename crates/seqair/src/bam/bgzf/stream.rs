@@ -54,12 +54,13 @@ pub(crate) enum Workers {
     Threads { n: NonZeroU8, pool: Option<SharedPool> },
 }
 
-/// A caller's rayon pool, held by a reader or writer that runs jobs on it.
+/// A rayon pool a reader or writer runs jobs on: a caller's, or a writer's
+/// own.
 ///
 /// `ThreadPool` is not unwind-safe, and holding one would take
 /// `UnwindSafe` and `RefUnwindSafe` from every reader and writer configured
 /// with a pool; nothing of the pool that a panic could leave half-updated
-/// is read by them, so this asserts both.
+/// is read by them, so this asserts both. It is the one place that does.
 #[derive(Debug, Clone)]
 pub(crate) struct SharedPool(pub(crate) Arc<ThreadPool>);
 
@@ -209,18 +210,19 @@ impl Workers {
         match self {
             Self::Inline => None,
             Self::Threads { n, pool } => Some((
-                pool.map_or(Pool::Current, |shared| Pool::Given(shared.0)),
+                pool.map_or(Pool::Current, Pool::Given),
                 std::num::NonZeroUsize::from(n).get(),
             )),
         }
     }
 }
 
-/// The rayon pool a stream inflates (or a CRAM stream decodes) on.
+/// The rayon pool a stream inflates (or a CRAM stream decodes, or a
+/// writer compresses) on.
 #[derive(Debug, Clone)]
 pub(crate) enum Pool {
     /// One the stream owns or was given.
-    Given(Arc<ThreadPool>),
+    Given(SharedPool),
     /// The reading thread's pool, else the global one, decided per batch.
     Current,
 }
@@ -229,7 +231,7 @@ impl Pool {
     /// Whether the calling thread is one of this pool's.
     fn is_current(&self) -> bool {
         match self {
-            Self::Given(pool) => pool.current_thread_index().is_some(),
+            Self::Given(SharedPool(pool)) => pool.current_thread_index().is_some(),
             Self::Current => rayon_core::current_thread_index().is_some(),
         }
     }
@@ -238,14 +240,14 @@ impl Pool {
     /// pool; returns once they have all ended.
     pub(crate) fn scope<'s, T>(&self, op: impl FnOnce(&rayon_core::Scope<'s>) -> T) -> T {
         match self {
-            Self::Given(pool) => pool.in_place_scope(op),
+            Self::Given(SharedPool(pool)) => pool.in_place_scope(op),
             Self::Current => rayon_core::in_place_scope(op),
         }
     }
 
     pub(crate) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         match self {
-            Self::Given(pool) => pool.spawn(job),
+            Self::Given(SharedPool(pool)) => pool.spawn(job),
             Self::Current => rayon_core::spawn(job),
         }
     }
