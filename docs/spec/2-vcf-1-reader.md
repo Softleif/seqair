@@ -110,6 +110,9 @@ A VCF text FILTER name the header does not declare MUST still fail the record (`
 r[vcf_reader.limits+2]
 Before allocating, the reader MUST reject: a VCF text line longer than 256 MiB; a BCF record whose `l_shared + l_indiv` exceeds 256 MiB; more alleles than BCF's 16-bit `n_allele` allows; a genotype ploidy above 256; a BCF typed vector whose declared length runs past its section. Each is a distinct typed error (`r[io.fuzz.alloc_limits]`).
 
+r[vcf_reader.limits.growth]
+A BCF record within that limit that the reader copies together (one that does not lie whole in the decompressed data at hand) MUST be copied into a buffer that grows with the bytes as they arrive, never one reserved at the length the record claims, and never past that length: a record cut short then makes the reader allocate at most about twice the bytes the input holds, not the up to 256 MiB its lengths claim, and fails as cut short (`RecordError::Truncated`) as before; a whole record leaves a buffer no larger than itself.
+
 A record the reader cannot frame — a text line over the limit, a BCF record over it or with `l_shared` below its 24 fixed bytes, input that ends inside a record — leaves the input where no record starts: the next read would frame the rest of the line as a record, or fail on the same header forever. Every later read of that reader MUST fail with the same error, never return end of input (which would pass for a complete file), until `requery` points it elsewhere. A malformed record that was framed is not such an error: reading goes on with the next one.
 
 r[vcf_reader.errors+3]
