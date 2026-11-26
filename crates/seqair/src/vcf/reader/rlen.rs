@@ -219,7 +219,7 @@ fn format_len(format: &[u8]) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // r[verify vcf_values.rlen+3]
@@ -253,7 +253,7 @@ mod tests {
 
     /// Each `warn!`'s fields, `name=value` joined by spaces.
     #[derive(Default)]
-    struct Warnings(std::sync::Mutex<Vec<String>>);
+    pub(crate) struct Warnings(pub(crate) std::sync::Mutex<Vec<String>>);
 
     impl tracing::Subscriber for Warnings {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

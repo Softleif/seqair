@@ -92,8 +92,8 @@ pub(crate) enum Action {
     /// are not counted (`r[vcf_passthrough.copy.values+2]`).
     Copy { id: FieldId, shape: Shape },
     /// Leave it out; an INFO value is still read as `shape` reads it, as
-    /// every INFO field of a record is.
-    Drop { shape: Shape },
+    /// every INFO field of a record is, and logged of by the input's `name`.
+    Drop { name: SmolStr, shape: Shape },
     /// Not a field of its section by the input's definitions: resolved by
     /// its name, per record ([`FieldMap::field`]).
     ByName,
@@ -127,13 +127,14 @@ pub(crate) struct Plan {
     pub(crate) span_format: FieldSet,
 }
 
-/// What a copy does with a field `target` maps, read as `shape` (`None`:
-/// a FORMAT flag, which no header declares and no copy holds).
-fn action(target: Target, shape: Option<Shape>) -> Action {
+/// What a copy does with input field `name`, which `target` maps, read as
+/// `shape` (`None`: a FORMAT flag, which no header declares and no copy
+/// holds).
+fn action(target: Target, name: &str, shape: Option<Shape>) -> Action {
     match (target, shape) {
         (Target::Copy(id), Some(shape)) => Action::Copy { id, shape },
         (Target::Copy(_) | Target::Removed, shape) => {
-            Action::Drop { shape: shape.unwrap_or(Shape::Flag) }
+            Action::Drop { name: SmolStr::from(name), shape: shape.unwrap_or(Shape::Flag) }
         }
         (Target::ByName, _) => Action::ByName,
     }
@@ -215,7 +216,7 @@ impl FieldMap {
                     } else {
                         target(&output, KeyKind::Info, name, def.typ, def.number, declared)?
                     };
-                    action(target, Some(shape(def.typ)))
+                    action(target, name, Some(shape(def.typ)))
                 }
                 _ => Action::ByName,
             });
@@ -235,7 +236,7 @@ impl FieldMap {
                         ValueType::Flag => None,
                         typ => Some(shape(typ)),
                     };
-                    action(target, shape)
+                    action(target, name, shape)
                 }
                 _ => Action::ByName,
             });
