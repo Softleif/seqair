@@ -10,6 +10,8 @@
 //! `EDIT=remove` removes INFO DP; `FULL_RECORD=1` reads `FullRecord`s
 //! instead of `Raw`, `READ_ONLY=1` reads the records without copying them,
 //! and `COPY_ALL=1` copies with `Writer::copy_all`, on the pool too.
+//! `OWN_COMPRESSION=1` compresses the `copy_record` loop's output on the
+//! writer's own threads (`compression_threads`) instead of the pool.
 #![allow(clippy::print_stdout, reason = "measurement tool")]
 
 use rayon_core::ThreadPool;
@@ -67,6 +69,9 @@ fn copy<F: Fields + CopySource>(
     let out = std::io::BufWriter::new(std::fs::File::create(output)?);
     let writer = Writer::new(out, format);
     let writer = match pool {
+        Some(_) if std::env::var_os("OWN_COMPRESSION").is_some() => {
+            writer.compression_threads(threads.get())
+        }
         Some(pool) => writer.compression_threads_in(threads.get(), Arc::clone(pool)),
         None => writer,
     };
