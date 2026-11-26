@@ -208,7 +208,7 @@ impl<W: Write> BamWriter<W> {
     // r[impl bam_writer.write_record]
     /// Write a single record to the BAM file.
     pub fn write(&mut self, record: &OwnedBamRecord) -> Result<(), BamWriteError> {
-        // r[impl bam_writer.error_poisoning]
+        // r[impl bam_writer.error_poisoning+2]
         if self.poisoned {
             return Err(BamWriteError::Poisoned);
         }
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(store.record(idx1).unwrap().pos.as_u32(), 200);
     }
 
-    // r[verify bam_writer.error_poisoning]
+    // r[verify bam_writer.error_poisoning+2]
     #[test]
     fn poisoned_writer_rejects_subsequent_writes() {
         let header = test_header();

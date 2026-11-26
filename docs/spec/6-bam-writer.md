@@ -104,7 +104,7 @@ The writer MUST support co-producing a BAI index during writing. When enabled (v
 > A mapped record with ref_id == -1 is structurally invalid (mapped flag set but no reference assigned). The writer MUST return a `BamWriteError` for such records when index co-production is enabled, since the IndexBuilder cannot index a record with no valid tid.
 
 r[bam_writer.validate_before_write+2]
-Every check a record can fail on its way into the stream — the 2 MiB size limit of `r[bam_writer.record_size_limit]`, the mapped-without-reference rejection above, the field-limit checks `OwnedBamRecord::to_bam_bytes()` performs, and what the co-produced index refuses (`r[bam_writer.index_sort_order]`, `r[index_builder.range_check]`) — MUST run before any of the record's bytes are handed to the BGZF writer. A check that ran afterwards would leave the rejected record in the output *and* poison the writer (`r[bam_writer.error_poisoning]`), so the caller could neither trust the file nor write past the failure. The index is asked before the write and handed the record's virtual offset after it, which does not exist until the record has been written.
+Every check a record can fail on its way into the stream — the 2 MiB size limit of `r[bam_writer.record_size_limit]`, the mapped-without-reference rejection above, the field-limit checks `OwnedBamRecord::to_bam_bytes()` performs, and what the co-produced index refuses (`r[bam_writer.index_sort_order]`, `r[index_builder.range_check]`) — MUST run before any of the record's bytes are handed to the BGZF writer. A failed write poisons the writer whichever check failed (`r[bam_writer.error_poisoning]`), but checked first, the rejected record is not in the output the caller then has: a check that ran afterwards would leave it there. The index is asked before the write and handed the record's virtual offset after it, which does not exist until the record has been written.
 
 r[bam_writer.index_finish]
 When `finish()` is called and index co-production is enabled, the writer MUST call `index.finish(final_virtual_offset)` after flushing all record data and before writing the BGZF EOF block. The finished IndexBuilder is returned via `finish()` (see `r[bam_writer.finish]`). The caller is responsible for writing the `.bai` file via `index.write_bai()`. The writer itself MUST NOT write the index file — the caller controls the output path. This separation is important for atomic-rename workflows (write index to a temp file, then rename) and because stdout output has no sidecar path.
@@ -151,8 +151,8 @@ Examples:
 - Index errors (unsorted input, invalid record for indexing — from `IndexError` via `#[from]`)
 - Writer poisoned (subsequent writes after a previous failure)
 
-r[bam_writer.error_poisoning]
-If writing a record fails (I/O error, compression error), the writer MUST return the error immediately and enter a poisoned state. All subsequent `write()` calls on a poisoned writer MUST return a `Poisoned` error without attempting I/O. The caller is responsible for discarding the partial output file. This is necessary because a multi-block record may have partially flushed BGZF blocks before the error, making "discard the block" infeasible.
+r[bam_writer.error_poisoning+2]
+If writing a record fails, for any reason (a check of `r[bam_writer.validate_before_write+2]`, a serialization error, I/O or compression), the writer MUST return the error immediately and enter a poisoned state. All subsequent `write()` calls on a poisoned writer MUST return a `Poisoned` error without attempting I/O. The caller is responsible for discarding the partial output file. This is necessary because a multi-block record may have partially flushed BGZF blocks before the error, making "discard the block" infeasible.
 
 ## Performance
 
