@@ -1260,7 +1260,7 @@ impl EncoderInner<'_> {
 
 // ── Begun → Filtered ───────────────────────────────────────────────────
 
-// r[impl record_encoder.typestate_transitions+4]
+// r[impl record_encoder.typestate_transitions+5]
 // r[impl record_encoder.filters+3]
 impl<'a> RecordEncoder<'a, Begun> {
     pub fn filter_pass(mut self) -> RecordEncoder<'a, Filtered> {
@@ -1804,7 +1804,7 @@ impl<S: InfoPhase> InfoEncoder for RecordEncoder<'_, S> {
     }
 }
 
-// r[impl record_encoder.typestate_transitions+4]
+// r[impl record_encoder.typestate_transitions+5]
 impl<'a> RecordEncoder<'a, Filtered> {
     /// Transition to the `WithSamples` state for encoding FORMAT fields.
     ///

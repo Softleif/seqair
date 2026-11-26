@@ -157,7 +157,7 @@ pub fn read_narrow(file: &VcfFile) -> usize {
 }
 
 // r[verify vcf_reader.fuzz+2]
-// r[verify vcf_passthrough.copy]
+// r[verify vcf_passthrough.copy+2]
 /// Copy every record (up to [`MAX_RECORDS`]) into a writer with the file's
 /// own header, as VCF text and as BCF: a record that cannot be copied fails
 /// with a typed error, and the writer goes on with the next.
