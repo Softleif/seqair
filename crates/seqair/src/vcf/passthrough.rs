@@ -610,8 +610,12 @@ impl<W: Write> Writer<W, Ready> {
     /// What the fields fail with — [`VcfError::Read`] for a malformed value,
     /// [`VcfError::UndeclaredField`] for a key or filter no header declares,
     /// a reserved number or an identifier the encoder refuses — is reported
-    /// by [`RecordEdit::emit`]; an edit reads none of them, but for a
-    /// removal (the stored keys) and a `Number=G` count (the stored GT).
+    /// by [`RecordEdit::emit`]. An edit reads none of them, but for a
+    /// removal (the stored keys of its section), a `Number=G` count (the
+    /// stored GT) and a FORMAT encode into a record that may reach 255
+    /// FORMAT fields (the stored FORMAT keys): each of these fails with
+    /// what it cannot read, and one that succeeds says nothing of the rest
+    /// of the record, which `emit` may still refuse.
     pub fn copy_record_with(
         &mut self,
         map: &FieldMap,
