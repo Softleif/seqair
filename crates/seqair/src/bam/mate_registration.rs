@@ -364,19 +364,32 @@ impl Reads<'_> {
         let reverse_qual = self.reverse_qual.get(reverse_start..)?.get(..n)?;
         let mut score = Score::default();
         let positions = forward.iter().zip(forward_qual).zip(reverse).zip(reverse_qual);
-        for (((a, qa), b), qb) in positions {
-            let (a, b) = (a.code(), b.code());
-            let bases = is_acgt(a) & is_acgt(b);
-            let differ = bases & (a != b);
-            let good = (qa.as_byte() >= self.min_quality) & (qb.as_byte() >= self.min_quality);
-            score.compared += u32::from(bases & good);
-            score.mismatches += u32::from(differ & good);
-            score.low_quality_mismatches += u32::from(differ & !good);
+        for (((&a, &qa), &b), &qb) in positions {
+            let (compared, mismatch, low_quality) = self.compare(a, qa, b, qb);
+            score.compared += u32::from(compared);
+            score.mismatches += u32::from(mismatch);
+            score.low_quality_mismatches += u32::from(low_quality);
             if score.mismatches > cap {
                 return None;
             }
         }
         Some(score)
+    }
+
+    /// One position: (compared, mismatch, mismatch at a poor base).
+    #[inline]
+    fn compare(
+        &self,
+        a: IupacBase,
+        qa: BaseQuality,
+        b: IupacBase,
+        qb: BaseQuality,
+    ) -> (bool, bool, bool) {
+        let (a, b) = (a.code(), b.code());
+        let bases = is_acgt(a) & is_acgt(b);
+        let differ = bases & (a != b);
+        let good = (qa.as_byte() >= self.min_quality) & (qb.as_byte() >= self.min_quality);
+        (bases & good, differ & good, differ & !good)
     }
 }
 
@@ -484,30 +497,39 @@ impl<'s> Pair<'s> {
         };
 
         // r[impl mate_registration.periodic+2]
-        // The best offset's mismatches among the first and last `p` overlap
-        // positions, which a shift by `p` leaves unpaired.
-        let (mut head, mut tail) = (0u32, 0u32);
-        let mismatch_at = |j: u32| {
-            self.reads.score_in(best, j..j.saturating_add(1), u32::MAX).map_or(0, |s| s.mismatches)
-        };
+        let loose_cap = best_score.mismatches.saturating_add(params.ambiguity_margin);
         for p in 1..=params.max_period {
             // Shifted by `+p`, forward `j` meets the partner of `j - p`; by
-            // `-p`, that of `j + p`. Both must lie in the overlap.
+            // `-p`, that of `j + p`. Both must lie in the overlap; the `p`
+            // positions left over are where the best offset's mismatches do
+            // not count against the shift.
             let up = overlap.start.saturating_add(p)..overlap.end;
             let down = overlap.start..overlap.end.saturating_sub(p);
             if up.is_empty() {
                 break;
             }
-            head = head.saturating_add(mismatch_at(up.start.saturating_sub(1)));
-            tail = tail.saturating_add(mismatch_at(down.end));
             let shifts = [
-                (best.saturating_add(i64::from(p)), up, head),
-                (best.saturating_sub(i64::from(p)), down, tail),
+                (
+                    best.saturating_add(i64::from(p)),
+                    up,
+                    overlap.start..overlap.start.saturating_add(p),
+                ),
+                (
+                    best.saturating_sub(i64::from(p)),
+                    down,
+                    overlap.end.saturating_sub(p)..overlap.end,
+                ),
             ];
-            for (shifted, within, unpaired) in shifts {
+            for (shifted, within, left_over) in shifts {
+                // The best offset's own mismatches bound the cap from above,
+                // so a shift that exceeds that is out without counting them.
+                let Some(score) = self.reads.score_in(shifted, within, loose_cap) else {
+                    continue;
+                };
+                let unpaired =
+                    self.reads.score_in(best, left_over, u32::MAX).map_or(0, |s| s.mismatches);
                 let best_there = best_score.mismatches.saturating_sub(unpaired);
-                let cap = best_there.saturating_add(params.ambiguity_margin);
-                if self.reads.score_in(shifted, within, cap).is_some() {
+                if score.mismatches <= best_there.saturating_add(params.ambiguity_margin) {
                     return MateRegistration::Ambiguous;
                 }
             }
