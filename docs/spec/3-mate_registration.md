@@ -76,7 +76,11 @@ If no candidate is acceptable and either mate has a soft clip or an indel, the
 offsets within `max_shift` of each candidate MUST be scored too: a hidden
 indel, or an indel in one CIGAR that the other mate soft-clips, moves the true
 offset away from every block pair's. The search MUST NOT run when a candidate
-is acceptable, nor for two unclipped, gapless alignments.
+is acceptable, nor for two unclipped, gapless alignments. Trying many offsets
+invites a chance fit (a random base matches with probability 1/4), so an offset
+the search finds MUST have `min_overlap + ceil(log4(offsets tried))` compared
+positions to be acceptable — about four more for one candidate at the default
+`max_shift`.
 
 r[mate_registration.best]
 The registered offset MUST be the one acceptable offset.
