@@ -7,13 +7,15 @@
 //! decide. Every offset within `max_shift` of a proposed one gets one score, a
 //! log likelihood ratio in units of `log 4` (`+1` per agreeing compared
 //! position, `-3` per disagreeing one). The best offset is registered when it
-//! reaches `min_score`, no other offset reaches `rival_score` or ties it, and the template
-//! it implies holds no tandem copy at the overlap. The last check is there
-//! because the bases can exclude an offset only through disagreements at the
-//! positions it pairs: inside a tandem repeat an offset that pairs few
-//! positions is never excluded, the aligner is wrong by whole units, and the
-//! repeat itself is the only witness. See `docs/spec/3-mate_registration.md`,
-//! which also states the two classes of pair this cannot decide.
+//! reaches `min_score`, no other offset reaches `rival_score` or ties it, it
+//! is implied by the alignments or the bases contradict every implied offset,
+//! and the template it implies holds no tandem copy at the overlap. The last
+//! two checks are there because the bases can exclude an offset only through
+//! disagreements at the positions it pairs: inside a tandem repeat an offset
+//! that pairs few positions is never excluded, the aligner may be wrong by whole
+//! units, and the repeat itself, or the alignments, are the only witness. See
+//! `docs/spec/3-mate_registration.md`, which also states the two classes of
+//! pair this cannot decide.
 
 use super::cigar::{CigarOp, CigarOpType};
 use super::record_idx::{RecordIdx, RecordRef};
@@ -261,8 +263,11 @@ impl<U> RecordStore<U> {
     /// share no base, is never weighed: a tract-length difference of a tandem
     /// repeat whose unit exceeds `max_shift` is one. A true offset scoring
     /// below `rival_score` (a few shared bases, or errors among them) does not
-    /// stop another from being registered. Either may leave the pair
-    /// registered at a wrong offset, usually one the alignments imply.
+    /// stop another from being registered unless the alignments imply it and
+    /// the bases do not contradict it. Either may leave the pair registered at
+    /// a wrong offset. The tandem-copy check needs about two periods of
+    /// template around the overlap, so a repeat of two or three copies is
+    /// invisible to it; there the alignments are the only witness.
     #[must_use]
     pub fn register_mates(
         &self,
@@ -558,6 +563,11 @@ impl<'s> Pair<'s> {
         if scan.runner_up >= rival.min(scan.best_score.score) {
             return MateRegistration::Ambiguous;
         }
+        if implied.binary_search(&scan.best).is_err()
+            && !implied.iter().all(|&d| self.contradicted(d))
+        {
+            return MateRegistration::Ambiguous;
+        }
         // r[impl mate_registration.periodic+3]
         if self.template(scan.best).holds_copy(&overlap, params.max_shift, rival) {
             return MateRegistration::Ambiguous;
@@ -605,6 +615,12 @@ impl<'s> Pair<'s> {
             }
         }
         found
+    }
+
+    /// Whether the bases contradict offset `d`: it pairs compared positions
+    /// and scores below 0. An offset pairing none scores 0.
+    fn contradicted(&self, d: i64) -> bool {
+        self.overlap(d).is_some() && self.score(d, 0).is_none()
     }
 
     // r[impl mate_registration.scoring+2]

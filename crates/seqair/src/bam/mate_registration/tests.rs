@@ -1187,7 +1187,8 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 /// Soundness: a registration at a wrong offset only happens in one of the
 /// two stated limits — the true offset was never weighed (farther than
 /// `max_shift` from every implied offset, or no overlap), or it scores below
-/// `rival_score`.
+/// `rival_score` and is not implied, or is contradicted, or another implied
+/// offset is registered.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     let params = draw_params(&tc);
@@ -1199,9 +1200,13 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     if reg.offset() != truth {
         let weighed = considered(&built, truth, &params);
         let score = evidence(&built, truth, &params).map(Evidence::score);
+        let implied = implied_offsets(&built);
+        let unwitnessed = !implied.contains(&truth)
+            || score.is_some_and(|s| s < 0)
+            || implied.contains(&reg.offset());
         assert!(
-            !weighed || score.is_some_and(|s| s < i64::from(params.rival_score)),
-            "registered {} instead of {truth} (weighed, score {score:?})",
+            !weighed || (score.is_some_and(|s| s < i64::from(params.rival_score)) && unwitnessed),
+            "registered {} instead of {truth} (weighed, score {score:?}, implied {implied:?})",
             reg.offset()
         );
     }
@@ -1242,6 +1247,10 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
     let best = considered.iter().find(|&&(_, s)| s == best_score).unwrap().0;
     let rival = i64::from(params.rival_score).min(best_score);
     if considered.iter().any(|&(d, s)| d != best && s >= rival) {
+        return MateRegistration::Ambiguous;
+    }
+    let uncontradicted = |d: i64| evidence(built, d, params).map_or(0, Evidence::score) >= 0;
+    if !implied.contains(&best) && implied.iter().any(|&d| uncontradicted(d)) {
         return MateRegistration::Ambiguous;
     }
     // The template's base sets, forward coordinates `start..end`.
@@ -1413,15 +1422,18 @@ fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
 }
 
 // r[verify mate_registration.best+2]
+// r[verify mate_registration.ambiguity+4]
 // r[verify mate_registration.registered]
 // r[verify mate_registration.outward+2]
 // r[verify mate_registration.candidates+2]
 /// Completeness where nothing but the truth can score: on a de Bruijn
 /// universe with clean reads, the pair is registered at the true offset
-/// exactly when that offset is weighed and reaches `min_score`, unless it
-/// makes `min_score` aligned bases read-through, which is outward. Otherwise
-/// nothing reaches `min_score` and the geometry decides. However the alignments are
-/// spelled: hidden indels, clips, `=`/`X`, `N`, `P`, trims.
+/// exactly when that offset is weighed and reaches `min_score`, unless the
+/// alignments imply other offsets only and the bases leave one of them
+/// uncontradicted (ambiguous), or it makes `min_score` aligned bases
+/// read-through (outward). Otherwise nothing reaches `min_score` and the
+/// geometry decides. However the alignments are spelled: hidden indels,
+/// clips, `=`/`X`, `N`, `P`, trims.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCase) {
     let params = draw_params_at_least(&tc, 7, 4);
@@ -1432,8 +1444,12 @@ fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCas
     let result = built.register(&params);
     let reachable = considered(&built, truth, &params)
         && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
+    let implied = implied_offsets(&built);
+    let uncontradicted = |d: i64| evidence(&built, d, &params).map_or(0, Evidence::score) >= 0;
     if !reachable {
         assert_eq!(result, expected_no_fit(&built, &params));
+    } else if !implied.contains(&truth) && implied.iter().any(|&d| uncontradicted(d)) {
+        assert_eq!(result, MateRegistration::Ambiguous);
     } else if aligned_read_through(&built, truth) >= i64::from(params.min_score.max(1)) {
         assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
     } else {
@@ -2132,19 +2148,20 @@ fn long_reads_register() {
 }
 
 // r[verify mate_registration.limits+3]
-/// Limit 2 does not always register the implied offset. Inside a tract of a
-/// 7-base unit, the true offset is 7 (5 shared bases, below `rival_score`)
-/// and the alignments imply -7; the two 12-base reads are identical, so
-/// offset 0, which neither names, scores 12 and is registered.
+/// Limit 2 does not always register an implied offset. Inside a tract of a
+/// 7-base unit the true offset is 7 (5 shared bases, below `rival_score`) and
+/// the alignments imply -3, where the bases disagree; the two 12-base reads
+/// are identical, so offset 0, which neither names, scores 12 and is
+/// registered.
 #[test]
 fn below_rival_score_another_considered_offset_can_be_registered() {
     let read = b"GAAGTGTGAAGT";
     let q = [30u8; 12];
-    let built = explicit_pair(read, read, -7, [&q, &q]);
-    assert_eq!(implied_offsets(&built), [-7]);
-    let MateRegistration::Registered(reg) = built.register(&RegistrationParams::default()) else {
-        panic!()
-    };
+    let built = explicit_pair(read, read, -3, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [-3]);
+    assert!(evidence(&built, -3, &params).unwrap().score() < 0);
+    let MateRegistration::Registered(reg) = built.register(&params) else { panic!() };
     assert_eq!((reg.offset(), reg.score()), (0, 12));
 }
 
