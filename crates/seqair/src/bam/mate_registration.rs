@@ -367,22 +367,18 @@ const TEMPLATE_WORDS: usize = (2 * INLINE_READ).div_ceil(64);
 
 /// A read as bitplanes, position `i` at bit `i % 64` of word `i / 64`: the
 /// two bits of its base code (A 0, C 1, G 2, T 3) and whether it is compared
-/// (A, C, G or T at compared quality).
+/// (A, C, G or T at compared quality). The planes of a word sit together, so
+/// one index finds all three.
 struct PackedRead {
-    lo: SmallVec<u64, READ_WORDS>,
-    hi: SmallVec<u64, READ_WORDS>,
-    known: SmallVec<u64, READ_WORDS>,
+    /// `[lo, hi, known]` per word.
+    words: SmallVec<[u64; 3], READ_WORDS>,
     len: i64,
 }
 
 impl PackedRead {
     fn new(seq: &[IupacBase], qual: &[BaseQuality], min_quality: BaseQuality) -> Self {
-        let mut out = Self {
-            lo: SmallVec::new(),
-            hi: SmallVec::new(),
-            known: SmallVec::new(),
-            len: i64::try_from(seq.len()).unwrap_or(i64::MAX),
-        };
+        let mut out =
+            Self { words: SmallVec::new(), len: i64::try_from(seq.len()).unwrap_or(i64::MAX) };
         for (bases, quals) in seq.chunks(64).zip(qual.chunks(64)) {
             let (mut lo, mut hi, mut known) = (0u64, 0u64, 0u64);
             for (bit, (b, &q)) in bases.iter().zip(quals).enumerate() {
@@ -396,29 +392,32 @@ impl PackedRead {
                 hi |= (code >> 1 & known_bit) << bit;
                 known |= known_bit << bit;
             }
-            out.lo.push(lo);
-            out.hi.push(hi);
-            out.known.push(known);
+            out.words.push([lo, hi, known]);
         }
         out
     }
 
     /// The positions from `x` on, as one word per plane: `(lo, hi, known)`.
     fn at(&self, x: i64) -> (u64, u64, u64) {
-        (bits_at(&self.lo, x), bits_at(&self.hi, x), bits_at(&self.known, x))
+        let [lo, hi, known] = bits_at(&self.words, x);
+        (lo, hi, known)
     }
 }
 
-/// 64 bits of `words` from bit `x` on; bits outside `words` are 0.
-fn bits_at(words: &[u64], x: i64) -> u64 {
-    let word = |w: i64| usize::try_from(w).ok().and_then(|w| words.get(w)).copied().unwrap_or(0);
+/// 64 bits of each plane of `words` from bit `x` on; bits outside `words`
+/// are 0.
+fn bits_at<const K: usize>(words: &[[u64; K]], x: i64) -> [u64; K] {
+    let word =
+        |w: i64| usize::try_from(w).ok().and_then(|w| words.get(w)).copied().unwrap_or([0; K]);
     let (w, shift) = (x.div_euclid(WORD), x.rem_euclid(WORD));
-    let Ok(shift) = u32::try_from(shift) else { return 0 };
-    let low = word(w) >> shift;
-    match shift {
-        0 => low,
-        _ => low | word(w.saturating_add(1)) << u64::BITS.wrapping_sub(shift),
+    let Ok(shift) = u32::try_from(shift) else { return [0; K] };
+    let mut out = word(w);
+    if shift > 0 {
+        for (o, h) in out.iter_mut().zip(word(w.saturating_add(1))) {
+            *o = *o >> shift | h << u64::BITS.wrapping_sub(shift);
+        }
     }
+    out
 }
 
 /// The lowest `n` bits set, `n` clamped to `0..=64`.
@@ -696,16 +695,15 @@ impl<'s> Pair<'s> {
     fn template(&self, d: i64) -> Template {
         let start = d.min(0);
         let end = self.forward_len().max(d.saturating_add(self.reverse_len()));
-        let mut planes: [SmallVec<u64, TEMPLATE_WORDS>; 4] = Default::default();
+        let mut words = SmallVec::new();
         let mut t = start;
         while t < end {
             let (forward, reverse) = (self.f.at(t), self.r.at(t.saturating_sub(d)));
-            for (code, plane) in (0u8..).zip(planes.iter_mut()) {
-                plane.push(base_mask(forward, code) | base_mask(reverse, code));
-            }
+            words
+                .push([0, 1, 2, 3].map(|code| base_mask(forward, code) | base_mask(reverse, code)));
             t = t.saturating_add(WORD);
         }
-        Template { start, len: end.saturating_sub(start), planes }
+        Template { start, len: end.saturating_sub(start), words }
     }
 
     // r[impl mate_registration.no_fit+2]
@@ -730,7 +728,8 @@ struct Template {
     /// The forward coordinate of template position 0.
     start: i64,
     len: i64,
-    planes: [SmallVec<u64, TEMPLATE_WORDS>; 4],
+    /// The four planes per word.
+    words: SmallVec<[u64; 4], TEMPLATE_WORDS>,
 }
 
 impl Template {
@@ -784,13 +783,10 @@ impl Template {
     /// Known comparisons and disagreements among those of template positions
     /// `i..i + take.min(64)` with the positions `p` further on.
     fn compare(&self, i: i64, p: i64, take: i64) -> (i64, i64) {
-        let (mut here, mut there, mut shared) = (0u64, 0u64, 0u64);
-        for plane in &self.planes {
-            let (a, b) = (bits_at(plane, i), bits_at(plane, i.saturating_add(p)));
-            here |= a;
-            there |= b;
-            shared |= a & b;
-        }
+        let (a, b) = (bits_at(&self.words, i), bits_at(&self.words, i.saturating_add(p)));
+        let or = |x: [u64; 4]| x.iter().fold(0, |acc, w| acc | w);
+        let (here, there) = (or(a), or(b));
+        let shared = a.iter().zip(&b).fold(0, |acc, (x, y)| acc | x & y);
         let known = here & there & low_bits(take);
         (i64::from(known.count_ones()), i64::from((known & !shared).count_ones()))
     }
