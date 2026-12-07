@@ -1183,7 +1183,7 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 
 // r[verify mate_registration.limits+2]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.ambiguity+3]
 /// Soundness: a registration at a wrong offset only happens in one of the
 /// two stated limits — the true offset was never weighed (farther than
 /// `max_shift` from every implied offset, or no overlap), or it scores below
@@ -1204,6 +1204,24 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
             "registered {} instead of {truth} (weighed, score {score:?})",
             reg.offset()
         );
+    }
+}
+
+// r[verify mate_registration.ambiguity+3]
+/// A registered offset has no rival: every other considered offset scores
+/// below `rival_score` and below the registered score.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_registered_offset_has_no_rival(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    let (f, r) = (built.seqs[0].len() as i64, built.seqs[1].len() as i64);
+    let threshold = i64::from(params.rival_score).min(reg.score());
+    for d in (1 - r..f).filter(|&d| d != reg.offset() && considered(&built, d, &params)) {
+        let score = evidence(&built, d, &params).unwrap().score();
+        assert!(score < threshold, "offset {d} scores {score}, registered {}", reg.offset());
     }
 }
 
@@ -1287,7 +1305,7 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
 // r[verify mate_registration.candidates+2]
 // r[verify mate_registration.scoring+2]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.ambiguity+3]
 // r[verify mate_registration.periodic+3]
 // r[verify mate_registration.outward]
 // r[verify mate_registration.registered]
@@ -1538,7 +1556,7 @@ fn draw_copy_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 }
 
 // r[verify mate_registration.periodic+3]
-// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.ambiguity+3]
 /// A tandem copy around the overlap: once the true offset is weighed and
 /// reaches `rival_score`, the pair is never registered (another copy count
 /// explains the reads as well), and it is ambiguous once the true offset also
@@ -1944,7 +1962,7 @@ fn a_deletion_aligned_through_is_registered_at_the_true_offset() {
 }
 
 // r[verify mate_registration.candidates+2]
-// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.ambiguity+3]
 /// A 12-base true overlap reaches `min_score` however far from it the
 /// implied offset is within `max_shift`: here it pairs 17 bases, or 7.
 #[test]
@@ -2046,7 +2064,7 @@ fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
     assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.ambiguity+3]
 /// A 12-base overlap of two 150 bp mates in pseudo-random sequence, plain
 /// alignments, no errors: its 12 agreements reach `min_score`, and the shifted
 /// offsets that pair only a few positions of it are no rivals.
@@ -2150,4 +2168,20 @@ fn short_overlaps_in_random_sequence_are_rarely_ambiguous() {
         }
     }
     assert!(ambiguous <= 20, "{ambiguous} of 20000 ambiguous");
+}
+
+// r[verify mate_registration.ambiguity+3]
+/// Two 30-base mates of random sequence whose best offsets, 23 and 27, both
+/// score 3, and whose template shows no copy. With `min_score` 3 the tie is
+/// below `rival_score`, and it is still ambiguous.
+#[test]
+fn a_tie_for_best_is_ambiguous_below_rival_score() {
+    let forward = b"ATGCTTGTTCTCCCGTGTGATCCATCGCTC";
+    let reverse = b"CTCGCTCACTCTTTCTCGTAGCACCTGTCT";
+    let built = explicit_pair(forward, reverse, 23, [&[30; 30], &[30; 30]]);
+    let mut params = RegistrationParams::default();
+    params.min_score = 3;
+    assert_eq!(evidence(&built, 23, &params).unwrap().score(), 3);
+    assert_eq!(evidence(&built, 27, &params).unwrap().score(), 3);
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
