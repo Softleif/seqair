@@ -5,15 +5,20 @@ shorter than the two reads together, the mates overlap: the same template
 bases are read twice. A consumer that wants to pair those bases up should not
 have to trust the two alignments to agree — around an indel the aligner often
 spells the mates differently (one with the indel in its CIGAR, the other
-soft-clipped or aligned through it with mismatches). Registration pairs them in
-read space instead, from the bases themselves, using the alignments only to
-propose where to look.
+soft-clipped or aligned through it with mismatches), and inside a tandem
+repeat it places each mate on its own flank, wrong by whole repeat units.
+Registration pairs the mates in read space instead, from the bases themselves,
+using the alignments only to propose where to look.
 
 Both mates are stored in reference orientation and read the same molecule, so
 (barring sequencer indel errors) one integer offset `d` relates them:
 `reverse[k]` and `forward[k + d]` are the same template base. *Forward* is the
 mate without the reverse flag, *reverse* the mate with it. Query indices index
 the stored SEQ, soft clips included.
+
+Merging the mates at a wrong offset invents or removes an indel, so
+registration refuses whenever the bases support a second offset; the rules
+below say when that is, and what they cannot see.
 
 ## Coordinates
 
@@ -25,11 +30,16 @@ mate's 5' end) and ends at index `d + reverse_len - 1` (the reverse mate's 5'
 end is its last stored base). The overlap — the template bases both mates read
 — MUST be the forward indices `[max(0, d), min(forward_len, d + reverse_len))`.
 
-r[mate_registration.read_through]
+r[mate_registration.read_through+2]
 Forward bases at indices `≥ d + reverse_len` and reverse bases at indices
 `< -d` are read-through into the adapter: the fragment is shorter than the
 read. They MUST NOT be part of either mate's template range, and MUST NOT be
-paired.
+paired. This presumes that each stored SEQ reaches the base the sequencer read
+first (forward index 0, the reverse mate's last index). A read trimmed at its
+5' end before alignment breaks that presumption without a trace in the record:
+the offset stays right, but the other mate's bases beyond the trimmed end are
+then counted as read-through. Callers with 5'-trimmed reads get template
+ranges that are too short, never wrong pairs.
 
 ## Preconditions
 
@@ -43,113 +53,146 @@ primary and on one reference); both have the same strand (`SameStrand`);
 either has a hard clip, so its stored SEQ no longer starts or ends at the read's
 end (`HardClipped`); either has no stored sequence (`NoSequence`); or either has
 no aligned block, so the alignments propose nothing (`NoAlignedBlock`). The
-checks run in that order and the first that applies is reported. A pair whose
-reverse mate lies wholly before its forward mate is `Unpaired(Outward)`
-(r[`mate_registration.no_fit`]).
+checks run in that order and the first that applies is reported. A pair facing
+outward is `Unpaired(Outward)` (r[`mate_registration.outward`]).
 
 r[mate_registration.symmetric]
 The result MUST NOT depend on the order of the two indices.
 
-## Finding the offset
+## Scoring an offset
 
-r[mate_registration.candidates]
-Candidate offsets MUST come first from the alignments: every pair of aligned
-blocks (maximal M/=/X runs, one from each CIGAR) implies
-`d = (ref_start_rev - q_start_rev) - (ref_start_fwd - q_start_fwd)` for the
-blocks' first reference position and query index. Candidates MUST be
-deduplicated.
+r[mate_registration.candidates+2]
+Every pair of aligned blocks (maximal M/=/X runs, one from each CIGAR) implies
+an offset `d = (ref_start_rev - q_start_rev) - (ref_start_fwd - q_start_fwd)`
+for the blocks' first reference position and query index. The *considered*
+offsets MUST be every offset within `max_shift` of an implied one whose overlap
+is not empty, each once. An indel hidden from one alignment (soft-clipped, or
+aligned through with mismatches) moves the true offset by the indel's length,
+and a tract-length difference in a tandem repeat moves it by whole units; the
+true offset is considered when that move is at most `max_shift`.
 
-r[mate_registration.scoring]
-An offset is scored over its overlap by comparing bases as bases: a position
-where both mates hold A, C, G or T and both base qualities are at least
-`min_base_quality` is *compared*, and a *mismatch* when the bases differ. A
-position with any other code on either side (`N`, an ambiguity code, `=`) or a
-base below `min_base_quality` is neither: overlaps sit at the low-quality ends
-of both reads, and most mate disagreements involve a low-quality base. A read
-without qualities (`QUAL` `*`) has no base below the threshold. An offset *fits*
-when it has at most `max(at_least, compared * percent / 100)` mismatches
-(`MismatchAllowance`), and is *acceptable* when it fits with at least
-`min_overlap` compared positions.
+r[mate_registration.scoring+2]
+The *score* of an offset MUST be, over its overlap, `+1` for every *compared*
+position whose bases agree and `-3` for every compared position whose bases
+differ. A position is compared when both mates hold A, C, G or T there and both
+base qualities are at least `min_base_quality`; any other position (`N`, an
+ambiguity code, `=`, a base below the threshold) scores 0. A read without
+qualities (`QUAL` `*`) has no base below the threshold. The score is a log
+likelihood ratio in units of `log 4`, of "these mates read one template at this
+offset" against "they are unrelated": a chance agreement has probability 1/4,
+so an agreement is worth one unit, and two bases of Q20 or better disagree on
+one template base with probability under 1/50, which is about three units
+against.
 
-r[mate_registration.search+2]
-If no candidate is acceptable, and either mate has a soft clip or an indel or
-some candidate has at least `min_overlap` compared positions, the offsets
-within `max_shift` of each candidate MUST be scored too: a hidden indel — in a
-CIGAR that the other mate soft-clips, or aligned through with mismatches in two
-gapless mates — moves the true offset away from every block pair's. The search
-MUST NOT run when a candidate is acceptable, nor for two unclipped, gapless
-alignments whose candidates have fewer than `min_overlap` compared positions.
-Trying many offsets invites a chance fit (a random base matches with
-probability 1/4), so an offset the search finds MUST have
-`min_overlap + ceil(log4(offsets tried))` compared positions to be acceptable —
-about four more for one candidate at the default `max_shift`.
+## Deciding
 
-r[mate_registration.best]
-The registered offset MUST be the one acceptable offset.
+r[mate_registration.best+2]
+The *best* offset is a considered offset with the highest score. If its score
+is below `min_score`, nothing is registered (r[`mate_registration.no_fit+2`]).
 
-r[mate_registration.ambiguity]
-If more than one scored offset is acceptable, the result MUST be `Ambiguous`,
-however their mismatch counts compare. Raw counts over overlaps of different
-lengths do not rank offsets: a chance 11-base match with no mismatch beats a
-56-base true overlap with two sequencing errors by more than any small margin.
+r[mate_registration.ambiguity+2]
+If any other considered offset scores at least `rival_score`, the result MUST
+be `Ambiguous`: the bases support that offset too. The threshold is absolute,
+not a difference from the best score: in a tandem repeat an offset that pairs
+more positions gains a unit's worth of agreements for free, so a large lead is
+no evidence against the shorter one.
 
-r[mate_registration.periodic+2]
-For every pair, including two gapless alignments with a single candidate, the
-best offset shifted by each of `1..=max_period` either way MUST be scored over
-the overlap alone: shifted by `p`, forward index `j` pairs with the reverse
-partner of forward index `j - p`, for every `j` where both `j` and `j - p` lie in
-the best offset's overlap. Bases outside the overlap (a mate's flank, the
-adapter a read-through pair reads) MUST NOT count, so the rule asks whether the
-overlap's own sequence is periodic. If a shift has at most `ambiguity_margin`
-more mismatches than the best offset has over the same forward indices
-(whatever their number of compared positions), the result MUST be `Ambiguous`:
-the overlap holds no bases that tell the offset from the shift, as when it lies
-inside a tandem repeat — then the molecule's tract length is not known, and
-registration MUST NOT guess. The comparison is like for like: judged against
-the mismatch allowance instead, two sequencing errors in a 14-position shift
-of a 20-base periodic overlap ruled the true offset out and registered the
-candidate one period off. A shift that leaves no overlap position paired is no
-contender. `Registered` therefore requires that the overlap tells the offset
-from every shift.
+r[mate_registration.periodic+3]
+The bases can exclude another offset only through disagreements at positions
+it pairs, so an offset that pairs few positions — down to "the mates do not
+overlap" — is never excluded by them; inside a tandem repeat the alignments do
+not exclude it either, and only the template's own periodicity witnesses it.
+The *template* at the best offset `d` holds, at every forward coordinate from
+`min(0, d)` to `max(forward_len, d + reverse_len)`, the set of compared-quality
+A, C, G and T bases the mates read there: empty for none, two bases where the
+mates disagree. Let the overlap be `[s, e)` with length `L`. For every period
+`p` in `1..=max_shift`, let `n = max(L - p, p)`; a *window* is the `n`
+comparisons of template position `i` with `i + p` for `i` in `[a, a + n)`, for
+every start `a` from `e - p - n` to `s` whose comparisons lie inside the
+template. A window thus holds every comparison within the overlap, and at least
+one full period. A comparison of two non-empty sets scores `+1` if they share a
+base and `-3` if not, and is *known*; one with an empty set scores 0. If any
+window scores at least `min(rival_score, its known comparisons)` — `rival_score`
+worth of support, or a full copy without a disagreement — the result MUST be
+`Ambiguous`: the template holds a tandem copy at the overlap, one more or one
+fewer copy explains the reads as well, and the molecule's tract length is not
+known.
 
-## Outcomes when nothing fits
+r[mate_registration.outward]
+A pair whose best offset passes r[`mate_registration.ambiguity+2`] and
+r[`mate_registration.periodic+3`] MUST be `Unpaired(Outward)` when that offset
+makes at least `min_score` bases of either mate read-through that its CIGAR
+aligns (M/=/X). An aligner extends a read into its adapter only as far as the
+adapter happens to match the reference, and `min_score` such bases are as
+unlikely as a chance registration; the offset then describes mates facing
+outward, which a fragment read inward from both ends cannot produce.
 
-r[mate_registration.no_fit]
-When no scored offset is acceptable the result MUST be, in this order:
-`Apart` when the forward mate's clip-extended span (its alignment extended by
-its soft clips) ends before the reverse mate's begins — the reads cannot share
-a base; `Unpaired(Outward)` when the reverse mate's clip-extended span ends
-before the forward mate's begins, which a fragment read inward from both ends
-cannot produce; `Inconsistent` when some candidate offset has at least
-`min_overlap` compared positions — the alignments say the reads overlap but no
-offset makes their bases agree; and otherwise `TooShort` — the alignments say
-the reads share fewer than `min_overlap` compared positions, too few to check.
-Geometry is consulted only here, after the search, because a hidden indel moves
-a clip-extended span by its length.
+r[mate_registration.registered]
+Otherwise the result MUST be `Registered` with the best offset.
+
+## Outcomes when nothing scores
+
+r[mate_registration.no_fit+2]
+When the best offset scores below `min_score`, or no offset is considered, the
+result MUST be, in this order: `Apart` when the forward mate's clip-extended
+span (its alignment extended by its soft clips) ends before the reverse mate's
+begins — the reads cannot share a base; `Unpaired(Outward)` when the reverse
+mate's clip-extended span ends before the forward mate's begins;
+`Inconsistent` when some implied offset has at least `min_score` compared
+positions — the alignments say the mates share enough bases to decide, but no
+offset's bases agree; and otherwise `TooShort` — the implied offsets compare
+fewer than `min_score` positions, too few ever to reach the score. Geometry is
+consulted only here, because a hidden indel moves a clip-extended span by its
+length.
+
+## Limits
+
+r[mate_registration.limits]
+Two classes of pair are beyond what registration decides, and the
+documentation MUST state them. (1) An offset farther than `max_shift` from
+every implied offset is never weighed, and a tandem repeat whose unit exceeds
+`max_shift` is not seen by r[`mate_registration.periodic+3`]: a tract-length
+difference of such a repeat may be registered at the offset the alignments
+imply. (2) An alternative offset supported by less than `rival_score` cannot be
+told from chance: when the true offset scores below `rival_score` (a true
+overlap of a few bases, or one that sequencing errors cut below the threshold)
+and the template shows no further copy, the pair may be registered at the
+offset its alignments imply. Outside these two classes a `Registered` result
+MUST carry the true offset.
 
 ## Using a registration
 
-r[mate_registration.pairs]
+r[mate_registration.pairs+2]
 `Registration::pairs()` MUST yield `(forward index, reverse index)` for exactly
-the overlap, in forward order. `mismatches()` MUST count the mismatches among compared positions, and
-`low_quality_mismatches()` the positions where both bases are A, C, G or T and
-differ but a base quality is below `min_base_quality`. `partner(of, q)` MUST map a query index of either
-mate to its partner's, or `None` outside the overlap or for a record that is
-not one of the two. `template(of)` MUST return the query range of that mate
-that reads template: `[0, min(forward_len, d + reverse_len))` for the forward
-mate, `[max(0, -d), reverse_len)` for the reverse mate.
+the overlap, in forward order. `compared()`, `mismatches()` and `score()` MUST
+be the registered offset's compared positions, disagreements among them, and
+score; `low_quality_mismatches()` the overlap positions where both bases are
+A, C, G or T and differ but a base quality is below `min_base_quality`.
+`partner(of, q)` MUST map a query index of either mate to its partner's, or
+`None` outside the overlap or for a record that is not one of the two.
+`template(of)` MUST return the query range of that mate that reads template:
+`[0, min(forward_len, d + reverse_len))` for the forward mate,
+`[max(0, -d), reverse_len)` for the reverse mate. A `Registration` refers to
+records by index and describes the store as it was when it was computed;
+reordering or deduplicating the store invalidates it.
 
 ## Parameters and cost
 
-r[mate_registration.params]
-`RegistrationParams` MUST hold `min_overlap`, `min_base_quality`, the mismatch
-allowance, `max_shift`, `max_period` and `ambiguity_margin`. The defaults are
-10, Q20, 10 % but at least 1, 64, 8 and 1. `min_overlap` counts compared
-positions only, and is at least one whatever the parameter says. They are provisional until measured on real
-libraries, and the documentation MUST say so.
+r[mate_registration.params+2]
+`RegistrationParams` MUST hold `min_score`, `rival_score`, `min_base_quality`
+and `max_shift`, with defaults 12, 8, Q20 and 64, and MUST be constructible
+outside the crate through `Default`. `min_score` 12 asks for odds of `4^12`
+(about 17 million) to one that the mates share the template at the best
+offset, against about 130 offsets considered at the default `max_shift`;
+`rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
+as support. Both are provisional until measured on real libraries, and the
+documentation MUST say so. Every value is accepted, and
+r[`mate_registration.limits`] holds for every value.
 
-r[mate_registration.cost]
-For two gapless, unclipped alignments with an acceptable offset, registration
-MUST cost one pass over the overlap plus the ambiguity check, which stops
-scoring a shifted offset as soon as it cannot be a contender. It MUST NOT
-allocate on the heap for CIGARs of up to four aligned blocks each.
+r[mate_registration.cost+2]
+For two 150 bp mates, registration SHOULD take under a microsecond. Scoring an
+offset MUST stop as soon as it can no longer reach `min(rival_score,
+min_score)`, and checking a period MUST stop as soon as no window can reach
+`rival_score` or a disagreement-free copy. Registration MUST NOT allocate on
+the heap for reads of up to 300 bases and CIGARs of up to four aligned blocks
+each.
