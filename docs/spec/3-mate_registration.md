@@ -147,18 +147,20 @@ length.
 
 ## Limits
 
-r[mate_registration.limits]
+r[mate_registration.limits+2]
 Two classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
-every implied offset is never weighed, and a tandem repeat whose unit exceeds
-`max_shift` is not seen by r[`mate_registration.periodic+3`]: a tract-length
-difference of such a repeat may be registered at the offset the alignments
-imply. (2) An alternative offset supported by less than `rival_score` cannot be
-told from chance: when the true offset scores below `rival_score` (a true
-overlap of a few bases, or one that sequencing errors cut below the threshold)
-and the template shows no further copy, the pair may be registered at the
-offset its alignments imply. Outside these two classes a `Registered` result
-MUST carry the true offset.
+every implied offset, or one at which the mates share no base, is never
+weighed; in particular a tandem repeat whose unit exceeds `max_shift` is not
+seen by r[`mate_registration.periodic+3`], and a tract-length difference of
+such a repeat moves the true offset out of reach. (2) An alternative offset
+supported by less than `rival_score` cannot be told from chance: when the true
+offset scores below `rival_score` (a true overlap of a few bases, or one that
+sequencing errors cut below the threshold), nothing stops another offset from
+being registered. In either class the pair may be registered at another
+considered offset — usually one its alignments imply, but not always: inside a
+tandem repeat two reads can be identical at an offset neither alignment names.
+Outside these two classes a `Registered` result MUST carry the true offset.
 
 ## Using a registration
 
@@ -187,7 +189,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits`] holds for every value.
+r[`mate_registration.limits+2`] holds for every value.
 
 r[mate_registration.cost+2]
 For two 150 bp mates, registration SHOULD take under a microsecond. Scoring an
