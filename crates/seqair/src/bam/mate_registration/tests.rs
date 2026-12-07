@@ -2220,7 +2220,10 @@ fn min_score_zero_is_not_outward_without_read_through() {
 // r[verify mate_registration.limits+3]
 /// The alignments are a witness: when the true offset is an implied one and
 /// the bases do not contradict it (it scores at least 0, or pairs nothing),
-/// the pair is registered there or not at all.
+/// no offset the alignments do not imply is registered. Another implied
+/// offset can be (limit 2): a forward mate spelled `1M23D2M22S` against a
+/// 2-base reverse mate implies 1 (the truth, pairing only Q0 bases) and 24,
+/// which pairs one agreeing base and is registered at a `min_score` of 1.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn an_implied_truth_the_bases_do_not_contradict_is_never_overruled(tc: TestCase) {
     let params = draw_params(&tc);
@@ -2233,7 +2236,11 @@ fn an_implied_truth_the_bases_do_not_contradict_is_never_overruled(tc: TestCase)
         return;
     }
     if let MateRegistration::Registered(reg) = built.register(&params) {
-        assert_eq!(reg.offset(), truth);
+        assert!(
+            reg.offset() == truth || implied_offsets(&built).contains(&reg.offset()),
+            "registered {} instead of {truth}",
+            reg.offset()
+        );
     }
 }
 
