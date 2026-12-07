@@ -1308,7 +1308,7 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
 // r[verify mate_registration.best+2]
 // r[verify mate_registration.ambiguity+3]
 // r[verify mate_registration.periodic+3]
-// r[verify mate_registration.outward]
+// r[verify mate_registration.outward+2]
 // r[verify mate_registration.registered]
 // r[verify mate_registration.no_fit+2]
 /// The whole decision equals the spec read plainly, over the whole domain.
@@ -1414,7 +1414,7 @@ fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
 
 // r[verify mate_registration.best+2]
 // r[verify mate_registration.registered]
-// r[verify mate_registration.outward]
+// r[verify mate_registration.outward+2]
 // r[verify mate_registration.candidates+2]
 /// Completeness where nothing but the truth can score: on a de Bruijn
 /// universe with clean reads, the pair is registered at the true offset
@@ -1832,7 +1832,7 @@ fn a_read_through_pair_pairs_only_template_bases() {
     assert_eq!(reg.partner(ri(7), QPos::ZERO), None, "not one of the mates");
 }
 
-// r[verify mate_registration.outward]
+// r[verify mate_registration.outward+2]
 /// The same fragment with the adapters aligned as matches: at the true
 /// offset 50 aligned bases of each mate are read-through, which a pair read
 /// inward cannot produce.
@@ -2184,4 +2184,17 @@ fn a_tie_for_best_is_ambiguous_below_rival_score() {
     assert_eq!(evidence(&built, 23, &params).unwrap().score(), 3);
     assert_eq!(evidence(&built, 27, &params).unwrap().score(), 3);
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.outward+2]
+/// A plain 50-base overlap without read-through is registered at
+/// `min_score` 0: outward needs at least one aligned read-through base.
+#[test]
+fn min_score_zero_is_not_outward_without_read_through() {
+    let case = Case::clean(150, 150, 250, xorshift_bases(15, 400));
+    let built = build(&case, Layout::default(), &[]);
+    let params = RegistrationParams { min_score: 0, ..RegistrationParams::default() };
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 100);
 }
