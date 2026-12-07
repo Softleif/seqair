@@ -90,7 +90,7 @@ r[mate_registration.best+2]
 The *best* offset is a considered offset with the highest score. If its score
 is below `min_score`, nothing is registered (r[`mate_registration.no_fit+2`]).
 
-r[mate_registration.ambiguity+3]
+r[mate_registration.ambiguity+4]
 If any other considered offset scores at least `min(rival_score, best score)`,
 the result MUST be `Ambiguous`: the bases support that offset too, and an
 offset that ties the best one is supported as well as it is, whatever
@@ -98,6 +98,16 @@ offset that ties the best one is supported as well as it is, whatever
 the best score: in a tandem repeat an offset that pairs more positions gains a
 unit's worth of agreements for free, so a large lead is no evidence against
 the shorter one.
+
+The alignments are a second witness. If the best offset is not an implied
+one, the result MUST be `Ambiguous` unless every implied offset scores below
+0, that is, the bases contradict each of them; an implied offset at which no
+position is compared (the mates share no base there, or none is comparable)
+scores 0 and is not contradicted. An implied offset the bases do not
+contradict may be the true one: when each mate sees about one copy of a
+repeat, a one-unit contraction allele gives identical reads and identical
+alignments, so the bases cannot overrule the reference geometry. A best offset
+that is itself implied is not affected.
 
 r[mate_registration.periodic+3]
 The bases can exclude another offset only through disagreements at positions
@@ -121,7 +131,7 @@ fewer copy explains the reads as well, and the molecule's tract length is not
 known.
 
 r[mate_registration.outward+2]
-A pair whose best offset passes r[`mate_registration.ambiguity+3`] and
+A pair whose best offset passes r[`mate_registration.ambiguity+4`] and
 r[`mate_registration.periodic+3`] MUST be `Unpaired(Outward)` when that offset
 makes at least `max(min_score, 1)` bases of either mate read-through that its
 CIGAR aligns (M/=/X); without one such base nothing says the mates face
@@ -155,20 +165,22 @@ length.
 
 ## Limits
 
-r[mate_registration.limits+2]
+r[mate_registration.limits+3]
 Two classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
 every implied offset, or one at which the mates share no base, is never
-weighed; in particular a tandem repeat whose unit exceeds `max_shift` is not
-seen by r[`mate_registration.periodic+3`], and a tract-length difference of
-such a repeat moves the true offset out of reach. (2) An alternative offset
-supported by less than `rival_score` cannot be told from chance: when the true
-offset scores below `rival_score` (a true overlap of a few bases, or one that
-sequencing errors cut below the threshold), nothing stops another offset from
-being registered. In either class the pair may be registered at another
-considered offset — usually one its alignments imply, but not always: inside a
-tandem repeat two reads can be identical at an offset neither alignment names.
-Outside these two classes a `Registered` result MUST carry the true offset.
+weighed; in particular a tract-length difference of a tandem repeat whose unit
+exceeds `max_shift` moves the true offset out of reach. (2) A true offset that
+scores below `rival_score` cannot be told from chance unless the alignments
+name it and the bases do not contradict it: when it is not an implied offset,
+when the bases contradict it (it scores below 0), or when another implied
+offset is the best, another considered offset may be registered.
+r[`mate_registration.periodic+3`] sees a repeat only through a window, and a
+period has a window only when the template reaches about two periods around
+the overlap: a repeat of two or three copies is invisible to it at any unit,
+and there the alignment witness of r[`mate_registration.ambiguity+4`] is the
+only guard. Outside these two classes a `Registered` result MUST carry the
+true offset.
 
 ## Using a registration
 
@@ -197,7 +209,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits+2`] holds for every value.
+r[`mate_registration.limits+3`] holds for every value.
 
 r[mate_registration.ambiguity_rate]
 At the default parameters, two 150-base mates of pseudo-random sequence,
