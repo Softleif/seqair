@@ -155,8 +155,7 @@ impl Case {
 
     fn positions(&self, start: u32, len: u32, al: Aligner) -> Vec<Option<i64>> {
         let t_of = |i: u32| self.template_pos(start, i);
-        let gapped: Vec<Option<i64>> =
-            (0..len).map(|i| t_of(i).and_then(|t| true_ref(self.indel, t))).collect();
+        let gapped: Vec<Option<i64>> = (0..len).map(|i| true_ref(self.indel, t_of(i)?)).collect();
         let spelled: Vec<Option<i64>> = match (al.spelling, self.indel) {
             (Spelling::Gapped, _) | (_, None) => gapped.clone(),
             (Spelling::ClipBeyond, Some(indel)) => {
@@ -167,9 +166,7 @@ impl Case {
                     (Indel::Insertion { at, len }, Anchor::End) => t >= at + len,
                     (Indel::Deletion { at, .. }, Anchor::End) => t >= at,
                 };
-                (0..len)
-                    .map(|i| t_of(i).filter(|&t| keeps(t)).and_then(|t| true_ref(self.indel, t)))
-                    .collect()
+                (0..len).map(|i| true_ref(self.indel, t_of(i).filter(|&t| keeps(t))?)).collect()
             }
             (Spelling::Ungapped, Some(_)) => {
                 let placed = |i: &u32| gapped[*i as usize].is_some();
@@ -278,8 +275,15 @@ fn cigar_from_positions(positions: &[Option<i64>]) -> (i64, Vec<CigarOp>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tweak {
     None,
-    SameStrand { reverse: bool },
-    HardClip { forward: bool, at_start: bool },
+    SameStrand {
+        reverse: bool,
+    },
+    HardClip {
+        forward: bool,
+        at_start: bool,
+    },
+    /// Move the forward mate's alignment this far right.
+    MoveForward(i64),
 }
 
 struct Built {
@@ -310,6 +314,7 @@ fn build(case: &Case, reverse_first: bool, tweak: Tweak) -> Built {
         Tweak::SameStrand { reverse } => (reverse, reverse),
         _ => (false, true),
     };
+    let fstart = if let Tweak::MoveForward(by) = tweak { fstart + by } else { fstart };
     let fpos0 = Pos0::new(u32::try_from(fstart).unwrap()).unwrap();
     let rpos0 = Pos0::new(u32::try_from(rstart).unwrap()).unwrap();
     let mut store = RecordStore::new();
@@ -410,12 +415,62 @@ fn bases_decide(built: &Built, case: &Case, params: &RegistrationParams) -> bool
     let others_unacceptable = (-i64::from(case.reverse_len) + 1..i64::from(case.forward_len))
         .filter(|&o| o != d)
         .all(|o| oracle_score(built, o, params).is_none_or(|s| !acceptable(params, s)));
-    let shifts_told_apart =
-        (1..=i64::from(params.max_period)).flat_map(|p| [d - p, d + p]).all(|o| {
-            oracle_score(built, o, params)
-                .is_none_or(|s| !(fits(params, s) && s.1 <= best.1 + params.ambiguity_margin))
-        });
+    // The overlap alone must tell `d` from `d ± p`: compare the overlap with
+    // itself shifted by `p`, forward base `j` against the reverse base that
+    // read template position `j - p` (or `j + p`).
+    let [f, r] = &built.seqs;
+    let [fq, rq] = &built.quals;
+    let min_q = params.min_base_quality.as_byte();
+    let shared =
+        case.template_len.saturating_sub(case.reverse_len)..case.forward_len.min(case.template_len);
+    let partner = |j: u32| (i64::from(j) - d) as usize;
+    let shifts_told_apart = (1..=params.max_period).all(|p| {
+        [(p, 0), (0, p)].into_iter().all(|(up, down)| {
+            let (mut any, mut compared, mut mismatches) = (false, 0u32, 0u32);
+            for j in shared.start + up..shared.end.saturating_sub(down) {
+                let other = partner(j + down - up);
+                any = true;
+                let (a, b) = (f[j as usize], r[other]);
+                if ACGT.contains(&a)
+                    && ACGT.contains(&b)
+                    && fq[j as usize] >= min_q
+                    && rq[other] >= min_q
+                {
+                    compared += 1;
+                    mismatches += u32::from(a != b);
+                }
+            }
+            !any || !(fits(params, (compared, mismatches))
+                && mismatches <= best.1 + params.ambiguity_margin)
+        })
+    });
     others_unacceptable && shifts_told_apart
+}
+
+/// The offsets the two CIGARs propose, one per pair of aligned blocks.
+fn alignment_offsets(built: &Built) -> Vec<i64> {
+    let diagonals = |idx: RecordIdx, cigar: &[CigarOp]| {
+        let mut reference = i64::from(built.store.record(idx).unwrap().pos.as_u32());
+        let mut query = 0i64;
+        let mut out = Vec::new();
+        for op in cigar {
+            let len = i64::from(op.len());
+            match op.op_type() {
+                CigarOpType::Match => {
+                    out.push(reference - query);
+                    reference += len;
+                    query += len;
+                }
+                CigarOpType::Insertion | CigarOpType::SoftClip => query += len,
+                CigarOpType::Deletion => reference += len,
+                _ => {}
+            }
+        }
+        out
+    };
+    let forward = diagonals(built.forward, &built.cigars[0]);
+    let reverse = diagonals(built.reverse, &built.cigars[1]);
+    forward.iter().flat_map(|f| reverse.iter().map(move |r| r - f)).collect()
 }
 
 fn xorshift_bases(seed: u64, len: usize) -> Vec<IupacBase> {
@@ -617,6 +672,11 @@ fn a_registration_is_never_a_wrong_offset(tc: TestCase) {
 /// Completeness: when the bases alone decide the offset (checked by brute
 /// force over every offset), registration finds it, however the alignments
 /// are spelled — an indel hidden under a clip or aligned through included.
+///
+/// Except where the search is not allowed to run: two unclipped, gapless
+/// alignments propose one offset, and when an indel aligned through with
+/// mismatches makes that offset wrong, the result is a refusal, not a
+/// registration.
 #[hegel::test]
 fn decidable_overlaps_are_registered(tc: TestCase) {
     let params = RegistrationParams::default();
@@ -627,6 +687,17 @@ fn decidable_overlaps_are_registered(tc: TestCase) {
     let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
     note_cigars(&tc, &built);
     tc.assume(bases_decide(&built, &case, &params));
+    let proposed = alignment_offsets(&built);
+    if !proposed.contains(&case.true_offset()) {
+        let plain =
+            built.cigars.iter().all(|c| c.iter().all(|op| op.op_type() == CigarOpType::Match));
+        tc.assume(!plain);
+        // The search tries at most `4 * (2 * max_shift + 1)` offsets here (two
+        // blocks per mate at most), so it asks for at most five more compared
+        // positions than `min_overlap`.
+        let (compared, _) = oracle_score(&built, case.true_offset(), &params).unwrap();
+        tc.assume(compared >= params.min_overlap + 5);
+    }
     let result = built.store.register_mates(built.forward, built.reverse, &params);
     let MateRegistration::Registered(reg) = result else {
         panic!("expected a registration, got {result:?}");
@@ -972,4 +1043,26 @@ fn the_default_allowance_is_ten_percent_but_at_least_one() {
     assert_eq!(allowance.allowed(19), 1);
     assert_eq!(allowance.allowed(20), 2);
     assert_eq!(allowance.allowed(130), 13);
+}
+
+// r[verify mate_registration.no_fit]
+// r[verify mate_registration.unpaired]
+/// A reverse mate wholly before its forward mate faces outward.
+#[test]
+fn an_outward_pair_is_refused() {
+    let case = Case {
+        forward_len: 50,
+        reverse_len: 50,
+        template_len: 80,
+        universe: xorshift_bases(0x07, 180),
+        indel: None,
+        forward: PLAIN,
+        reverse: PLAIN,
+        errors: vec![],
+    };
+    let built = build(&case, false, Tweak::MoveForward(200));
+    assert_eq!(
+        built.store.register_mates(built.reverse, built.forward, &RegistrationParams::default()),
+        MateRegistration::Unpaired(UnpairedReason::Outward)
+    );
 }

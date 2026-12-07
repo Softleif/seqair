@@ -8,9 +8,10 @@
 //! mates differently, and a caller pairing up the twice-read bases must not
 //! inherit that disagreement. See `docs/spec/3-mate_registration.md`.
 
-use super::record_idx::RecordIdx;
+use super::cigar::{CigarOp, CigarOpType};
+use super::record_idx::{RecordIdx, RecordRef};
 use super::record_store::RecordStore;
-use seqair_types::{BaseQuality, QPos};
+use seqair_types::{BaseQuality, IupacBase, QPos, SmallVec};
 use std::ops::Range;
 
 // r[impl mate_registration.params]
@@ -33,8 +34,8 @@ pub struct RegistrationParams {
     /// The longest repeat unit whose shifts the overlap must rule out.
     /// Default 8.
     pub max_period: u32,
-    /// A runner-up this close to the best offset, in mismatches, makes the
-    /// result ambiguous. Default 1.
+    /// A shift of the offset by a period that comes this close to it, in
+    /// mismatches over the overlap, makes the result ambiguous. Default 1.
     pub ambiguity_margin: u32,
 }
 
@@ -183,7 +184,8 @@ impl Registration {
     /// forward order.
     pub fn pairs(&self) -> impl ExactSizeIterator<Item = (QPos, QPos)> + use<> {
         let reverse_start = self.reverse_index(self.overlap.start).unwrap_or_default();
-        let reverse_end = reverse_start.saturating_add(self.overlap.len() as u32);
+        let reverse_end =
+            reverse_start.saturating_add(self.overlap.end.saturating_sub(self.overlap.start));
         self.overlap
             .clone()
             .zip(reverse_start..reverse_end)
@@ -237,11 +239,369 @@ impl<U> RecordStore<U> {
     /// and `docs/spec/3-mate_registration.md` for the rules.
     pub fn register_mates(
         &self,
-        _a: RecordIdx,
-        _b: RecordIdx,
-        _params: &RegistrationParams,
+        a: RecordIdx,
+        b: RecordIdx,
+        params: &RegistrationParams,
     ) -> MateRegistration {
-        MateRegistration::TooShort
+        match Pair::new(self, a, b, params.min_base_quality) {
+            Ok(pair) => pair.register(params),
+            Err(reason) => MateRegistration::Unpaired(reason),
+        }
+    }
+}
+
+/// One mate, as registration reads it.
+struct Mate {
+    idx: RecordIdx,
+    /// `reference - query` of each aligned block, deduplicated: the
+    /// diagonal on which the block lies.
+    diagonals: SmallVec<i64, 8>,
+    /// First and last (inclusive) reference position of the alignment
+    /// extended by its soft clips.
+    span: (i64, i64),
+    clipped_or_gapped: bool,
+}
+
+impl Mate {
+    fn new<U>(rec: RecordRef<'_, U>, diagonals: SmallVec<i64, 8>) -> Self {
+        Self {
+            idx: rec.idx(),
+            diagonals,
+            span: (
+                rec.pos.as_i64().saturating_sub(i64::from(rec.leading_soft_clip)),
+                rec.end_pos.as_i64().saturating_add(i64::from(rec.trailing_soft_clip)),
+            ),
+            clipped_or_gapped: rec.leading_soft_clip > 0
+                || rec.trailing_soft_clip > 0
+                || rec.indel_bases > 0,
+        }
+    }
+}
+
+// r[impl mate_registration.candidates]
+/// The diagonals of `cigar`'s aligned blocks, for an alignment starting at
+/// `pos`.
+fn diagonals(pos: i64, cigar: &[CigarOp]) -> SmallVec<i64, 8> {
+    let (mut reference, mut query) = (pos, 0i64);
+    let mut out = SmallVec::new();
+    for op in cigar {
+        let len = i64::from(op.len());
+        let aligned = matches!(
+            op.op_type(),
+            CigarOpType::Match | CigarOpType::SeqMatch | CigarOpType::SeqMismatch
+        );
+        let diagonal = reference.saturating_sub(query);
+        if aligned && len > 0 && !out.contains(&diagonal) {
+            out.push(diagonal);
+        }
+        if op.consumes_ref() {
+            reference = reference.saturating_add(len);
+        }
+        if op.consumes_query() {
+            query = query.saturating_add(len);
+        }
+    }
+    out
+}
+
+/// What one offset's overlap shows.
+#[derive(Debug, Default, Clone, Copy)]
+struct Score {
+    compared: u32,
+    mismatches: u32,
+    low_quality_mismatches: u32,
+}
+
+/// The two reads' bases and qualities, forward first.
+struct Reads<'s> {
+    forward: &'s [IupacBase],
+    forward_qual: &'s [BaseQuality],
+    reverse: &'s [IupacBase],
+    reverse_qual: &'s [BaseQuality],
+    min_quality: u8,
+}
+
+/// How many positions [`Reads::score`] runs between checks of its cap: long
+/// enough for the loop body to stay branch-free, short enough that a shifted
+/// offset is abandoned early.
+const CAP_CHECK_STRIDE: usize = 16;
+
+impl Reads<'_> {
+    // r[impl mate_registration.offset]
+    /// The overlap at offset `d` in forward coordinates, `None` when empty.
+    fn overlap(&self, d: i64) -> Option<Range<u32>> {
+        let forward_len = i64::try_from(self.forward.len()).ok()?;
+        let reverse_len = i64::try_from(self.reverse.len()).ok()?;
+        let start = d.max(0);
+        let end = forward_len.min(d.saturating_add(reverse_len));
+        (start < end).then_some(u32::try_from(start).ok()?..u32::try_from(end).ok()?)
+    }
+
+    /// The score of offset `d` over its whole overlap; `None` when the reads
+    /// do not overlap at `d`, or once more than `cap` mismatches are seen.
+    fn score(&self, d: i64, cap: u32) -> Option<Score> {
+        self.score_in(d, self.overlap(d)?, cap)
+    }
+
+    // r[impl mate_registration.scoring]
+    // r[impl mate_registration.cost]
+    /// The score of offset `d` over the forward indices `within`, which must
+    /// lie in its overlap; `None` when they do not, or once more than `cap`
+    /// mismatches are seen.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "each count is at most the overlap's length, a u32"
+    )]
+    fn score_in(&self, d: i64, within: Range<u32>, cap: u32) -> Option<Score> {
+        let reverse_start = usize::try_from(i64::from(within.start).checked_sub(d)?).ok()?;
+        let n = within.len();
+        let start = within.start as usize;
+        let forward = self.forward.get(start..)?.get(..n)?;
+        let forward_qual = self.forward_qual.get(start..)?.get(..n)?;
+        let reverse = self.reverse.get(reverse_start..)?.get(..n)?;
+        let reverse_qual = self.reverse_qual.get(reverse_start..)?.get(..n)?;
+        let mut score = Score::default();
+        let chunks = forward
+            .chunks(CAP_CHECK_STRIDE)
+            .zip(forward_qual.chunks(CAP_CHECK_STRIDE))
+            .zip(reverse.chunks(CAP_CHECK_STRIDE))
+            .zip(reverse_qual.chunks(CAP_CHECK_STRIDE));
+        for (((f, fq), r), rq) in chunks {
+            for (((a, qa), b), qb) in f.iter().zip(fq).zip(r).zip(rq) {
+                let (a, b) = (a.code(), b.code());
+                // A, C, G and T are the one-bit codes.
+                let bases = (a.count_ones() == 1) & (b.count_ones() == 1);
+                let differ = bases & (a != b);
+                let good = (qa.as_byte() >= self.min_quality) & (qb.as_byte() >= self.min_quality);
+                score.compared += u32::from(bases & good);
+                score.mismatches += u32::from(differ & good);
+                score.low_quality_mismatches += u32::from(differ & !good);
+            }
+            if score.mismatches > cap {
+                return None;
+            }
+        }
+        Some(score)
+    }
+}
+
+/// Two records that passed the preconditions, forward mate first.
+struct Pair<'s> {
+    forward: Mate,
+    reverse: Mate,
+    reads: Reads<'s>,
+}
+
+impl<'s> Pair<'s> {
+    // r[impl mate_registration.unpaired]
+    fn new<U>(
+        store: &'s RecordStore<U>,
+        a: RecordIdx,
+        b: RecordIdx,
+        min_quality: BaseQuality,
+    ) -> Result<Self, UnpairedReason> {
+        let ra = store.record(a).ok_or(UnpairedReason::MissingRecord)?;
+        let rb = store.record(b).ok_or(UnpairedReason::MissingRecord)?;
+        if ra.mate_idx() != Some(b) {
+            return Err(UnpairedReason::NotMates);
+        }
+        if ra.flags.is_reverse() == rb.flags.is_reverse() {
+            return Err(UnpairedReason::SameStrand);
+        }
+        let (forward, reverse) = if ra.flags.is_reverse() { (rb, ra) } else { (ra, rb) };
+        let hard_clipped = |rec: &RecordRef<'s, U>| {
+            rec.cigar().iter().any(|op| op.op_type() == CigarOpType::HardClip)
+        };
+        if hard_clipped(&forward) || hard_clipped(&reverse) {
+            return Err(UnpairedReason::HardClipped);
+        }
+        if forward.seq().is_empty() || reverse.seq().is_empty() {
+            return Err(UnpairedReason::NoSequence);
+        }
+        let forward_diagonals = diagonals(forward.pos.as_i64(), forward.cigar());
+        let reverse_diagonals = diagonals(reverse.pos.as_i64(), reverse.cigar());
+        if forward_diagonals.is_empty() || reverse_diagonals.is_empty() {
+            return Err(UnpairedReason::NoAlignedBlock);
+        }
+        Ok(Self {
+            reads: Reads {
+                forward: forward.seq(),
+                forward_qual: forward.qual(),
+                reverse: reverse.seq(),
+                reverse_qual: reverse.qual(),
+                min_quality: min_quality.as_byte(),
+            },
+            forward: Mate::new(forward, forward_diagonals),
+            reverse: Mate::new(reverse, reverse_diagonals),
+        })
+    }
+
+    fn register(&self, params: &RegistrationParams) -> MateRegistration {
+        let min_compared = params.min_overlap.max(1);
+        let allowance = params.mismatches;
+        let acceptable =
+            |s: &Score| s.compared >= min_compared && s.mismatches <= allowance.allowed(s.compared);
+
+        let mut candidates: SmallVec<i64, 16> = SmallVec::new();
+        for f in &self.forward.diagonals {
+            for r in &self.reverse.diagonals {
+                let d = r.saturating_sub(*f);
+                if !candidates.contains(&d) {
+                    candidates.push(d);
+                }
+            }
+        }
+
+        let mut fitting: SmallVec<(i64, Score), 4> = SmallVec::new();
+        let mut alignments_overlap = false;
+        for &d in &candidates {
+            if let Some(score) = self.reads.score(d, u32::MAX) {
+                alignments_overlap |= score.compared >= min_compared;
+                if acceptable(&score) {
+                    fitting.push((d, score));
+                }
+            }
+        }
+
+        // r[impl mate_registration.search]
+        if fitting.is_empty() && (self.forward.clipped_or_gapped || self.reverse.clipped_or_gapped)
+        {
+            self.search(&candidates, params, &mut fitting);
+        }
+
+        // r[impl mate_registration.best]
+        // r[impl mate_registration.ambiguity]
+        let (best, best_score) = match &*fitting {
+            [] => return self.no_fit(alignments_overlap),
+            [one] => *one,
+            [_, _, ..] => return MateRegistration::Ambiguous,
+        };
+        let contender_cap = best_score.mismatches.saturating_add(params.ambiguity_margin);
+
+        let Some(overlap) = self.reads.overlap(best) else {
+            return MateRegistration::TooShort;
+        };
+
+        // r[impl mate_registration.periodic]
+        for p in 1..=params.max_period {
+            // Shifted by `+p`, forward `j` meets the partner of `j - p`; by
+            // `-p`, that of `j + p`. Both must lie in the overlap.
+            let up = overlap.start.saturating_add(p)..overlap.end;
+            let down = overlap.start..overlap.end.saturating_sub(p);
+            let shifts = [
+                (best.saturating_add(i64::from(p)), up),
+                (best.saturating_sub(i64::from(p)), down),
+            ];
+            for (shifted, within) in shifts {
+                if within.is_empty() {
+                    continue;
+                }
+                let contends = self
+                    .reads
+                    .score_in(shifted, within, contender_cap)
+                    .is_some_and(|s| s.mismatches <= allowance.allowed(s.compared));
+                if contends {
+                    return MateRegistration::Ambiguous;
+                }
+            }
+        }
+
+        MateRegistration::Registered(Registration {
+            forward: self.forward.idx,
+            reverse: self.reverse.idx,
+            offset: best,
+            forward_len: u32::try_from(self.reads.forward.len()).unwrap_or(u32::MAX),
+            reverse_len: u32::try_from(self.reads.reverse.len()).unwrap_or(u32::MAX),
+            overlap,
+            compared: best_score.compared,
+            mismatches: best_score.mismatches,
+            low_quality_mismatches: best_score.low_quality_mismatches,
+        })
+    }
+
+    /// Score every offset within `max_shift` of a candidate, once each, and
+    /// keep the acceptable ones.
+    ///
+    /// Trying many offsets invites a chance fit, so the search asks for one
+    /// more compared position per factor of four in the number of offsets it
+    /// tries: a random base matches with probability 1/4.
+    fn search(
+        &self,
+        candidates: &[i64],
+        params: &RegistrationParams,
+        fitting: &mut SmallVec<(i64, Score), 4>,
+    ) {
+        let min_compared = params.min_overlap.max(1);
+        // Offsets whose overlap is at least `min_compared` long.
+        let (Ok(forward_len), Ok(reverse_len)) =
+            (i64::try_from(self.reads.forward.len()), i64::try_from(self.reads.reverse.len()))
+        else {
+            return;
+        };
+        let lowest = i64::from(min_compared).saturating_sub(reverse_len);
+        let highest = forward_len.saturating_sub(i64::from(min_compared));
+        let shift = i64::from(params.max_shift);
+        let mut sorted: SmallVec<i64, 16> = candidates.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut windows: SmallVec<(i64, i64), 16> = SmallVec::new();
+        let mut next = lowest;
+        for c in sorted {
+            let from = c.saturating_sub(shift).max(next);
+            let to = c.saturating_add(shift).min(highest);
+            if from <= to {
+                windows.push((from, to));
+                next = to.saturating_add(1);
+            }
+        }
+        let tried: u64 = windows
+            .iter()
+            .map(|&(from, to)| {
+                u64::try_from(to.saturating_sub(from)).unwrap_or(0).saturating_add(1)
+            })
+            .sum();
+        let mut extra = 0u32;
+        while 4u64.saturating_pow(extra) < tried {
+            extra = extra.saturating_add(1);
+        }
+        let needed = min_compared.saturating_add(extra);
+
+        for (from, to) in windows {
+            for d in from..=to {
+                if candidates.contains(&d) {
+                    continue;
+                }
+                let Some(overlap) = self.reads.overlap(d) else { continue };
+                let len = u32::try_from(overlap.len()).unwrap_or(u32::MAX);
+                if len < needed {
+                    continue;
+                }
+                let Some(score) = self.reads.score(d, params.mismatches.allowed(len)) else {
+                    continue;
+                };
+                if score.compared >= needed
+                    && score.mismatches <= params.mismatches.allowed(score.compared)
+                {
+                    fitting.push((d, score));
+                    if fitting.len() > 1 {
+                        // Ambiguous already; the rest cannot change that.
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // r[impl mate_registration.no_fit]
+    fn no_fit(&self, alignments_overlap: bool) -> MateRegistration {
+        if self.forward.span.1 < self.reverse.span.0 {
+            MateRegistration::Apart
+        } else if self.reverse.span.1 < self.forward.span.0 {
+            MateRegistration::Unpaired(UnpairedReason::Outward)
+        } else if alignments_overlap {
+            MateRegistration::Inconsistent
+        } else {
+            MateRegistration::TooShort
+        }
     }
 }
 
