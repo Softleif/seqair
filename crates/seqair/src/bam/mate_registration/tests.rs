@@ -1,9 +1,14 @@
 //! Mate registration against a generator that builds the truth: a molecule
 //! (template plus the adapters a short fragment reads into), two mates cut
-//! from it, a reference derived from the template, and an aligner that spells
-//! each mate's alignment its own way — gapped, clipped at the indel, or
-//! ungapped through it. The true offset is known from the cut, never from the
-//! alignments.
+//! from it and maybe trimmed at their 5' ends, and an aligner that spells each
+//! mate its own way — gapped, clipped at the indel, or ungapped through it, a
+//! tandem repeat's tract-length difference included. The true offset is known
+//! from the cut, never from the alignments.
+//!
+//! Every oracle reads the stored bases, qualities and CIGARs itself; none
+//! calls into the module under test. The properties on a de Bruijn universe
+//! (no four bases recur) pin the outcome exactly, because there no offset but
+//! the true one, and no shift of the template, can score above 3.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,24 +27,64 @@ use crate::bam::cigar::{CigarOp, CigarOpType, calc_matches_indels, compute_end_p
 use crate::bam::test_util::{ri, tid};
 use hegel::prelude::*;
 use seqair_types::{BamFlags, IupacBase, MappingQuality, Pos0};
+use std::ops::RangeInclusive;
+
+/// Cases per property; `SEQAIR_PINNED_CASES` overrides it.
+const CASES: u64 = 1000;
 
 /// Where the template starts on the reference; far enough from zero that an
 /// adapter aligned leftwards stays on it.
 const BASE0: i64 = 10_000;
 const ACGT: [IupacBase; 4] = [IupacBase::A, IupacBase::C, IupacBase::G, IupacBase::T];
-const MAX_INDEL: u32 = 30;
-const GOOD_QUAL: u8 = 30;
-const POOR_QUAL: u8 = 5;
+const NOT_ACGT: [IupacBase; 12] = [
+    IupacBase::Eq,
+    IupacBase::M,
+    IupacBase::R,
+    IupacBase::S,
+    IupacBase::V,
+    IupacBase::W,
+    IupacBase::Y,
+    IupacBase::H,
+    IupacBase::K,
+    IupacBase::D,
+    IupacBase::B,
+    IupacBase::N,
+];
+const MAX_READ: u32 = 300;
+const NO_QUAL: u8 = 0xFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Forward,
+    Reverse,
+}
+
+impl Side {
+    fn i(self) -> usize {
+        match self {
+            Side::Forward => 0,
+            Side::Reverse => 1,
+        }
+    }
+}
 
 /// The template's difference from the reference, in template coordinates.
 /// Both kinds leave at least one reference-matching template base on each
-/// side, so each mate has a base every aligner places.
+/// side.
 #[derive(Debug, Clone, Copy)]
 enum Indel {
     /// Template bases `at..at + len` are not in the reference.
     Insertion { at: u32, len: u32 },
     /// `len` reference bases are missing from the template before `at`.
     Deletion { at: u32, len: u32 },
+}
+
+impl Indel {
+    fn len(self) -> u32 {
+        match self {
+            Indel::Insertion { len, .. } | Indel::Deletion { len, .. } => len,
+        }
+    }
 }
 
 /// Where template base `t` truly lies on the reference.
@@ -77,85 +122,155 @@ enum Anchor {
 struct Aligner {
     spelling: Spelling,
     anchor: Anchor,
-    /// Align read-through adapter bases as matches instead of clipping them.
-    align_adapter: bool,
+    /// How many read-through bases next to the template it aligns as matches.
+    adapter_aligned: u32,
     lead_clip: u32,
     trail_clip: u32,
+    /// `Some(seed)`: each M block written as runs of `=` and `X`.
+    eqx: Option<u64>,
+    /// Deletions written as reference skips (`N`).
+    refskip: bool,
+    /// A `P` before every insertion and deletion.
+    pad: bool,
 }
 
 const PLAIN: Aligner = Aligner {
     spelling: Spelling::Gapped,
     anchor: Anchor::Start,
-    align_adapter: false,
+    adapter_aligned: 0,
     lead_clip: 0,
     trail_clip: 0,
+    eqx: None,
+    refskip: false,
+    pad: false,
 };
 
-#[derive(Debug, Clone, Copy)]
-enum ErrorKind {
-    /// Another base at good quality: a mismatch that counts.
-    Substitution(u8),
-    N,
-    /// Another base at poor quality: a mismatch that must not count.
-    PoorSubstitution(u8),
+/// How BWA aligns a tract-length variant: each mate gapless and anchored on
+/// its own flank.
+const BWA: [Aligner; 2] = [
+    Aligner { spelling: Spelling::Ungapped, anchor: Anchor::Start, ..PLAIN },
+    Aligner { spelling: Spelling::Ungapped, anchor: Anchor::End, ..PLAIN },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Qual {
+    /// `QUAL` `*`: every byte 0xFF.
+    Missing,
+    Uniform(u8),
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ReadError {
-    forward: bool,
+enum EditKind {
+    /// Another A/C/G/T, `by` steps on.
+    Substitute(u8),
+    /// `N`, an ambiguity code or `=`.
+    Base(IupacBase),
+    /// This base quality (ignored for a read without qualities).
+    Quality(u8),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Edit {
+    side: Side,
+    /// A stored-read index, taken modulo the read's length.
     at: u32,
-    kind: ErrorKind,
+    kind: EditKind,
+}
+
+/// The same wrong base in both mates: at forward index `at` and at the
+/// reverse index offset `truth + shift` pairs with it. Errors that line up
+/// under a wrong offset make it look like a variant the molecule carries.
+#[derive(Debug, Clone, Copy)]
+struct Coincident {
+    at: u32,
+    shift: i64,
+    by: u8,
 }
 
 #[derive(Debug, Clone)]
 struct Case {
+    /// Read lengths before trimming, and the template length.
     forward_len: u32,
     reverse_len: u32,
     template_len: u32,
+    /// Bases removed from each read's 5' end before alignment: the forward
+    /// mate's first stored bases, the reverse mate's last ones.
+    trim: [u32; 2],
     /// `[left adapter: reverse_len][template][right adapter: forward_len]`.
-    /// The forward mate reads `universe[reverse_len..][..forward_len]`, the
-    /// reverse mate `universe[template_len..][..reverse_len]`.
+    /// Untrimmed, the forward mate reads `universe[reverse_len..][..forward_len]`
+    /// and the reverse mate `universe[template_len..][..reverse_len]`.
     universe: Vec<IupacBase>,
     indel: Option<Indel>,
-    forward: Aligner,
-    reverse: Aligner,
-    errors: Vec<ReadError>,
+    aligners: [Aligner; 2],
+    quals: [Qual; 2],
+    edits: Vec<Edit>,
+    coincident: Vec<Coincident>,
 }
 
 impl Case {
+    fn clean(
+        forward_len: u32,
+        reverse_len: u32,
+        template_len: u32,
+        universe: Vec<IupacBase>,
+    ) -> Self {
+        Self {
+            forward_len,
+            reverse_len,
+            template_len,
+            trim: [0, 0],
+            universe,
+            indel: None,
+            aligners: [PLAIN, PLAIN],
+            quals: [Qual::Uniform(30); 2],
+            edits: vec![],
+            coincident: vec![],
+        }
+    }
+
+    fn stored_len(&self, side: Side) -> u32 {
+        match side {
+            Side::Forward => self.forward_len - self.trim[0],
+            Side::Reverse => self.reverse_len - self.trim[1],
+        }
+    }
+
+    /// The universe index of the stored read's first base.
+    fn universe_start(&self, side: Side) -> u32 {
+        match side {
+            Side::Forward => self.reverse_len + self.trim[0],
+            Side::Reverse => self.template_len,
+        }
+    }
+
     fn true_offset(&self) -> i64 {
-        i64::from(self.template_len) - i64::from(self.reverse_len)
+        i64::from(self.template_len) - i64::from(self.reverse_len) - i64::from(self.trim[0])
     }
 
-    fn overlap_len(&self) -> i64 {
-        let (f, r, t) = (
-            i64::from(self.forward_len),
-            i64::from(self.reverse_len),
-            i64::from(self.template_len),
-        );
-        f.min(t) - (t - r).max(0)
+    /// The stored indices of `side` that read template.
+    fn truth_template(&self, side: Side) -> Range<QPos> {
+        let (start, len) = (self.universe_start(side), self.stored_len(side));
+        let template = self.reverse_len..self.reverse_len + self.template_len;
+        let reads: Vec<u32> = (0..len).filter(|i| template.contains(&(start + i))).collect();
+        match (reads.first(), reads.last()) {
+            (Some(&a), Some(&b)) => QPos::new(a)..QPos::new(b + 1),
+            _ => QPos::ZERO..QPos::ZERO,
+        }
     }
 
-    fn forward_template(&self) -> Range<QPos> {
-        QPos::ZERO..QPos::new(self.forward_len.min(self.template_len))
-    }
-
-    fn reverse_template(&self) -> Range<QPos> {
-        QPos::new(self.reverse_len.saturating_sub(self.template_len))..QPos::new(self.reverse_len)
-    }
-
-    /// The template position of read base `i` of the mate starting at
-    /// universe index `start`, `None` for an adapter base.
-    fn template_pos(&self, start: u32, i: u32) -> Option<u32> {
-        let u = start + i;
+    fn template_pos(&self, u: u32) -> Option<u32> {
         (self.reverse_len..self.reverse_len + self.template_len)
             .contains(&u)
             .then(|| u - self.reverse_len)
     }
 
-    fn positions(&self, start: u32, len: u32, al: Aligner) -> Vec<Option<i64>> {
-        let t_of = |i: u32| self.template_pos(start, i);
+    /// The reference position the aligner gives each stored base of `side`.
+    fn positions(&self, side: Side) -> Vec<Option<i64>> {
+        let al = self.aligners[side.i()];
+        let (start, len) = (self.universe_start(side), self.stored_len(side));
+        let t_of = |i: u32| self.template_pos(start + i);
         let gapped: Vec<Option<i64>> = (0..len).map(|i| true_ref(self.indel, t_of(i)?)).collect();
+        let any = |v: &[Option<i64>]| v.iter().any(Option::is_some);
         let spelled: Vec<Option<i64>> = match (al.spelling, self.indel) {
             (Spelling::Gapped, _) | (_, None) => gapped.clone(),
             (Spelling::ClipBeyond, Some(indel)) => {
@@ -173,25 +288,31 @@ impl Case {
                 let anchor = match al.anchor {
                     Anchor::Start => (0..len).find(placed),
                     Anchor::End => (0..len).rev().find(placed),
+                };
+                match anchor {
+                    Some(anchor) => {
+                        let p = gapped[anchor as usize].unwrap();
+                        (0..len)
+                            .map(|i| t_of(i).map(|_| p + i64::from(i) - i64::from(anchor)))
+                            .collect()
+                    }
+                    None => gapped.clone(),
                 }
-                .expect("every mate holds a reference-matching template base");
-                let p = gapped[anchor as usize].unwrap();
-                (0..len).map(|i| t_of(i).map(|_| p + i64::from(i) - i64::from(anchor))).collect()
             }
         };
-        let mut spelled =
-            if spelled.iter().any(Option::is_some) { spelled } else { gapped.clone() };
-        if al.align_adapter {
-            let template: Vec<u32> = (0..len).filter(|&i| t_of(i).is_some()).collect();
-            if let (Some(&first), Some(&last)) = (template.first(), template.last()) {
-                for i in 0..len {
-                    if t_of(i).is_some() {
-                        continue;
-                    }
-                    let anchor = if i < first { first } else { last };
-                    if let Some(p) = spelled[anchor as usize] {
-                        spelled[i as usize] = Some(p + i64::from(i) - i64::from(anchor));
-                    }
+        let mut spelled = if any(&spelled) { spelled } else { gapped.clone() };
+        let template: Vec<u32> = (0..len).filter(|&i| t_of(i).is_some()).collect();
+        if let (Some(&first), Some(&last)) = (template.first(), template.last()) {
+            for i in 0..len {
+                if t_of(i).is_some() {
+                    continue;
+                }
+                let (anchor, distance) =
+                    if i < first { (first, first - i) } else { (last, i - last) };
+                if distance <= al.adapter_aligned
+                    && let Some(p) = spelled[anchor as usize]
+                {
+                    spelled[i as usize] = Some(p + i64::from(i) - i64::from(anchor));
                 }
             }
         }
@@ -202,66 +323,101 @@ impl Case {
                 *p = None;
             }
         }
-        if clipped.iter().any(Option::is_some) { clipped } else { spelled }
+        if any(&clipped) {
+            clipped
+        } else if any(&spelled) {
+            spelled
+        } else {
+            // Nothing the model places (all adapter, or all inserted): aligned
+            // ungapped where the bases would lie without the indel.
+            (0..len)
+                .map(|i| Some(BASE0 + i64::from(start + i) - i64::from(self.reverse_len)))
+                .collect()
+        }
     }
 
     fn reads(&self) -> [(Vec<IupacBase>, Vec<u8>); 2] {
-        let cut = |start: u32, len: u32| {
-            let seq = self.universe[start as usize..(start + len) as usize].to_vec();
-            (seq, vec![GOOD_QUAL; len as usize])
+        let cut = |side: Side| {
+            let (start, len) = (self.universe_start(side) as usize, self.stored_len(side) as usize);
+            let seq = self.universe[start..start + len].to_vec();
+            let q = match self.quals[side.i()] {
+                Qual::Missing => NO_QUAL,
+                Qual::Uniform(q) => q,
+            };
+            (seq, vec![q; len])
         };
-        let mut forward = cut(self.reverse_len, self.forward_len);
-        let mut reverse = cut(self.template_len, self.reverse_len);
-        let rotate = |b: IupacBase, by: u8| {
-            let i = ACGT.iter().position(|&x| x == b).unwrap_or(0);
-            ACGT[(i + usize::from(by)) % 4]
-        };
-        // Errors that introduce the same base in both mates can line up under
-        // a wrong offset and read as a variant the molecule carries; then the
-        // bases rightly favour that offset. Sequencing errors do not conspire,
-        // so the reverse mate's substitutions avoid the forward mate's bases.
-        let mut introduced = Vec::new();
-        let ordered = self
-            .errors
-            .iter()
-            .filter(|e| e.forward)
-            .chain(self.errors.iter().filter(|e| !e.forward));
-        for e in ordered {
-            let (seq, qual) = if e.forward { &mut forward } else { &mut reverse };
-            let at = (e.at as usize) % seq.len();
-            match e.kind {
-                ErrorKind::Substitution(by) if e.forward => {
-                    seq[at] = rotate(seq[at], by);
-                    introduced.push(seq[at]);
-                }
-                ErrorKind::Substitution(by) => {
-                    let original = seq[at];
-                    seq[at] = [by, by % 3 + 1, (by + 1) % 3 + 1]
-                        .into_iter()
-                        .map(|r| rotate(original, r))
-                        .find(|b| !introduced.contains(b))
-                        .unwrap_or(IupacBase::N);
-                }
-                ErrorKind::N => seq[at] = IupacBase::N,
-                ErrorKind::PoorSubstitution(by) => {
-                    seq[at] = rotate(seq[at], by);
-                    qual[at] = POOR_QUAL;
-                }
+        let mut reads = [cut(Side::Forward), cut(Side::Reverse)];
+        for c in &self.coincident {
+            let [(f, _), (r, _)] = &mut reads;
+            let j = c.at as usize % f.len();
+            let k = j as i64 - (self.true_offset() + c.shift);
+            if let Some(k) = usize::try_from(k).ok().filter(|&k| k < r.len()) {
+                let x = rotate(f[j], c.by);
+                f[j] = x;
+                r[k] = x;
             }
         }
-        [forward, reverse]
+        for e in &self.edits {
+            let missing = self.quals[e.side.i()] == Qual::Missing;
+            let (seq, qual) = &mut reads[e.side.i()];
+            let at = e.at as usize % seq.len();
+            match e.kind {
+                EditKind::Substitute(by) => seq[at] = rotate(seq[at], by),
+                EditKind::Base(b) => seq[at] = b,
+                EditKind::Quality(q) if !missing => qual[at] = q,
+                EditKind::Quality(_) => {}
+            }
+        }
+        reads
     }
+}
+
+fn rotate(b: IupacBase, by: u8) -> IupacBase {
+    let i = ACGT.iter().position(|&x| x == b).unwrap_or(0);
+    ACGT[(i + usize::from(by)) % 4]
 }
 
 /// A CIGAR spelling `positions`: unplaced bases outside the placed ones are
 /// soft clips, inside them insertions; jumps are deletions.
-fn cigar_from_positions(positions: &[Option<i64>]) -> (i64, Vec<CigarOp>) {
+fn cigar_from_positions(positions: &[Option<i64>], al: &Aligner) -> (i64, Vec<CigarOp>) {
     let first = positions.iter().position(Option::is_some).expect("a placed base");
     let last = positions.iter().rposition(Option::is_some).expect("a placed base");
     let mut ops = Vec::new();
+    let mut eqx = al.eqx.map(|seed| seed | 1);
     let mut push = |op: CigarOpType, len: usize| {
-        if len > 0 {
-            ops.push(CigarOp::new(op, len as u32));
+        if len == 0 {
+            return;
+        }
+        let len = len as u32;
+        match (op, eqx.as_mut()) {
+            (CigarOpType::Match, Some(x)) => {
+                let mut left = len;
+                let mut equal = true;
+                while left > 0 {
+                    *x ^= *x << 13;
+                    *x ^= *x >> 7;
+                    *x ^= *x << 17;
+                    let piece = (1 + (*x % 8) as u32).min(left);
+                    let ty = if equal { CigarOpType::SeqMatch } else { CigarOpType::SeqMismatch };
+                    ops.push(CigarOp::new(ty, piece));
+                    equal = !equal;
+                    left -= piece;
+                }
+            }
+            (CigarOpType::Deletion, _) => {
+                if al.pad {
+                    ops.push(CigarOp::new(CigarOpType::Padding, 2));
+                }
+                let ty = if al.refskip { CigarOpType::RefSkip } else { CigarOpType::Deletion };
+                ops.push(CigarOp::new(ty, len));
+            }
+            (CigarOpType::Insertion, _) => {
+                if al.pad {
+                    ops.push(CigarOp::new(CigarOpType::Padding, 2));
+                }
+                ops.push(CigarOp::new(op, len));
+            }
+            _ => ops.push(CigarOp::new(op, len)),
         }
     };
     push(CigarOpType::SoftClip, first);
@@ -292,17 +448,33 @@ fn cigar_from_positions(positions: &[Option<i64>]) -> (i64, Vec<CigarOp>) {
     (positions[first].unwrap(), ops)
 }
 
-/// Changes to a built pair that make it one registration must refuse.
+/// Where the two records go in the store, and flag bits registration must
+/// ignore.
+#[derive(Debug, Clone, Copy, Default)]
+struct Layout {
+    reverse_first: bool,
+    forward_is_read2: bool,
+    /// Any of proper pair (0x2), mate reverse (0x20), QC fail (0x200) and
+    /// duplicate (0x400).
+    extra_flags: u16,
+    /// Unpaired records pushed around the mates.
+    filler: u8,
+}
+
+/// A change to a built pair that registration must refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tweak {
-    None,
+    /// The forward mate's mate position points elsewhere, so they do not link.
+    Unlinked,
     SameStrand {
         reverse: bool,
     },
     HardClip {
-        forward: bool,
+        side: Side,
         at_start: bool,
     },
+    NoSequence(Side),
+    NoAlignedBlock(Side),
     /// Move the forward mate's alignment this far right.
     MoveForward(i64),
 }
@@ -314,44 +486,101 @@ struct Built {
     seqs: [Vec<IupacBase>; 2],
     quals: [Vec<u8>; 2],
     cigars: [Vec<CigarOp>; 2],
+    starts: [i64; 2],
 }
 
-fn build(case: &Case, reverse_first: bool, tweak: Tweak) -> Built {
-    let [(fseq, fqual), (rseq, rqual)] = case.reads();
-    let fpos = case.positions(case.reverse_len, case.forward_len, case.forward);
-    let rpos = case.positions(case.template_len, case.reverse_len, case.reverse);
-    let (fstart, mut fcigar) = cigar_from_positions(&fpos);
-    let (rstart, mut rcigar) = cigar_from_positions(&rpos);
-    if let Tweak::HardClip { forward, at_start } = tweak {
-        let cigar = if forward { &mut fcigar } else { &mut rcigar };
-        let h = CigarOp::new(CigarOpType::HardClip, 5);
-        if at_start {
-            cigar.insert(0, h);
-        } else {
-            cigar.push(h);
+impl Built {
+    fn register(&self, params: &RegistrationParams) -> MateRegistration {
+        self.store.register_mates(self.forward, self.reverse, params)
+    }
+}
+
+fn build(case: &Case, layout: Layout, tweaks: &[Tweak]) -> Built {
+    let [(mut fseq, mut fqual), (mut rseq, mut rqual)] = case.reads();
+    let (fstart, mut fcigar) =
+        cigar_from_positions(&case.positions(Side::Forward), &case.aligners[0]);
+    let (rstart, mut rcigar) =
+        cigar_from_positions(&case.positions(Side::Reverse), &case.aligners[1]);
+    let (mut frev, mut rrev) = (false, true);
+    let mut fstart = fstart;
+    let mut unlinked = false;
+    for &tweak in tweaks {
+        match tweak {
+            Tweak::Unlinked => unlinked = true,
+            Tweak::SameStrand { reverse } => (frev, rrev) = (reverse, reverse),
+            Tweak::HardClip { side, at_start } => {
+                let cigar = if side == Side::Forward { &mut fcigar } else { &mut rcigar };
+                let h = CigarOp::new(CigarOpType::HardClip, 5);
+                if at_start {
+                    cigar.insert(0, h);
+                } else {
+                    cigar.push(h);
+                }
+            }
+            Tweak::NoSequence(side) => {
+                let (seq, qual) = if side == Side::Forward {
+                    (&mut fseq, &mut fqual)
+                } else {
+                    (&mut rseq, &mut rqual)
+                };
+                seq.clear();
+                qual.clear();
+            }
+            Tweak::NoAlignedBlock(side) => {
+                let (cigar, len) = if side == Side::Forward {
+                    (&mut fcigar, case.stored_len(Side::Forward))
+                } else {
+                    (&mut rcigar, case.stored_len(Side::Reverse))
+                };
+                let hard: Vec<CigarOp> = cigar
+                    .iter()
+                    .copied()
+                    .filter(|op| op.op_type() == CigarOpType::HardClip)
+                    .collect();
+                *cigar = vec![CigarOp::new(CigarOpType::SoftClip, len)];
+                cigar.extend(hard);
+            }
+            Tweak::MoveForward(by) => fstart = (fstart + by).max(0),
         }
     }
-    let (frev, rrev) = match tweak {
-        Tweak::SameStrand { reverse } => (reverse, reverse),
-        _ => (false, true),
-    };
-    let fstart = if let Tweak::MoveForward(by) = tweak { fstart + by } else { fstart };
     let fpos0 = Pos0::new(u32::try_from(fstart).unwrap()).unwrap();
     let rpos0 = Pos0::new(u32::try_from(rstart).unwrap()).unwrap();
+    let fmate = if unlinked { Pos0::new(rpos0.as_u32() + 1).unwrap() } else { rpos0 };
+    let pair_flags = |reverse: bool, read2: bool| {
+        0x1 | layout.extra_flags | if read2 { 0x80 } else { 0x40 } | if reverse { 0x10 } else { 0 }
+    };
+    let filler_cigar = [CigarOp::new(CigarOpType::Match, 4)];
+    let filler = (&b"filler"[..], fpos0, fpos0, 0u16, &filler_cigar[..], &ACGT[..], &[30u8; 4][..]);
+    let forward = (
+        &b"frag"[..],
+        fpos0,
+        fmate,
+        pair_flags(frev, layout.forward_is_read2),
+        &fcigar[..],
+        &fseq[..],
+        &fqual[..],
+    );
+    let reverse = (
+        &b"frag"[..],
+        rpos0,
+        fpos0,
+        pair_flags(rrev, !layout.forward_is_read2),
+        &rcigar[..],
+        &rseq[..],
+        &rqual[..],
+    );
+    let (first, second) =
+        if layout.reverse_first { (reverse, forward) } else { (forward, reverse) };
+    let mut order = Vec::new();
+    order.extend((layout.filler > 0).then_some(filler));
+    order.push(first);
+    order.extend((1..layout.filler).map(|_| filler));
+    order.push(second);
     let mut store = RecordStore::new();
-    let mut push = |pos: Pos0,
-                    mate_pos: Pos0,
-                    reverse: bool,
-                    first: bool,
-                    cigar: &[CigarOp],
-                    seq: &[IupacBase],
-                    qual: &[u8]| {
-        let mut flags = 0x1u16 | if first { 0x40 } else { 0x80 };
-        if reverse {
-            flags |= 0x10;
-        }
+    let mut mates = Vec::new();
+    for (qname, pos, mate_pos, flags, cigar, seq, qual) in order {
         let (matching, indels) = calc_matches_indels(cigar);
-        store
+        let idx = store
             .push_fields(
                 pos,
                 compute_end_pos(pos, cigar).unwrap(),
@@ -359,7 +588,7 @@ fn build(case: &Case, reverse_first: bool, tweak: Tweak) -> Built {
                 MappingQuality::from_byte(60),
                 matching,
                 indels,
-                b"frag",
+                qname,
                 cigar,
                 seq,
                 qual,
@@ -369,18 +598,15 @@ fn build(case: &Case, reverse_first: bool, tweak: Tweak) -> Built {
                 &mut (),
             )
             .unwrap()
-            .unwrap()
-    };
-    let (forward, reverse) = if reverse_first {
-        let r = push(rpos0, fpos0, rrev, false, &rcigar, &rseq, &rqual);
-        let f = push(fpos0, rpos0, frev, true, &fcigar, &fseq, &fqual);
-        (f, r)
-    } else {
-        let f = push(fpos0, rpos0, frev, true, &fcigar, &fseq, &fqual);
-        let r = push(rpos0, fpos0, rrev, false, &rcigar, &rseq, &rqual);
-        (f, r)
-    };
-    assert_eq!(store.link_mates().pairs, 1, "the two mates must link");
+            .unwrap();
+        if qname == b"frag" {
+            mates.push(idx);
+        }
+    }
+    let (forward, reverse) =
+        if layout.reverse_first { (mates[1], mates[0]) } else { (mates[0], mates[1]) };
+    let linked = store.link_mates().pairs;
+    assert_eq!(linked, u32::from(!unlinked), "the mates link unless unlinked");
     Built {
         store,
         forward,
@@ -388,502 +614,1056 @@ fn build(case: &Case, reverse_first: bool, tweak: Tweak) -> Built {
         seqs: [fseq, rseq],
         quals: [fqual, rqual],
         cigars: [fcigar, rcigar],
+        starts: [fstart, rstart],
     }
 }
 
-/// The score of offset `d`, computed independently of the implementation:
-/// `(compared, mismatches)`, `None` when the reads do not overlap at `d`.
-fn oracle_score(built: &Built, d: i64, params: &RegistrationParams) -> Option<(u32, u32)> {
+// ---------------------------------------------------------------------------
+// Oracles: read the built records, never the module under test.
+
+/// What the bases say about one offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Evidence {
+    agreements: u32,
+    mismatches: u32,
+    low_quality_mismatches: u32,
+}
+
+impl Evidence {
+    fn compared(self) -> u32 {
+        self.agreements + self.mismatches
+    }
+
+    fn score(self) -> i64 {
+        i64::from(self.agreements) - 3 * i64::from(self.mismatches)
+    }
+}
+
+/// The bases at offset `d`; `None` when the reads do not overlap there.
+fn evidence(built: &Built, d: i64, params: &RegistrationParams) -> Option<Evidence> {
     let [f, r] = &built.seqs;
     let [fq, rq] = &built.quals;
-    let min_q = params.min_base_quality.as_byte();
-    let (mut any, mut compared, mut mismatches) = (false, 0, 0);
+    let good = |q: u8| q == NO_QUAL || q >= params.min_base_quality.as_byte();
+    let mut out = None::<Evidence>;
     for j in 0..f.len() as i64 {
         let k = j - d;
         if k < 0 || k >= r.len() as i64 {
             continue;
         }
-        any = true;
+        let e = out.get_or_insert_default();
         let (a, b) = (f[j as usize], r[k as usize]);
-        let good = ACGT.contains(&a)
-            && ACGT.contains(&b)
-            && fq[j as usize] >= min_q
-            && rq[k as usize] >= min_q;
-        if good {
-            compared += 1;
-            mismatches += u32::from(a != b);
+        if !(ACGT.contains(&a) && ACGT.contains(&b)) {
+            continue;
+        }
+        if good(fq[j as usize]) && good(rq[k as usize]) {
+            if a == b {
+                e.agreements += 1;
+            } else {
+                e.mismatches += 1;
+            }
+        } else if a != b {
+            e.low_quality_mismatches += 1;
         }
     }
-    any.then_some((compared, mismatches))
+    out
 }
 
-fn fits(params: &RegistrationParams, (compared, mismatches): (u32, u32)) -> bool {
-    mismatches <= params.mismatches.allowed(compared)
+fn is_aligned(op: CigarOpType) -> bool {
+    matches!(op, CigarOpType::Match | CigarOpType::SeqMatch | CigarOpType::SeqMismatch)
 }
 
-fn acceptable(params: &RegistrationParams, score: (u32, u32)) -> bool {
-    score.0 >= params.min_overlap.max(1) && fits(params, score)
-}
-
-/// Whether the truth is decidable from the bases alone: the true offset is
-/// acceptable, no other offset is, and the overlap tells the true offset from
-/// each of its period shifts.
-fn bases_decide(built: &Built, case: &Case, params: &RegistrationParams) -> bool {
-    let d = case.true_offset();
-    if !oracle_score(built, d, params).is_some_and(|s| acceptable(params, s)) {
-        return false;
-    }
-    let others_unacceptable = (-i64::from(case.reverse_len) + 1..i64::from(case.forward_len))
-        .filter(|&o| o != d)
-        .all(|o| oracle_score(built, o, params).is_none_or(|s| !acceptable(params, s)));
-    // The overlap alone must tell `d` from `d ± p`: compare the overlap with
-    // itself shifted by `p`, forward base `j` against the reverse base that
-    // read template position `j - p` (or `j + p`).
-    let [f, r] = &built.seqs;
-    let [fq, rq] = &built.quals;
-    let min_q = params.min_base_quality.as_byte();
-    let shared =
-        case.template_len.saturating_sub(case.reverse_len)..case.forward_len.min(case.template_len);
-    let partner = |j: u32| (i64::from(j) - d) as usize;
-    let differs = |j: u32, other: usize| {
-        let (a, b) = (f[j as usize], r[other]);
-        let counted =
-            ACGT.contains(&a) && ACGT.contains(&b) && fq[j as usize] >= min_q && rq[other] >= min_q;
-        u32::from(counted && a != b)
-    };
-    let shifts_told_apart = (1..=params.max_period).all(|p| {
-        [(p, 0), (0, p)].into_iter().all(|(up, down)| {
-            // The shift and the truth, over the same forward positions.
-            let (mut any, mut shifted, mut truth) = (false, 0u32, 0u32);
-            for j in shared.start + up..shared.end.saturating_sub(down) {
-                any = true;
-                shifted += differs(j, partner(j + down - up));
-                truth += differs(j, partner(j));
-            }
-            !any || shifted > truth + params.ambiguity_margin
-        })
-    });
-    others_unacceptable && shifts_told_apart
-}
-
-/// The offsets the two CIGARs propose, one per pair of aligned blocks.
-fn alignment_offsets(built: &Built) -> Vec<i64> {
-    let diagonals = |idx: RecordIdx, cigar: &[CigarOp]| {
-        let mut reference = i64::from(built.store.record(idx).unwrap().pos.as_u32());
-        let mut query = 0i64;
-        let mut out = Vec::new();
-        for op in cigar {
-            let len = i64::from(op.len());
-            match op.op_type() {
-                CigarOpType::Match => {
+/// `(reference - query)` at the start of every aligned block.
+fn block_diagonals(start: i64, cigar: &[CigarOp]) -> Vec<i64> {
+    let (mut reference, mut query) = (start, 0i64);
+    let mut out = Vec::new();
+    for op in cigar {
+        let len = i64::from(op.len());
+        match op.op_type() {
+            ty if is_aligned(ty) => {
+                if len > 0 {
                     out.push(reference - query);
-                    reference += len;
-                    query += len;
                 }
-                CigarOpType::Insertion | CigarOpType::SoftClip => query += len,
-                CigarOpType::Deletion => reference += len,
-                _ => {}
+                reference += len;
+                query += len;
             }
+            CigarOpType::Insertion | CigarOpType::SoftClip => query += len,
+            CigarOpType::Deletion | CigarOpType::RefSkip => reference += len,
+            _ => {}
         }
-        out
+    }
+    out
+}
+
+/// The offsets the two CIGARs imply, one per pair of aligned blocks.
+fn implied_offsets(built: &Built) -> Vec<i64> {
+    let f = block_diagonals(built.starts[0], &built.cigars[0]);
+    let r = block_diagonals(built.starts[1], &built.cigars[1]);
+    let mut out: Vec<i64> = f.iter().flat_map(|f| r.iter().map(move |r| r - f)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn considered(built: &Built, d: i64, params: &RegistrationParams) -> bool {
+    let max_shift = i64::from(params.max_shift);
+    evidence(built, d, params).is_some()
+        && implied_offsets(built).iter().any(|c| (d - c).abs() <= max_shift)
+}
+
+/// The aligned (M/=/X) query indices of `cigar` inside `within`.
+fn aligned_within(cigar: &[CigarOp], within: Range<i64>) -> i64 {
+    let mut query = 0i64;
+    let mut out = 0;
+    for op in cigar {
+        let len = i64::from(op.len());
+        match op.op_type() {
+            ty if is_aligned(ty) => {
+                out += (query..query + len).filter(|q| within.contains(q)).count() as i64;
+                query += len;
+            }
+            CigarOpType::Insertion | CigarOpType::SoftClip => query += len,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The most read-through bases either mate aligns, at offset `d`.
+fn aligned_read_through(built: &Built, d: i64) -> i64 {
+    let f_len = built.seqs[0].len() as i64;
+    let r_len = built.seqs[1].len() as i64;
+    let forward = aligned_within(&built.cigars[0], d + r_len..f_len);
+    let reverse = aligned_within(&built.cigars[1], 0..-d);
+    forward.max(reverse)
+}
+
+/// A mate's alignment extended by its soft clips, both ends inclusive.
+fn clip_extended(start: i64, cigar: &[CigarOp]) -> (i64, i64) {
+    let clips = |ops: &mut dyn Iterator<Item = &CigarOp>| -> i64 {
+        ops.take_while(|op| matches!(op.op_type(), CigarOpType::SoftClip | CigarOpType::HardClip))
+            .filter(|op| op.op_type() == CigarOpType::SoftClip)
+            .map(|op| i64::from(op.len()))
+            .sum()
     };
-    let forward = diagonals(built.forward, &built.cigars[0]);
-    let reverse = diagonals(built.reverse, &built.cigars[1]);
-    forward.iter().flat_map(|f| reverse.iter().map(move |r| r - f)).collect()
+    let ref_len: i64 = cigar
+        .iter()
+        .filter(|op| {
+            is_aligned(op.op_type())
+                || matches!(op.op_type(), CigarOpType::Deletion | CigarOpType::RefSkip)
+        })
+        .map(|op| i64::from(op.len()))
+        .sum();
+    (start - clips(&mut cigar.iter()), start + ref_len.max(1) - 1 + clips(&mut cigar.iter().rev()))
+}
+
+/// The outcome when no offset reaches `min_score`.
+fn expected_no_fit(built: &Built, params: &RegistrationParams) -> MateRegistration {
+    let (f_first, f_last) = clip_extended(built.starts[0], &built.cigars[0]);
+    let (r_first, r_last) = clip_extended(built.starts[1], &built.cigars[1]);
+    if f_last < r_first {
+        return MateRegistration::Apart;
+    }
+    if r_last < f_first {
+        return MateRegistration::Unpaired(UnpairedReason::Outward);
+    }
+    let enough = implied_offsets(built)
+        .iter()
+        .any(|&d| evidence(built, d, params).is_some_and(|e| e.compared() >= params.min_score));
+    if enough { MateRegistration::Inconsistent } else { MateRegistration::TooShort }
+}
+
+// ---------------------------------------------------------------------------
+// Sequences.
+
+fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+    let mut x = seed | 1;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    }
 }
 
 fn xorshift_bases(seed: u64, len: usize) -> Vec<IupacBase> {
-    let mut x = seed | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            ACGT[(x >> 62) as usize]
+    let mut next = xorshift(seed);
+    (0..len).map(|_| ACGT[(next() >> 62) as usize]).collect()
+}
+
+const DE_BRUIJN_ORDER: usize = 4;
+/// The longest universe without a repeated four-base word.
+const UNIQUE: u32 = 259;
+
+/// A cyclic de Bruijn sequence of order 4 over 0..4: every four-symbol word
+/// occurs exactly once in its 256 symbols, read around the cycle.
+fn de_bruijn_cycle() -> Vec<u8> {
+    const K: usize = DE_BRUIJN_ORDER;
+    fn step(t: usize, p: usize, a: &mut [u8; K + 1], out: &mut Vec<u8>) {
+        if t > K {
+            if K.is_multiple_of(p) {
+                out.extend_from_slice(&a[1..=p]);
+            }
+        } else {
+            a[t] = a[t - p];
+            step(t + 1, p, a, out);
+            for j in a[t - p] + 1..4 {
+                a[t] = j;
+                step(t + 1, t, a, out);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(256);
+    step(1, 1, &mut [0; K + 1], &mut out);
+    out
+}
+
+/// `len` (at most 259) bases of the cycle from `rotation` on, relabelled by
+/// `labels`: no four consecutive bases occur twice. Two runs of `m` bases at
+/// different places then disagree at least every fourth base, so comparing
+/// them scores at most `m - 4 * (m / 4) <= 3`.
+fn unique_bases(rotation: usize, labels: [IupacBase; 4], len: usize) -> Vec<IupacBase> {
+    let cycle = de_bruijn_cycle();
+    assert!(len < cycle.len() + DE_BRUIJN_ORDER);
+    (0..len).map(|i| labels[usize::from(cycle[(rotation + i) % cycle.len()])]).collect()
+}
+
+/// A tandem repeat laid over the universe.
+#[derive(Debug, Clone)]
+struct Tract {
+    /// Universe index of its first base.
+    start: u32,
+    len: u32,
+    unit: Vec<IupacBase>,
+    /// Positions within the tract changed `by` steps: a diverged copy.
+    diverged: Vec<(u32, u8)>,
+}
+
+impl Tract {
+    fn lay(&self, universe: &mut [IupacBase]) {
+        for i in 0..self.len {
+            if let Some(b) = universe.get_mut((self.start + i) as usize) {
+                *b = self.unit[i as usize % self.unit.len()];
+            }
+        }
+        for &(at, by) in &self.diverged {
+            let at = (self.start + at % self.len.max(1)) as usize;
+            if let Some(b) = universe.get_mut(at) {
+                *b = rotate(*b, by);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generators.
+
+fn draw_params(tc: &TestCase) -> RegistrationParams {
+    match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => RegistrationParams::default(),
+        1 => RegistrationParams {
+            min_score: tc.draw(gs::integers::<u32>().max_value(40)),
+            rival_score: tc.draw(gs::integers::<u32>().max_value(40)),
+            min_base_quality: BaseQuality::from_byte(tc.draw(gs::integers::<u8>().max_value(60))),
+            max_shift: tc.draw(gs::integers::<u32>().max_value(200)),
+        },
+        _ => RegistrationParams {
+            min_score: tc.draw(gs::sampled_from(vec![0, 1, 12, u32::MAX])),
+            rival_score: tc.draw(gs::sampled_from(vec![0, 1, 8, u32::MAX])),
+            min_base_quality: BaseQuality::from_byte(
+                tc.draw(gs::sampled_from(vec![0u8, 20, 93, 254, NO_QUAL])),
+            ),
+            max_shift: tc.draw(gs::sampled_from(vec![0, 1, 64, MAX_READ, u32::MAX])),
+        },
+    }
+}
+
+/// Drawn parameters with `min_score` and `rival_score` raised to at least
+/// the given floors.
+fn draw_params_at_least(tc: &TestCase, min_score: u32, rival_score: u32) -> RegistrationParams {
+    let p = draw_params(tc);
+    RegistrationParams {
+        min_score: p.min_score.max(min_score),
+        rival_score: p.rival_score.max(rival_score),
+        ..p
+    }
+}
+
+fn draw_layout(tc: &TestCase) -> Layout {
+    let flags = tc.draw(gs::integers::<u8>().max_value(15));
+    Layout {
+        reverse_first: tc.draw(gs::booleans()),
+        forward_is_read2: tc.draw(gs::booleans()),
+        extra_flags: [0x2u16, 0x20, 0x200, 0x400]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| flags & (1 << i) != 0)
+            .map(|(_, f)| f)
+            .sum(),
+        filler: tc.draw(gs::integers::<u8>().max_value(3)),
+    }
+}
+
+fn draw_aligner(tc: &TestCase, read_len: u32) -> Aligner {
+    Aligner {
+        spelling: tc.draw(gs::sampled_from(vec![
+            Spelling::Gapped,
+            Spelling::ClipBeyond,
+            Spelling::Ungapped,
+        ])),
+        anchor: if tc.draw(gs::booleans()) { Anchor::Start } else { Anchor::End },
+        adapter_aligned: if tc.draw(gs::weighted_booleans(0.2)) {
+            tc.draw(gs::integers::<u32>().max_value(read_len))
+        } else {
+            tc.draw(gs::integers::<u32>().max_value(12))
+        },
+        lead_clip: tc.draw(gs::integers::<u32>().max_value(read_len)),
+        trail_clip: tc.draw(gs::integers::<u32>().max_value(read_len)),
+        eqx: tc.draw(gs::optional(gs::integers::<u64>())),
+        refskip: tc.draw(gs::booleans()),
+        pad: tc.draw(gs::booleans()),
+    }
+}
+
+/// Template length and trims such that both stored reads hold template.
+fn draw_template_and_trims(
+    tc: &TestCase,
+    forward_len: u32,
+    reverse_len: u32,
+    template: RangeInclusive<u32>,
+    trims: bool,
+) -> (u32, [u32; 2]) {
+    let template_len =
+        tc.draw(gs::integers::<u32>().min_value(*template.start()).max_value(*template.end()));
+    if !trims || !tc.draw(gs::weighted_booleans(0.3)) {
+        return (template_len, [0, 0]);
+    }
+    let trim_f = tc.draw(gs::integers::<u32>().max_value(forward_len.min(template_len) - 1));
+    let trim_r =
+        tc.draw(gs::integers::<u32>().max_value(reverse_len.min(template_len - trim_f) - 1));
+    (template_len, [trim_f, trim_r])
+}
+
+fn draw_quals(tc: &TestCase, params: &RegistrationParams) -> [Qual; 2] {
+    let draw = || match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => Qual::Uniform(30),
+        1 => Qual::Missing,
+        2 => Qual::Uniform(tc.draw(
+            gs::integers::<u8>().min_value(params.min_base_quality.as_byte().min(93)).max_value(93),
+        )),
+        _ => Qual::Uniform(tc.draw(gs::integers::<u8>().max_value(93))),
+    };
+    [draw(), draw()]
+}
+
+/// Qualities that pass `min_base_quality` everywhere.
+fn draw_passing_quals(tc: &TestCase, params: &RegistrationParams) -> [Qual; 2] {
+    let min = params.min_base_quality.as_byte();
+    let draw = || {
+        if min > 93 || tc.draw(gs::booleans()) {
+            Qual::Missing
+        } else {
+            Qual::Uniform(tc.draw(gs::integers::<u8>().min_value(min).max_value(93)))
+        }
+    };
+    [draw(), draw()]
+}
+
+fn draw_side(tc: &TestCase) -> Side {
+    if tc.draw(gs::booleans()) { Side::Forward } else { Side::Reverse }
+}
+
+fn draw_edits(tc: &TestCase) -> Vec<Edit> {
+    let n = tc.draw(gs::integers::<usize>().max_value(8));
+    (0..n)
+        .map(|_| Edit {
+            side: draw_side(tc),
+            at: tc.draw(gs::integers::<u32>().max_value(MAX_READ)),
+            kind: match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => EditKind::Substitute(tc.draw(gs::integers::<u8>().min_value(1).max_value(3))),
+                1 => EditKind::Base(tc.draw(gs::sampled_from(NOT_ACGT.to_vec()))),
+                _ => EditKind::Quality(tc.draw(gs::integers::<u8>().max_value(93))),
+            },
         })
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Repeat {
-    /// Pseudo-random bases only.
-    None,
-    /// Maybe a tandem repeat anywhere, of any length.
-    Anywhere,
-    /// A tandem repeat covering exactly the overlap; unique flanks.
-    Overlap,
-    /// A tandem repeat covering the whole template.
-    Template,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Shape {
-    /// `Some(m)`: the mates share at least `m` template bases.
-    min_overlap: Option<u32>,
-    /// `Some(g)`: the mates are `g` or more template bases apart.
-    apart_by: Option<u32>,
-    indel: bool,
-    hidden: bool,
-    clips: bool,
-    substitutions: bool,
-    repeat: Repeat,
-}
-
-const ANY: Shape = Shape {
-    min_overlap: None,
-    apart_by: None,
-    indel: true,
-    hidden: true,
-    clips: true,
-    substitutions: true,
-    repeat: Repeat::Anywhere,
-};
-
-fn draw_case(tc: &TestCase, shape: Shape) -> Case {
-    let min_len = shape.min_overlap.unwrap_or(12).max(12);
-    let forward_len = tc.draw(gs::integers::<u32>().min_value(min_len).max_value(160));
-    let reverse_len = tc.draw(gs::integers::<u32>().min_value(min_len).max_value(160));
-    let template_len = match (shape.apart_by, shape.min_overlap) {
-        (Some(gap), _) => {
-            let low = forward_len + reverse_len + gap;
-            tc.draw(gs::integers::<u32>().min_value(low).max_value(low + 50))
-        }
-        (None, Some(m)) => {
-            tc.draw(gs::integers::<u32>().min_value(m).max_value(forward_len + reverse_len - m))
-        }
-        (None, None) => {
-            tc.draw(gs::integers::<u32>().min_value(1).max_value(forward_len + reverse_len + 80))
-        }
-    };
-    let total = (reverse_len + template_len + forward_len) as usize;
-    let mut universe = xorshift_bases(tc.draw(gs::integers::<u64>()), total);
-
-    let mut overlay = |start: usize, len: usize, unit: &[IupacBase]| {
-        for (i, b) in universe.iter_mut().skip(start).take(len).enumerate() {
-            *b = unit[i % unit.len()];
-        }
-    };
-    let draw_unit = || {
-        let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
-        (0..n).map(|_| tc.draw(gs::sampled_from(ACGT.to_vec()))).collect::<Vec<_>>()
-    };
-    let first_shared = template_len.saturating_sub(reverse_len);
-    let last_shared = forward_len.min(template_len);
-    match shape.repeat {
-        Repeat::None => {}
-        Repeat::Anywhere => {
-            if tc.draw(gs::booleans()) {
-                let unit = draw_unit();
-                let start = tc.draw(gs::integers::<usize>().max_value(total - 1));
-                let len = tc.draw(gs::integers::<usize>().max_value(total - start));
-                overlay(start, len, &unit);
+fn draw_coincident(tc: &TestCase, unit: Option<u32>, indel: Option<Indel>) -> Vec<Coincident> {
+    let n = tc.draw(gs::integers::<usize>().max_value(2));
+    (0..n)
+        .map(|_| {
+            let unit = i64::from(unit.unwrap_or(1));
+            let indel = i64::from(indel.map_or(1, Indel::len));
+            let k = tc.draw(gs::integers::<i64>().min_value(-2).max_value(2));
+            let shift = match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => k * unit,
+                1 => k * indel,
+                _ => tc.draw(gs::integers::<i64>().min_value(-80).max_value(80)),
+            };
+            Coincident {
+                at: tc.draw(gs::integers::<u32>().max_value(MAX_READ)),
+                shift,
+                by: tc.draw(gs::integers::<u8>().min_value(1).max_value(3)),
             }
-        }
-        Repeat::Overlap => {
-            let unit = draw_unit();
-            let start = (reverse_len + first_shared) as usize;
-            overlay(start, last_shared.saturating_sub(first_shared) as usize, &unit);
-        }
-        Repeat::Template => {
-            let unit = draw_unit();
-            overlay(reverse_len as usize, template_len as usize, &unit);
-        }
-    }
+        })
+        .collect()
+}
 
-    let indel = (shape.indel && template_len >= 3 && tc.draw(gs::booleans())).then(|| {
-        if tc.draw(gs::booleans()) {
-            let len = tc.draw(
-                gs::integers::<u32>().min_value(1).max_value(MAX_INDEL.min(template_len - 2)),
-            );
-            let at = tc.draw(gs::integers::<u32>().min_value(1).max_value(template_len - 1 - len));
+/// A tract anywhere in a universe of `len` bases, its unit up to
+/// `max_shift + 16` bases.
+fn draw_tract(tc: &TestCase, params: &RegistrationParams, len: u32) -> Tract {
+    let longest = params.max_shift.saturating_add(16).min(len).max(1);
+    let unit_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(longest));
+    let start = tc.draw(gs::integers::<u32>().max_value(len - 1));
+    let tract_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(len - start));
+    let diverged = tc.draw(gs::integers::<usize>().max_value(4));
+    Tract {
+        start,
+        len: tract_len,
+        unit: xorshift_bases(tc.draw(gs::integers::<u64>()), unit_len as usize),
+        diverged: (0..diverged)
+            .map(|_| {
+                (
+                    tc.draw(gs::integers::<u32>().max_value(tract_len - 1)),
+                    tc.draw(gs::integers::<u8>().min_value(1).max_value(3)),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// An indel anywhere in the template, or a tract-length difference of
+/// `tract`: whole units inserted or deleted inside it.
+fn draw_indel(
+    tc: &TestCase,
+    template_len: u32,
+    reverse_len: u32,
+    tract: Option<&Tract>,
+) -> Option<Indel> {
+    if template_len < 3 || !tc.draw(gs::booleans()) {
+        return None;
+    }
+    let in_tract = tract.and_then(|t| {
+        let first = t.start.max(reverse_len + 1) - reverse_len;
+        let end = (t.start + t.len).min(reverse_len + template_len - 1).saturating_sub(reverse_len);
+        (first < end).then_some((first, end, t.unit.len() as u32))
+    });
+    if let Some((first, end, unit)) = in_tract
+        && tc.draw(gs::booleans())
+    {
+        let at = tc.draw(gs::integers::<u32>().min_value(first).max_value(end - 1));
+        let len = unit * tc.draw(gs::integers::<u32>().min_value(1).max_value(2));
+        return Some(if at + len < template_len && tc.draw(gs::booleans()) {
             Indel::Insertion { at, len }
         } else {
-            let len = tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_INDEL));
-            let at = tc.draw(gs::integers::<u32>().min_value(1).max_value(template_len - 1));
             Indel::Deletion { at, len }
-        }
-    });
-
-    let draw_aligner = || Aligner {
-        spelling: if shape.hidden {
-            tc.draw(gs::sampled_from(vec![
-                Spelling::Gapped,
-                Spelling::ClipBeyond,
-                Spelling::Ungapped,
-            ]))
-        } else {
-            Spelling::Gapped
-        },
-        anchor: if tc.draw(gs::booleans()) { Anchor::Start } else { Anchor::End },
-        align_adapter: shape.clips && tc.draw(gs::booleans()),
-        lead_clip: if shape.clips { tc.draw(gs::integers::<u32>().max_value(20)) } else { 0 },
-        trail_clip: if shape.clips { tc.draw(gs::integers::<u32>().max_value(20)) } else { 0 },
-    };
-    let forward = draw_aligner();
-    let reverse = draw_aligner();
-
-    let params = RegistrationParams::default();
-    let budget = params
-        .mismatches
-        .allowed(u32::try_from(case_overlap(forward_len, reverse_len, template_len)).unwrap_or(0));
-    let n_subs =
-        if shape.substitutions { tc.draw(gs::integers::<u32>().max_value(budget)) } else { 0 };
-    let n_harmless = tc.draw(gs::integers::<u32>().max_value(4));
-    let mut errors = Vec::new();
-    for n in 0..n_subs + n_harmless {
-        let by = tc.draw(gs::integers::<u8>().min_value(1).max_value(3));
-        let kind = if n < n_subs {
-            ErrorKind::Substitution(by)
-        } else if tc.draw(gs::booleans()) {
-            ErrorKind::N
-        } else {
-            ErrorKind::PoorSubstitution(by)
-        };
-        errors.push(ReadError {
-            forward: tc.draw(gs::booleans()),
-            at: tc.draw(gs::integers::<u32>().max_value(200)),
-            kind,
         });
     }
+    if tc.draw(gs::booleans()) {
+        let len = tc.draw(gs::integers::<u32>().min_value(1).max_value(template_len - 2));
+        let at = tc.draw(gs::integers::<u32>().min_value(1).max_value(template_len - 1 - len));
+        Some(Indel::Insertion { at, len })
+    } else {
+        let len = tc.draw(gs::integers::<u32>().min_value(1).max_value(200));
+        let at = tc.draw(gs::integers::<u32>().min_value(1).max_value(template_len - 1));
+        Some(Indel::Deletion { at, len })
+    }
+}
 
-    let case =
-        Case { forward_len, reverse_len, template_len, universe, indel, forward, reverse, errors };
+fn note_case(tc: &TestCase, case: &Case, params: &RegistrationParams) {
+    tc.note(&format!("{params:?}"));
     tc.note(&format!(
-        "F={forward_len} R={reverse_len} T={template_len} d={} overlap={} indel={indel:?} fwd={forward:?} rev={reverse:?} errors={:?}",
+        "F={} R={} T={} trim={:?} d={} indel={:?} aligners={:?} quals={:?} edits={:?} coincident={:?}",
+        case.forward_len,
+        case.reverse_len,
+        case.template_len,
+        case.trim,
         case.true_offset(),
-        case.overlap_len(),
-        case.errors
+        case.indel,
+        case.aligners,
+        case.quals,
+        case.edits,
+        case.coincident
     ));
+    tc.note(&format!("universe {}", ascii(&case.universe)));
+}
+
+fn note_built(tc: &TestCase, built: &Built) {
     tc.note(&format!(
-        "universe {}",
-        String::from_utf8_lossy(&IupacBase::to_ascii_slice(&case.universe))
+        "forward {} at {} / reverse {} at {}; implied {:?}",
+        crate::bam::CigarStr(&built.cigars[0]),
+        built.starts[0],
+        crate::bam::CigarStr(&built.cigars[1]),
+        built.starts[1],
+        implied_offsets(built)
     ));
+    tc.note(&format!("forward seq {}", ascii(&built.seqs[0])));
+    tc.note(&format!("reverse seq {}", ascii(&built.seqs[1])));
+}
+
+fn ascii(bases: &[IupacBase]) -> String {
+    String::from_utf8(IupacBase::to_ascii_slice(bases)).unwrap()
+}
+
+/// The whole domain: read lengths 1..=300, random sequence or a tandem
+/// repeat (unit up to `max_shift + 16`, diverged copies, tract-length
+/// differences), any indel, any aligner, 5' trims, qualities from Q0 to
+/// missing, N and IUPAC codes, and errors that coincide in both mates.
+fn draw_case(tc: &TestCase, params: &RegistrationParams) -> Case {
+    let forward_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_READ));
+    let reverse_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_READ));
+    // Mostly mates that share bases; else up to 80 bases apart.
+    let longest =
+        forward_len + reverse_len + if tc.draw(gs::weighted_booleans(0.25)) { 80 } else { 0 };
+    let (template_len, trim) =
+        draw_template_and_trims(tc, forward_len, reverse_len, 1..=longest.max(2) - 1, true);
+    let total = reverse_len + template_len + forward_len;
+    let mut universe = xorshift_bases(tc.draw(gs::integers::<u64>()), total as usize);
+    let tract = tc.draw(gs::booleans()).then(|| draw_tract(tc, params, total));
+    if let Some(t) = &tract {
+        t.lay(&mut universe);
+    }
+    let indel = draw_indel(tc, template_len, reverse_len, tract.as_ref());
+    let aligners = if tract.is_some() && tc.draw(gs::booleans()) {
+        BWA
+    } else {
+        [draw_aligner(tc, forward_len), draw_aligner(tc, reverse_len)]
+    };
+    let case = Case {
+        forward_len,
+        reverse_len,
+        template_len,
+        trim,
+        universe,
+        indel,
+        aligners,
+        quals: draw_quals(tc, params),
+        edits: draw_edits(tc),
+        coincident: draw_coincident(tc, tract.as_ref().map(|t| t.unit.len() as u32), indel),
+    };
+    note_case(tc, &case, params);
     case
 }
 
-fn case_overlap(f: u32, r: u32, t: u32) -> i64 {
-    i64::from(f.min(t)) - (i64::from(t) - i64::from(r)).max(0)
-}
-
-fn note_cigars(tc: &TestCase, built: &Built) {
-    let [f, r] = &built.cigars;
-    tc.note(&format!("forward {} reverse {}", crate::bam::CigarStr(f), crate::bam::CigarStr(r)));
-}
-
-// r[verify mate_registration.offset]
-// r[verify mate_registration.candidates]
-// r[verify mate_registration.search+2]
-// r[verify mate_registration.best]
-/// Soundness: whatever the bases and however the aligner spelled the mates,
-/// a registration carries the true offset.
-#[hegel::test]
-fn a_registration_is_never_a_wrong_offset(tc: TestCase) {
-    let case = draw_case(&tc, ANY);
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    note_cigars(&tc, &built);
-    let result =
-        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
-    if let MateRegistration::Registered(reg) = result {
-        assert_eq!(reg.offset(), case.true_offset(), "{reg:?}");
-        assert_eq!((reg.forward(), reg.reverse()), (built.forward, built.reverse));
+/// Clean reads (every base A/C/G/T at a passing quality) from a de Bruijn
+/// universe, with any lengths, trims, indel and aligner.
+fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
+    let forward_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(UNIQUE - 2));
+    let reverse_len =
+        tc.draw(gs::integers::<u32>().min_value(1).max_value(UNIQUE - 1 - forward_len));
+    let longest = UNIQUE - forward_len - reverse_len;
+    let (template_len, trim) =
+        draw_template_and_trims(tc, forward_len, reverse_len, 1..=longest, true);
+    let mut labels = ACGT;
+    for i in (1..4).rev() {
+        labels.swap(i, tc.draw(gs::integers::<usize>().max_value(i)));
     }
-}
-
-// r[verify mate_registration.scoring]
-// r[verify mate_registration.search+2]
-// r[verify mate_registration.best]
-/// Completeness: when the bases alone decide the offset (checked by brute
-/// force over every offset), registration finds it, however the alignments
-/// are spelled — an indel hidden under a clip or aligned through included.
-///
-/// Except where the search is not allowed to run: two unclipped, gapless
-/// alignments whose one proposed offset overlaps by fewer than `min_overlap`
-/// compared positions are not searched, so when an indel aligned through
-/// with mismatches makes that offset wrong, the result is a refusal.
-#[hegel::test]
-fn decidable_overlaps_are_registered(tc: TestCase) {
-    let params = RegistrationParams::default();
-    let case = draw_case(
-        &tc,
-        Shape { min_overlap: Some(params.min_overlap), repeat: Repeat::None, ..ANY },
+    let universe = unique_bases(
+        tc.draw(gs::integers::<usize>().max_value(255)),
+        labels,
+        (reverse_len + template_len + forward_len) as usize,
     );
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    note_cigars(&tc, &built);
-    tc.assume(bases_decide(&built, &case, &params));
-    let proposed = alignment_offsets(&built);
-    if !proposed.contains(&case.true_offset()) {
-        let plain =
-            built.cigars.iter().all(|c| c.iter().all(|op| op.op_type() == CigarOpType::Match));
-        if plain {
-            let overlapping = proposed.iter().any(|&d| {
-                oracle_score(&built, d, &params).is_some_and(|(c, _)| c >= params.min_overlap)
-            });
-            tc.assume(overlapping);
-        }
-        // The search tries at most `4 * (2 * max_shift + 1)` offsets here (two
-        // blocks per mate at most), so it asks for at most five more compared
-        // positions than `min_overlap`.
-        let (compared, _) = oracle_score(&built, case.true_offset(), &params).unwrap();
-        tc.assume(compared >= params.min_overlap + 5);
-    }
-    let result = built.store.register_mates(built.forward, built.reverse, &params);
-    let MateRegistration::Registered(reg) = result else {
-        panic!("expected a registration, got {result:?}");
+    let case = Case {
+        forward_len,
+        reverse_len,
+        template_len,
+        trim,
+        universe,
+        indel: draw_indel(tc, template_len, reverse_len, None),
+        aligners: [draw_aligner(tc, forward_len), draw_aligner(tc, reverse_len)],
+        quals: draw_passing_quals(tc, params),
+        edits: vec![],
+        coincident: vec![],
     };
-    assert_eq!(reg.offset(), case.true_offset());
-    let (compared, mismatches) = oracle_score(&built, case.true_offset(), &params).unwrap();
-    assert_eq!((reg.compared(), reg.mismatches()), (compared, mismatches));
+    note_case(tc, &case, params);
+    case
 }
 
-// r[verify mate_registration.periodic+2]
-// r[verify mate_registration.ambiguity]
-/// An overlap that is periodic with a unit of at most `max_period` cannot
-/// tell the offset from a shift by the unit, so it is never registered —
-/// whatever the CIGARs say, and with unique flanks outside the overlap.
-#[hegel::test]
-fn periodic_overlaps_are_never_registered(tc: TestCase) {
-    let params = RegistrationParams::default();
-    let repeat = if tc.draw(gs::booleans()) { Repeat::Overlap } else { Repeat::Template };
-    let case = draw_case(
-        &tc,
-        Shape { min_overlap: Some(params.min_overlap), substitutions: false, repeat, ..ANY },
-    );
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    note_cigars(&tc, &built);
-    let result = built.store.register_mates(built.forward, built.reverse, &params);
-    assert!(!matches!(result, MateRegistration::Registered(_)), "{result:?}");
-}
+// ---------------------------------------------------------------------------
+// Properties.
 
-/// The brief's tandem-repeat case: a pure repeat around a long overlap, plain
-/// alignments, and the result is `Ambiguous` rather than any other refusal.
-// r[verify mate_registration.periodic+2]
-#[hegel::test]
-fn a_long_overlap_inside_a_repeat_is_ambiguous(tc: TestCase) {
-    let params = RegistrationParams::default();
-    let case = draw_case(
-        &tc,
-        Shape {
-            min_overlap: Some(params.min_overlap + params.max_period),
-            indel: false,
-            hidden: false,
-            clips: false,
-            substitutions: false,
-            repeat: Repeat::Template,
-            ..ANY
-        },
-    );
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    let result = built.store.register_mates(built.forward, built.reverse, &params);
-    assert_eq!(result, MateRegistration::Ambiguous);
+// r[verify mate_registration.limits+2]
+// r[verify mate_registration.best+2]
+// r[verify mate_registration.ambiguity+2]
+/// Soundness: a registration at a wrong offset only happens in one of the
+/// two stated limits — the true offset was never weighed (farther than
+/// `max_shift` from every implied offset, or no overlap), or it scores below
+/// `rival_score`.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    let truth = case.true_offset();
+    if reg.offset() != truth {
+        let weighed = considered(&built, truth, &params);
+        let score = evidence(&built, truth, &params).map(Evidence::score);
+        assert!(
+            !weighed || score.is_some_and(|s| s < i64::from(params.rival_score)),
+            "registered {} instead of {truth} (weighed, score {score:?})",
+            reg.offset()
+        );
+    }
 }
 
 // r[verify mate_registration.symmetric]
-#[hegel::test]
-fn argument_order_does_not_matter(tc: TestCase) {
-    let case = draw_case(&tc, ANY);
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    let params = RegistrationParams::default();
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn the_order_of_the_two_mates_does_not_matter(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
     assert_eq!(
         built.store.register_mates(built.forward, built.reverse, &params),
         built.store.register_mates(built.reverse, built.forward, &params),
     );
 }
 
-// r[verify mate_registration.pairs]
-// r[verify mate_registration.read_through]
-/// The pairs are exactly the template positions both mates read, and
-/// read-through is in neither template range.
-#[hegel::test]
-fn pairs_are_the_shared_template_positions(tc: TestCase) {
-    let params = RegistrationParams::default();
-    let case = draw_case(
-        &tc,
-        Shape { min_overlap: Some(params.min_overlap), repeat: Repeat::None, ..ANY },
-    );
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    let MateRegistration::Registered(reg) =
-        built.store.register_mates(built.forward, built.reverse, &params)
-    else {
+// r[verify mate_registration.offset]
+// r[verify mate_registration.pairs+2]
+/// `pairs`, `partner`, `template` and `overlap` are the spec's formulas at
+/// the registered offset `d`: the overlap is forward `[max(0, d), min(F, d +
+/// R))`, forward `j` pairs with reverse `j - d`.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn pairs_partners_and_templates_follow_the_registered_offset(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    let d = reg.offset();
+    let (f, r) = (built.seqs[0].len() as i64, built.seqs[1].len() as i64);
+    let q = |i: i64| QPos::new(u32::try_from(i).unwrap());
+    let overlap = d.max(0)..f.min(d + r);
+    assert_eq!((reg.forward(), reg.reverse()), (built.forward, built.reverse));
+    assert_eq!(reg.overlap(), q(overlap.start)..q(overlap.end));
+    let pairs: Vec<(QPos, QPos)> = overlap.clone().map(|j| (q(j), q(j - d))).collect();
+    assert_eq!(reg.pairs().len(), pairs.len());
+    assert_eq!(reg.pairs().collect::<Vec<_>>(), pairs);
+    for j in 0..f {
+        let partner = overlap.contains(&j).then(|| q(j - d));
+        assert_eq!(reg.partner(built.forward, q(j)), partner, "forward {j}");
+    }
+    for k in 0..r {
+        let partner = overlap.contains(&(k + d)).then(|| q(k + d));
+        assert_eq!(reg.partner(built.reverse, q(k)), partner, "reverse {k}");
+    }
+    let stranger = ri(built.store.len() as u32);
+    assert_eq!(reg.partner(stranger, QPos::ZERO), None);
+    assert_eq!(reg.template(built.forward), Some(QPos::ZERO..q(f.min(d + r))));
+    assert_eq!(reg.template(built.reverse), Some(q((-d).max(0))..q(r)));
+    assert_eq!(reg.template(stranger), None);
+}
+
+// r[verify mate_registration.read_through+2]
+/// At the true offset, each template range holds only template bases; it is
+/// the whole template part of the read when neither read was 5'-trimmed.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_template_range_never_reaches_beyond_the_template(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    if reg.offset() != case.true_offset() {
         return;
-    };
-    let (f, r, t) = (case.forward_len, case.reverse_len, case.template_len);
-    // Template position `p` is forward index `p` and reverse index `p + r - t`.
-    let expected: Vec<(QPos, QPos)> =
-        (t.saturating_sub(r)..f.min(t)).map(|p| (QPos::new(p), QPos::new(p + r - t))).collect();
-    assert_eq!(reg.pairs().collect::<Vec<_>>(), expected);
-    assert_eq!(reg.pairs().len(), expected.len());
-    for &(fq, rq) in &expected {
-        assert_eq!(reg.partner(built.forward, fq), Some(rq));
-        assert_eq!(reg.partner(built.reverse, rq), Some(fq));
     }
-    let template_f = reg.template(built.forward).unwrap();
-    let template_r = reg.template(built.reverse).unwrap();
-    assert_eq!(template_f, case.forward_template());
-    assert_eq!(template_r, case.reverse_template());
-    for i in t..f {
-        assert!(!template_f.contains(&QPos::new(i)), "forward read-through {i}");
-        assert_eq!(reg.partner(built.forward, QPos::new(i)), None);
-    }
-    for i in 0..r.saturating_sub(t) {
-        assert!(!template_r.contains(&QPos::new(i)), "reverse read-through {i}");
-        assert_eq!(reg.partner(built.reverse, QPos::new(i)), None);
+    for (side, idx) in [(Side::Forward, built.forward), (Side::Reverse, built.reverse)] {
+        let got = reg.template(idx).unwrap();
+        let truth = case.truth_template(side);
+        if case.trim == [0, 0] {
+            assert_eq!(got, truth, "{side:?}");
+        } else {
+            assert!(
+                got.is_empty() || (truth.start <= got.start && got.end <= truth.end),
+                "{side:?} {got:?} {truth:?}"
+            );
+        }
     }
 }
 
-// r[verify mate_registration.no_fit]
-/// Mates that do not reach each other, aligned plainly, are `Apart`.
-#[hegel::test]
-fn plain_mates_that_do_not_meet_are_apart(tc: TestCase) {
-    let case = draw_case(
-        &tc,
-        Shape { apart_by: Some(0), indel: false, hidden: false, clips: false, ..ANY },
-    );
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    let result =
-        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
-    assert_eq!(result, MateRegistration::Apart);
-}
-
-// r[verify mate_registration.no_fit]
-/// Mates further apart than any hidden indel and the search can bridge are
-/// `Apart` however they are aligned.
-#[hegel::test]
-fn mates_far_apart_are_apart(tc: TestCase) {
-    let params = RegistrationParams::default();
-    let case =
-        draw_case(&tc, Shape { apart_by: Some(params.max_shift + 2 * MAX_INDEL + 1), ..ANY });
-    let built = build(&case, tc.draw(gs::booleans()), Tweak::None);
-    note_cigars(&tc, &built);
+// r[verify mate_registration.scoring+2]
+// r[verify mate_registration.pairs+2]
+/// The registration's counts are the bases' at its offset: compared
+/// positions, disagreements among them, the score, and the disagreements a
+/// poor quality kept out.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    let e = evidence(&built, reg.offset(), &params).unwrap();
     assert_eq!(
-        built.store.register_mates(built.forward, built.reverse, &params),
-        MateRegistration::Apart
+        (reg.compared(), reg.mismatches(), reg.score(), reg.low_quality_mismatches()),
+        (e.compared(), e.mismatches, e.score(), e.low_quality_mismatches)
+    );
+}
+
+// r[verify mate_registration.best+2]
+// r[verify mate_registration.registered]
+// r[verify mate_registration.outward]
+// r[verify mate_registration.candidates+2]
+/// Completeness where nothing but the truth can score: on a de Bruijn
+/// universe with clean reads, the pair is registered at the true offset
+/// exactly when that offset is weighed and reaches `min_score`, unless it
+/// makes `min_score` aligned bases read-through, which is outward. Otherwise
+/// it is neither registered nor ambiguous. However the alignments are
+/// spelled: hidden indels, clips, `=`/`X`, `N`, `P`, trims.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCase) {
+    let params = draw_params_at_least(&tc, 7, 4);
+    let case = draw_unique_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let result = built.register(&params);
+    let reachable = considered(&built, truth, &params)
+        && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
+    if !reachable {
+        assert!(
+            !matches!(result, MateRegistration::Registered(_) | MateRegistration::Ambiguous),
+            "{result:?}"
+        );
+    } else if aligned_read_through(&built, truth) >= i64::from(params.min_score) {
+        assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
+    } else {
+        let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+        assert_eq!(reg.offset(), truth);
+    }
+}
+
+// r[verify mate_registration.no_fit+2]
+/// When no offset reaches `min_score`, the geometry decides: apart, outward,
+/// inconsistent or too short, in that order. On a de Bruijn universe only
+/// the true offset can reach it; the forward mate's alignment is moved to
+/// make every geometry.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn when_nothing_reaches_min_score_the_geometry_decides(tc: TestCase) {
+    let params = draw_params_at_least(&tc, 7, 4);
+    let case = draw_unique_case(&tc, &params);
+    let moved = tc.draw(gs::integers::<i64>().min_value(-700).max_value(700));
+    let built = build(&case, draw_layout(&tc), &[Tweak::MoveForward(moved)]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let truth_scores = considered(&built, truth, &params)
+        && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
+    if !truth_scores {
+        assert_eq!(built.register(&params), expected_no_fit(&built, &params));
+    }
+}
+
+/// Reads with a tandem copy around their overlap: a tract of exact copies of
+/// a unit of at most `max_shift` bases, at least two units long, covering the
+/// overlap and inside the two reads. Errors leave every template position
+/// with its true base in one mate or with none: a substitution only inside
+/// the overlap and in one mate, `N`, IUPAC codes and poor qualities anywhere
+/// in one mate.
+fn draw_copy_case(tc: &TestCase, params: &RegistrationParams) -> Case {
+    let forward_len = tc.draw(gs::integers::<u32>().min_value(2).max_value(MAX_READ));
+    let reverse_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_READ));
+    let (template_len, trim) = draw_template_and_trims(
+        tc,
+        forward_len,
+        reverse_len,
+        1..=forward_len + reverse_len - 1,
+        true,
+    );
+    let mut case = Case::clean(
+        forward_len,
+        reverse_len,
+        template_len,
+        xorshift_bases(
+            tc.draw(gs::integers::<u64>()),
+            (reverse_len + template_len + forward_len) as usize,
+        ),
+    );
+    case.trim = trim;
+    let reach = |case: &Case, side: Side| {
+        let start = case.universe_start(side);
+        (start, start + case.stored_len(side))
+    };
+    if reach(&case, Side::Forward).1 - reach(&case, Side::Forward).0 < 2 {
+        // Two untrimmed forward bases leave room for a copy of one base.
+        case.trim = [0, 0];
+    }
+    let ((fs, fe), (rs, re)) = (reach(&case, Side::Forward), reach(&case, Side::Reverse));
+    let (os, oe) = (fs.max(rs), fe.min(re));
+    let (us, ue) = (fs.min(rs), fe.max(re));
+    let max_unit = params.max_shift.min((ue - us) / 2);
+    let unit = tc.draw(gs::integers::<u32>().min_value(1).max_value(max_unit));
+    let len = tc.draw(gs::integers::<u32>().min_value((2 * unit).max(oe - os)).max_value(ue - us));
+    let start = tc.draw(
+        gs::integers::<u32>().min_value(us.max(oe.saturating_sub(len))).max_value(os.min(ue - len)),
+    );
+    Tract {
+        start,
+        len,
+        unit: xorshift_bases(tc.draw(gs::integers::<u64>()), unit as usize),
+        diverged: vec![],
+    }
+    .lay(&mut case.universe);
+    case.indel = draw_indel(tc, template_len, reverse_len, None);
+    case.aligners = if tc.draw(gs::booleans()) {
+        [PLAIN, PLAIN]
+    } else {
+        [draw_aligner(tc, forward_len), draw_aligner(tc, reverse_len)]
+    };
+    case.quals = draw_quals(tc, params);
+    let n = tc.draw(gs::integers::<usize>().max_value(6));
+    let mut used = Vec::new();
+    for _ in 0..n {
+        let u = tc.draw(gs::integers::<u32>().min_value(us).max_value(ue - 1));
+        if used.contains(&u) {
+            continue;
+        }
+        used.push(u);
+        let in_overlap = (os..oe).contains(&u);
+        let side = if in_overlap {
+            draw_side(tc)
+        } else if (fs..fe).contains(&u) {
+            Side::Forward
+        } else {
+            Side::Reverse
+        };
+        let min_q = params.min_base_quality.as_byte();
+        let kind = match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 if in_overlap => {
+                EditKind::Substitute(tc.draw(gs::integers::<u8>().min_value(1).max_value(3)))
+            }
+            1 if (1..=93).contains(&min_q) && case.quals[side.i()] != Qual::Missing => {
+                EditKind::Quality(tc.draw(gs::integers::<u8>().max_value(min_q - 1)))
+            }
+            _ => EditKind::Base(tc.draw(gs::sampled_from(NOT_ACGT.to_vec()))),
+        };
+        let at = u - case.universe_start(side);
+        case.edits.push(Edit { side, at, kind });
+    }
+    tc.note(&format!(
+        "copy: unit {unit} tract {start}..{} overlap {os}..{oe} reads {us}..{ue}",
+        start + len
+    ));
+    note_case(tc, &case, params);
+    case
+}
+
+// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.ambiguity+2]
+/// A tandem copy around the overlap: once the true offset is weighed and
+/// reaches `rival_score`, the pair is never registered (another copy count
+/// explains the reads as well), and it is ambiguous once the true offset also
+/// reaches `min_score`.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_tandem_copy_around_the_overlap_is_never_registered(tc: TestCase) {
+    let params = draw_params(&tc);
+    let params = RegistrationParams { max_shift: params.max_shift.max(1), ..params };
+    let case = draw_copy_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    if !considered(&built, truth, &params) {
+        return;
+    }
+    let score = evidence(&built, truth, &params).unwrap().score();
+    let result = built.register(&params);
+    if score >= i64::from(params.rival_score.max(params.min_score)) {
+        assert_eq!(result, MateRegistration::Ambiguous, "truth scores {score}");
+    } else if score >= i64::from(params.rival_score) {
+        assert!(!matches!(result, MateRegistration::Registered(_)), "{result:?}");
+    }
+}
+
+/// A tract-length variant aligned the BWA way: `flank + tract + flank`, the
+/// tract `tract_len` bases of `unit` repeated, the reference holding `delta`
+/// copies more (or fewer, when negative), the mates of equal length cut so
+/// their true overlap is `overlap` bases, or the whole template when that is
+/// shorter.
+fn tract_variant(
+    seed: u64,
+    unit: Vec<IupacBase>,
+    tract_len: u32,
+    flank: u32,
+    overlap: u32,
+    delta: i32,
+) -> Case {
+    let u = unit.len() as u32;
+    let mut template_len = 2 * flank + tract_len;
+    let overlap = overlap.min(template_len);
+    template_len += (template_len + overlap) % 2;
+    let read_len = (template_len + overlap) / 2;
+    let mut case = Case::clean(
+        read_len,
+        read_len,
+        template_len,
+        xorshift_bases(seed, (2 * read_len + template_len) as usize),
+    );
+    Tract { start: read_len + flank, len: tract_len, unit, diverged: vec![] }
+        .lay(&mut case.universe);
+    let copies = delta.unsigned_abs();
+    case.indel = Some(if delta < 0 {
+        Indel::Insertion { at: flank, len: u * copies.min(tract_len / u).max(1) }
+    } else {
+        Indel::Deletion { at: flank, len: u * copies }
+    });
+    case.aligners = BWA;
+    case
+}
+
+// r[verify mate_registration.limits+2]
+/// Limit 1 is where it is stated: BWA-aligned tract-length variants (one
+/// unit) of clean reads whose true offset reaches `rival_score`, with units
+/// on both sides of `max_shift`. A wrong registration only happens once the
+/// unit exceeds `max_shift`.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_tract_variant_is_misregistered_only_beyond_max_shift(tc: TestCase) {
+    let max_shift = tc.draw(gs::integers::<u32>().max_value(100));
+    let params = RegistrationParams { max_shift, ..draw_params(&tc) };
+    let unit_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(max_shift + 16));
+    let unit = xorshift_bases(tc.draw(gs::integers::<u64>()), unit_len as usize);
+    let tract_len = tc.draw(gs::integers::<u32>().min_value(2 * unit_len).max_value(3 * unit_len));
+    let flank = tc.draw(gs::integers::<u32>().min_value(1).max_value(60));
+    let overlap = tc.draw(gs::integers::<u32>().min_value(1).max_value(tract_len));
+    let delta = tc.draw(gs::sampled_from(vec![-1, 1]));
+    let case =
+        tract_variant(tc.draw(gs::integers::<u64>()), unit, tract_len, flank, overlap, delta);
+    note_case(&tc, &case, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    let reaches = evidence(&built, truth, &params)
+        .is_some_and(|e| e.score() >= i64::from(params.rival_score));
+    assert!(reg.offset() == truth || !reaches || unit_len > max_shift, "{reg:?}");
+}
+
+// r[verify mate_registration.limits+2]
+/// Limit 2 is where it is stated: BWA-aligned tract-length variants whose
+/// shift is within `max_shift`, the true offset weakened by a short overlap,
+/// sequencing errors and errors that coincide under the implied offset. A
+/// wrong registration only happens while the truth scores below
+/// `rival_score`.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_tract_variant_is_misregistered_only_below_rival_score(tc: TestCase) {
+    let params = draw_params(&tc);
+    let params = RegistrationParams { max_shift: params.max_shift.clamp(1, 100), ..params };
+    let unit_len = tc.draw(gs::integers::<u32>().min_value(1).max_value(params.max_shift));
+    let unit = xorshift_bases(tc.draw(gs::integers::<u64>()), unit_len as usize);
+    let tract_len = tc.draw(gs::integers::<u32>().min_value(unit_len).max_value(3 * unit_len));
+    let flank = tc.draw(gs::integers::<u32>().min_value(1).max_value(60));
+    let overlap =
+        tc.draw(gs::integers::<u32>().min_value(1).max_value(params.rival_score.min(40) + 12));
+    let copies = if 2 * unit_len <= params.max_shift { 2 } else { 1 };
+    let delta = tc.draw(gs::integers::<i32>().min_value(-copies).max_value(copies));
+    let delta = if delta == 0 { 1 } else { delta };
+    let mut case =
+        tract_variant(tc.draw(gs::integers::<u64>()), unit, tract_len, flank, overlap, delta);
+    case.edits = (0..tc.draw(gs::integers::<usize>().max_value(4)))
+        .map(|_| Edit {
+            side: draw_side(&tc),
+            at: tc.draw(gs::integers::<u32>().max_value(MAX_READ)),
+            kind: EditKind::Substitute(tc.draw(gs::integers::<u8>().min_value(1).max_value(3))),
+        })
+        .collect();
+    case.coincident = (0..tc.draw(gs::integers::<usize>().max_value(2)))
+        .map(|_| Coincident {
+            at: tc.draw(gs::integers::<u32>().max_value(MAX_READ)),
+            shift: i64::from(delta) * i64::from(unit_len),
+            by: tc.draw(gs::integers::<u8>().min_value(1).max_value(3)),
+        })
+        .collect();
+    note_case(&tc, &case, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let score = evidence(&built, truth, &params).map(Evidence::score);
+    tc.note(&format!("truth scores {score:?}"));
+    let MateRegistration::Registered(reg) = built.register(&params) else { return };
+    assert!(
+        reg.offset() == truth || score.is_none_or(|s| s < i64::from(params.rival_score)),
+        "{reg:?}"
     );
 }
 
 // r[verify mate_registration.unpaired]
-#[hegel::test]
-fn same_strand_and_hard_clipped_pairs_are_refused(tc: TestCase) {
-    let case = draw_case(&tc, ANY);
-    let tweak = if tc.draw(gs::booleans()) {
-        Tweak::SameStrand { reverse: tc.draw(gs::booleans()) }
+// r[verify mate_registration.symmetric]
+/// Each precondition refuses with its own reason, in the spec's order when
+/// several apply, whichever mate comes first.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn preconditions_refuse_in_order(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let mut tweaks = Vec::new();
+    if tc.draw(gs::booleans()) {
+        tweaks.push(Tweak::Unlinked);
+    }
+    if tc.draw(gs::booleans()) {
+        tweaks.push(Tweak::SameStrand { reverse: tc.draw(gs::booleans()) });
+    }
+    if tc.draw(gs::booleans()) {
+        tweaks.push(Tweak::HardClip { side: draw_side(&tc), at_start: tc.draw(gs::booleans()) });
+    }
+    if tc.draw(gs::booleans()) {
+        tweaks.push(Tweak::NoSequence(draw_side(&tc)));
+    }
+    if tc.draw(gs::booleans()) {
+        tweaks.push(Tweak::NoAlignedBlock(draw_side(&tc)));
+    }
+    let missing = tc.draw(gs::booleans());
+    let built = build(&case, draw_layout(&tc), &tweaks);
+    let has = |want: fn(&Tweak) -> bool| tweaks.iter().any(want);
+    let expected = if missing {
+        UnpairedReason::MissingRecord
+    } else if has(|t| *t == Tweak::Unlinked) {
+        UnpairedReason::NotMates
+    } else if has(|t| matches!(t, Tweak::SameStrand { .. })) {
+        UnpairedReason::SameStrand
+    } else if has(|t| matches!(t, Tweak::HardClip { .. })) {
+        UnpairedReason::HardClipped
+    } else if has(|t| matches!(t, Tweak::NoSequence(_))) {
+        UnpairedReason::NoSequence
+    } else if has(|t| matches!(t, Tweak::NoAlignedBlock(_))) {
+        UnpairedReason::NoAlignedBlock
     } else {
-        Tweak::HardClip { forward: tc.draw(gs::booleans()), at_start: tc.draw(gs::booleans()) }
+        return;
     };
-    let built = build(&case, tc.draw(gs::booleans()), tweak);
-    let expected = match tweak {
-        Tweak::SameStrand { .. } => UnpairedReason::SameStrand,
-        _ => UnpairedReason::HardClipped,
-    };
-    let params = RegistrationParams::default();
-    for (a, b) in [(built.forward, built.reverse), (built.reverse, built.forward)] {
+    let other = if missing { ri(built.store.len() as u32) } else { built.reverse };
+    for (a, b) in [(built.forward, other), (other, built.forward)] {
         assert_eq!(built.store.register_mates(a, b, &params), MateRegistration::Unpaired(expected));
     }
 }
 
+// r[verify mate_registration.unpaired]
+/// A record is never its own mate.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_record_is_not_its_own_mate(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    for idx in [built.forward, built.reverse] {
+        assert_eq!(
+            built.store.register_mates(idx, idx, &params),
+            MateRegistration::Unpaired(UnpairedReason::NotMates)
+        );
+    }
+}
+
+/// The generator's universe: no four consecutive bases occur twice, which
+/// is what the de Bruijn properties rely on.
+#[test]
+fn the_unique_universe_repeats_no_four_bases() {
+    let bases = unique_bases(117, [IupacBase::G, IupacBase::T, IupacBase::A, IupacBase::C], 259);
+    let ascii = IupacBase::to_ascii_slice(&bases);
+    let mut words: Vec<&[u8]> = ascii.windows(DE_BRUIJN_ORDER).collect();
+    let n = words.len();
+    words.sort_unstable();
+    words.dedup();
+    assert_eq!((n, words.len()), (256, 256));
+}
+
+// ---------------------------------------------------------------------------
+// Pinned cases.
+
 fn pinned(case: &Case) -> (Built, MateRegistration) {
-    let built = build(case, false, Tweak::None);
-    let result =
-        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
+    let built = build(case, Layout::default(), &[]);
+    let result = built.register(&RegistrationParams::default());
     (built, result)
 }
 
@@ -891,22 +1671,28 @@ fn cigar_text(cigar: &[CigarOp]) -> String {
     crate::bam::CigarStr(cigar).to_string()
 }
 
-// r[verify mate_registration.search+2]
-/// The reviewer's counterexample: a 30 bp insertion in the overlap, the
-/// forward mate `100M50S`, the reverse `50S100M`. The only block pair implies
-/// an offset 30 off the true one; the search finds the true one.
+// r[verify mate_registration.params+2]
+#[test]
+fn the_defaults_are_the_documented_ones() {
+    let p = RegistrationParams::default();
+    assert_eq!(
+        (p.min_score, p.rival_score, p.min_base_quality, p.max_shift),
+        (12, 8, BaseQuality::from_byte(20), 64)
+    );
+}
+
+// r[verify mate_registration.candidates+2]
+/// A 30 bp insertion in the overlap, the forward mate `100M50S`, the reverse
+/// `50S100M`. The only block pair implies an offset 30 off the true one; the
+/// scan within `max_shift` finds the true one.
 #[test]
 fn an_insertion_clipped_in_both_mates_is_registered_at_the_true_offset() {
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 230,
-        universe: xorshift_bases(0x5eed, 530),
-        indel: Some(Indel::Insertion { at: 100, len: 30 }),
-        forward: Aligner { spelling: Spelling::ClipBeyond, anchor: Anchor::Start, ..PLAIN },
-        reverse: Aligner { spelling: Spelling::ClipBeyond, anchor: Anchor::End, ..PLAIN },
-        errors: vec![],
-    };
+    let mut case = Case::clean(150, 150, 230, xorshift_bases(0x5eed, 530));
+    case.indel = Some(Indel::Insertion { at: 100, len: 30 });
+    case.aligners = [
+        Aligner { spelling: Spelling::ClipBeyond, anchor: Anchor::Start, ..PLAIN },
+        Aligner { spelling: Spelling::ClipBeyond, anchor: Anchor::End, ..PLAIN },
+    ];
     let (built, result) = pinned(&case);
     assert_eq!(cigar_text(&built.cigars[0]), "100M50S");
     assert_eq!(cigar_text(&built.cigars[1]), "50S100M");
@@ -916,22 +1702,12 @@ fn an_insertion_clipped_in_both_mates_is_registered_at_the_true_offset() {
     assert_eq!(reg.mismatches(), 0);
 }
 
-// r[verify mate_registration.read_through]
+// r[verify mate_registration.read_through+2]
 /// A 100 bp fragment read by two 150 bp mates: each reads 50 adapter bases,
 /// which the aligner clips, and the offset is negative.
 #[test]
 fn a_read_through_pair_pairs_only_template_bases() {
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 100,
-        universe: xorshift_bases(0xadab, 400),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    let (built, result) = pinned(&case);
+    let (built, result) = pinned(&Case::clean(150, 150, 100, xorshift_bases(0xadab, 400)));
     assert_eq!(cigar_text(&built.cigars[0]), "100M50S");
     assert_eq!(cigar_text(&built.cigars[1]), "50S100M");
     let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
@@ -945,117 +1721,105 @@ fn a_read_through_pair_pairs_only_template_bases() {
     assert_eq!(reg.partner(ri(7), QPos::ZERO), None, "not one of the mates");
 }
 
-/// Two gapless mates with one candidate, overlapping inside a CA repeat with
-/// unique flanks: the offset and the offset ± 2 fit equally.
-// r[verify mate_registration.periodic+2]
+// r[verify mate_registration.outward]
+/// The same fragment with the adapters aligned as matches: at the true
+/// offset 50 aligned bases of each mate are read-through, which a pair read
+/// inward cannot produce.
+#[test]
+fn aligned_read_through_is_outward() {
+    let mut case = Case::clean(150, 150, 100, xorshift_bases(0xadab, 400));
+    case.aligners = [Aligner { adapter_aligned: 50, ..PLAIN }; 2];
+    let (built, result) = pinned(&case);
+    assert_eq!(cigar_text(&built.cigars[0]), "150M");
+    assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
+}
+
+// r[verify mate_registration.periodic+3]
+/// Two gapless mates overlapping inside a CA repeat with unique flanks: the
+/// offset and the offset ± 2 fit equally.
 #[test]
 fn a_gapless_pair_overlapping_in_a_repeat_is_ambiguous() {
-    let mut universe = xorshift_bases(0xca, 400);
-    // Overlap is template 80..150, universe 230..300.
+    let mut universe = xorshift_bases(0xca, 530);
+    // The overlap is template 80..150, universe 230..300.
     for (i, b) in universe[230..300].iter_mut().enumerate() {
         *b = if i % 2 == 0 { IupacBase::C } else { IupacBase::A };
     }
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 230,
-        universe,
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    assert_eq!(pinned(&case).1, MateRegistration::Ambiguous);
+    assert_eq!(pinned(&Case::clean(150, 150, 230, universe)).1, MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.scoring]
-/// A mismatch at a poor-quality base and an `N` count for nothing; a good
-/// mismatch counts.
+// r[verify mate_registration.scoring+2]
+/// A disagreement at a poor-quality base and an `N` count for nothing; a
+/// disagreement at good bases counts; a read without qualities compares
+/// every base.
 #[test]
 fn poor_bases_and_ns_do_not_count() {
-    let base = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 230,
-        universe: xorshift_bases(0x9, 530),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![
-            ReadError { forward: true, at: 100, kind: ErrorKind::PoorSubstitution(1) },
-            ReadError { forward: false, at: 30, kind: ErrorKind::N },
-        ],
-    };
+    let mut base = Case::clean(150, 150, 230, xorshift_bases(0x9, 530));
+    base.edits = vec![
+        Edit { side: Side::Forward, at: 100, kind: EditKind::Substitute(1) },
+        Edit { side: Side::Forward, at: 100, kind: EditKind::Quality(5) },
+        Edit { side: Side::Reverse, at: 30, kind: EditKind::Base(IupacBase::N) },
+    ];
     let MateRegistration::Registered(reg) = pinned(&base).1 else { panic!() };
     assert_eq!((reg.compared(), reg.mismatches(), reg.low_quality_mismatches()), (68, 0, 1));
 
     let mut counted = base.clone();
-    counted.errors.push(ReadError { forward: true, at: 120, kind: ErrorKind::Substitution(2) });
+    counted.edits.push(Edit { side: Side::Forward, at: 120, kind: EditKind::Substitute(2) });
     let MateRegistration::Registered(reg) = pinned(&counted).1 else { panic!() };
-    assert_eq!((reg.compared(), reg.mismatches()), (68, 1));
+    assert_eq!((reg.compared(), reg.mismatches(), reg.score()), (68, 1, 64));
+
+    let mut missing = counted.clone();
+    missing.quals = [Qual::Missing; 2];
+    let MateRegistration::Registered(reg) = pinned(&missing).1 else { panic!() };
+    assert_eq!((reg.compared(), reg.mismatches(), reg.low_quality_mismatches()), (69, 2, 0));
 }
 
-// r[verify mate_registration.no_fit]
-/// Mates sharing fewer than `min_overlap` bases are too short to check.
+// r[verify mate_registration.no_fit+2]
+/// Mates sharing 5 bases cannot reach `min_score`.
 #[test]
 fn a_tiny_overlap_is_too_short() {
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 295,
-        universe: xorshift_bases(0x7, 600),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    assert_eq!(pinned(&case).1, MateRegistration::TooShort);
+    assert_eq!(
+        pinned(&Case::clean(150, 150, 295, xorshift_bases(0x7, 595))).1,
+        MateRegistration::TooShort
+    );
 }
 
-// r[verify mate_registration.no_fit]
+// r[verify mate_registration.no_fit+2]
 /// Mates whose alignments overlap by 70 bases but whose bases disagree
 /// everywhere are inconsistent.
 #[test]
 fn disagreeing_bases_are_inconsistent() {
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 230,
-        universe: xorshift_bases(0x3, 530),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: (0..70)
-            .map(|i| ReadError { forward: false, at: i, kind: ErrorKind::Substitution(1) })
-            .collect(),
-    };
+    let mut case = Case::clean(150, 150, 230, xorshift_bases(0x3, 530));
+    case.edits = (0..70)
+        .map(|i| Edit { side: Side::Reverse, at: i, kind: EditKind::Substitute(1) })
+        .collect();
     assert_eq!(pinned(&case).1, MateRegistration::Inconsistent);
+}
+
+// r[verify mate_registration.no_fit+2]
+/// Mates 100 bases apart are apart; a reverse mate wholly before its forward
+/// mate faces outward.
+#[test]
+fn mates_that_do_not_meet_are_apart_or_outward() {
+    let case = Case::clean(50, 50, 200, xorshift_bases(0x07, 300));
+    assert_eq!(pinned(&case).1, MateRegistration::Apart);
+    let built = build(&case, Layout::default(), &[Tweak::MoveForward(400)]);
+    assert_eq!(
+        built.register(&RegistrationParams::default()),
+        MateRegistration::Unpaired(UnpairedReason::Outward)
+    );
 }
 
 // r[verify mate_registration.unpaired]
 #[test]
 fn unlinked_or_missing_records_are_refused() {
-    let case = Case {
-        forward_len: 50,
-        reverse_len: 50,
-        template_len: 80,
-        universe: xorshift_bases(0x1, 180),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    let built = build(&case, false, Tweak::None);
+    let case = Case::clean(50, 50, 80, xorshift_bases(0x1, 180));
+    let built = build(&case, Layout::default(), &[]);
     let params = RegistrationParams::default();
     assert_eq!(
         built.store.register_mates(built.forward, ri(9), &params),
         MateRegistration::Unpaired(UnpairedReason::MissingRecord)
     );
-    assert_eq!(
-        built.store.register_mates(built.forward, built.forward, &params),
-        MateRegistration::Unpaired(UnpairedReason::NotMates)
-    );
-    let mut unlinked = build(&case, false, Tweak::None);
+    let mut unlinked = build(&case, Layout::default(), &[]);
     unlinked.store.sort_by_pos();
     assert_eq!(
         unlinked.store.register_mates(ri(0), ri(1), &params),
@@ -1063,109 +1827,57 @@ fn unlinked_or_missing_records_are_refused() {
     );
 }
 
-// r[verify mate_registration.params]
-#[test]
-fn the_default_allowance_is_ten_percent_but_at_least_one() {
-    let allowance = RegistrationParams::default().mismatches;
-    assert_eq!(allowance.allowed(0), 1);
-    assert_eq!(allowance.allowed(19), 1);
-    assert_eq!(allowance.allowed(20), 2);
-    assert_eq!(allowance.allowed(130), 13);
-}
-
-// r[verify mate_registration.no_fit]
-// r[verify mate_registration.unpaired]
-/// A reverse mate wholly before its forward mate faces outward.
-#[test]
-fn an_outward_pair_is_refused() {
-    let case = Case {
-        forward_len: 50,
-        reverse_len: 50,
-        template_len: 80,
-        universe: xorshift_bases(0x07, 180),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    let built = build(&case, false, Tweak::MoveForward(200));
-    assert_eq!(
-        built.store.register_mates(built.reverse, built.forward, &RegistrationParams::default()),
-        MateRegistration::Unpaired(UnpairedReason::Outward)
-    );
-}
-
 /// Two gapless 150 bp mates; the forward one aligns straight through an indel
 /// at template position 40, which the reverse one does not reach, so the one
-/// proposed offset is off by the indel's length.
+/// implied offset is off by the indel's length.
 fn aligned_through(template_len: u32, indel: Indel) -> Case {
-    Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len,
-        universe: xorshift_bases(0x1d, (300 + template_len) as usize),
-        indel: Some(indel),
-        forward: Aligner { spelling: Spelling::Ungapped, anchor: Anchor::Start, ..PLAIN },
-        reverse: PLAIN,
-        errors: vec![],
-    }
+    let mut case =
+        Case::clean(150, 150, template_len, xorshift_bases(0x1d, (300 + template_len) as usize));
+    case.indel = Some(indel);
+    case.aligners[0] = Aligner { spelling: Spelling::Ungapped, anchor: Anchor::Start, ..PLAIN };
+    case
 }
 
-// r[verify mate_registration.search+2]
-/// A 70-base overlap carries the extra evidence the search asks for: the true
-/// offset is registered although both CIGARs are `150M` and propose an offset
-/// five bases off.
+// r[verify mate_registration.candidates+2]
+/// Both CIGARs are `150M` and imply an offset five bases off; the true one
+/// is within `max_shift` and registered.
 #[test]
 fn a_deletion_aligned_through_is_registered_at_the_true_offset() {
     let (built, result) = pinned(&aligned_through(230, Indel::Deletion { at: 40, len: 5 }));
     assert_eq!(cigar_text(&built.cigars[0]), "150M");
     assert_eq!(cigar_text(&built.cigars[1]), "150M");
-    assert_eq!(alignment_offsets(&built), [85]);
+    assert_eq!(implied_offsets(&built), [85]);
     let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
-    assert_eq!(reg.offset(), 80);
-    assert_eq!(reg.compared(), 70);
+    assert_eq!((reg.offset(), reg.compared()), (80, 70));
 }
 
-// r[verify mate_registration.search+2]
-// r[verify mate_registration.no_fit]
-/// A 12-base true overlap is too short for the evidence a search asks for
-/// (`min_overlap` + 4 here): with the proposed offset overlapping by 17 the
-/// pair is inconsistent; with it overlapping by 7 it is too short to search.
+// r[verify mate_registration.candidates+2]
+// r[verify mate_registration.ambiguity+2]
+/// A 12-base true overlap reaches `min_score` however far from it the
+/// implied offset is within `max_shift`: here it pairs 17 bases, or 7.
 #[test]
-fn a_short_overlap_aligned_through_is_refused() {
-    let (built, result) = pinned(&aligned_through(288, Indel::Insertion { at: 40, len: 5 }));
-    assert_eq!(cigar_text(&built.cigars[0]), "150M");
-    assert_eq!(alignment_offsets(&built), [133]);
-    assert_eq!(result, MateRegistration::Inconsistent);
-
-    let (built, result) = pinned(&aligned_through(288, Indel::Deletion { at: 40, len: 5 }));
-    assert_eq!(alignment_offsets(&built), [143]);
-    assert_eq!(result, MateRegistration::TooShort);
+fn a_short_overlap_aligned_through_is_registered_at_the_true_offset() {
+    for (indel, implied) in
+        [(Indel::Insertion { at: 40, len: 5 }, 133), (Indel::Deletion { at: 40, len: 5 }, 143)]
+    {
+        let (built, result) = pinned(&aligned_through(288, indel));
+        assert_eq!(implied_offsets(&built), [implied]);
+        let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
+        assert_eq!((reg.offset(), reg.score()), (138, 12));
+    }
 }
 
-// r[verify mate_registration.periodic+2]
-/// A 5-base fragment read by a 20 bp and a 72 bp mate, both reads running on
-/// into a `TTAAG` repeat in the adapter sequence. The true overlap is too short
-/// to register; the search finds an offset 15 off that fits the repeat with two
-/// mismatches. Its period shifts must be compared with it on the same
-/// positions: judged against the mismatch allowance instead, they were ruled
-/// out and the wrong offset was registered.
+// r[verify mate_registration.periodic+3]
+/// A 5-base fragment read by a 20 bp and a 72 bp mate, both running on into a
+/// `TTAAG` repeat in the adapter sequence. The true overlap is too short to
+/// register; an offset 15 off fits the repeat, and the template it implies
+/// holds the repeat.
 #[test]
-fn a_search_hit_inside_a_repeat_is_not_registered() {
+fn an_offset_inside_an_adapter_repeat_is_not_registered() {
     let universe = IupacBase::from_ascii_slice(
         b"AAAAAGATTGCCTTCCTCTGATCCGCAGAGTAACATCACTGAACTGTGTTTTGCTAAGTTAAGTTAAGTTAAGTTAAGTTAAGTTTCGTTAAGGTGC",
     );
-    let case = Case {
-        forward_len: 20,
-        reverse_len: 72,
-        template_len: 5,
-        universe,
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
-    };
-    let (built, result) = pinned(&case);
+    let (built, result) = pinned(&Case::clean(20, 72, 5, universe));
     assert_eq!(cigar_text(&built.cigars[0]), "5M15S");
     assert_eq!(cigar_text(&built.cigars[1]), "67S5M");
     assert!(!matches!(result, MateRegistration::Registered(_)), "{result:?}");
@@ -1174,50 +1886,42 @@ fn a_search_hit_inside_a_repeat_is_not_registered() {
 /// A linked pair from explicit reads, both `nM`, the forward mate at 1000 and
 /// the reverse mate `implied` further right, so its alignments imply offset
 /// `implied`; `qual` gives every base of each read its quality.
-fn explicit_pair(forward: &[u8], reverse: &[u8], implied: u32, qual: [&[u8]; 2]) -> Built {
-    let fseq = IupacBase::from_ascii_slice(forward);
-    let rseq = IupacBase::from_ascii_slice(reverse);
-    let fcigar = vec![CigarOp::new(CigarOpType::Match, fseq.len() as u32)];
-    let rcigar = vec![CigarOp::new(CigarOpType::Match, rseq.len() as u32)];
-    let (fpos, rpos) = (Pos0::new(1000).unwrap(), Pos0::new(1000 + implied).unwrap());
+fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2]) -> Built {
+    let seqs = [IupacBase::from_ascii_slice(forward), IupacBase::from_ascii_slice(reverse)];
+    let cigars = seqs.clone().map(|s| vec![CigarOp::new(CigarOpType::Match, s.len() as u32)]);
+    let starts = [1000, 1000 + implied];
+    let pos = starts.map(|s| Pos0::new(s as u32).unwrap());
     let mut store = RecordStore::new();
-    let mut push = |pos: Pos0, mate: Pos0, flags: u16, cigar: &[CigarOp], seq: &[IupacBase], q: &[u8]| {
-        let (matching, indels) = calc_matches_indels(cigar);
+    let mut push = |i: usize, flags: u16| {
+        let (matching, indels) = calc_matches_indels(&cigars[i]);
         store
             .push_fields(
-                pos,
-                compute_end_pos(pos, cigar).unwrap(),
+                pos[i],
+                compute_end_pos(pos[i], &cigars[i]).unwrap(),
                 BamFlags::from(flags),
                 MappingQuality::from_byte(60),
                 matching,
                 indels,
                 b"frag",
-                cigar,
-                seq,
-                q,
+                &cigars[i],
+                &seqs[i],
+                qual[i],
                 &[],
                 Some(tid(0)),
-                MateFields { tid: Some(tid(0)), pos: Some(mate), template_len: None },
+                MateFields { tid: Some(tid(0)), pos: Some(pos[1 - i]), template_len: None },
                 &mut (),
             )
             .unwrap()
             .unwrap()
     };
-    let f = push(fpos, rpos, 0x1 | 0x40, &fcigar, &fseq, qual[0]);
-    let r = push(rpos, fpos, 0x1 | 0x10 | 0x80, &rcigar, &rseq, qual[1]);
+    let forward = push(0, 0x1 | 0x40);
+    let reverse = push(1, 0x1 | 0x10 | 0x80);
     assert_eq!(store.link_mates().pairs, 1);
-    Built {
-        store,
-        forward: f,
-        reverse: r,
-        seqs: [fseq, rseq],
-        quals: [qual[0].to_vec(), qual[1].to_vec()],
-        cigars: [fcigar, rcigar],
-    }
+    Built { store, forward, reverse, seqs, quals: qual.map(<[u8]>::to_vec), cigars, starts }
 }
 
 // r[verify mate_registration.periodic+3]
-// r[verify mate_registration.limits]
+// r[verify mate_registration.limits+2]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
 /// anchored on its own flank, so the implied offset (130) is a unit off the
@@ -1229,9 +1933,7 @@ fn a_tract_length_variant_of_a_twenty_base_unit_is_ambiguous() {
     let reverse = b"GATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTATGCGAAGATCCGGCGAGACTCACACGGTGGGAAAGTTCCCCATCGGCCGATGCCTAAC";
     let q = [30u8; 150];
     let built = explicit_pair(forward, reverse, 130, [&q, &q]);
-    let result =
-        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
-    assert_eq!(result, MateRegistration::Ambiguous);
+    assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
 // r[verify mate_registration.periodic+3]
@@ -1249,9 +1951,7 @@ fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
     let mut rq = [30u8; 150];
     rq[..8].fill(10);
     let built = explicit_pair(forward, reverse, 66, [&fq, &rq]);
-    let result =
-        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
-    assert_eq!(result, MateRegistration::Ambiguous);
+    assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
 // r[verify mate_registration.ambiguity+2]
@@ -1260,16 +1960,102 @@ fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
 /// offsets that pair only a few positions of it are no rivals.
 #[test]
 fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
-    let case = Case {
-        forward_len: 150,
-        reverse_len: 150,
-        template_len: 288,
-        universe: xorshift_bases(64, 588),
-        indel: None,
-        forward: PLAIN,
-        reverse: PLAIN,
-        errors: vec![],
+    let MateRegistration::Registered(reg) =
+        pinned(&Case::clean(150, 150, 288, xorshift_bases(64, 588))).1
+    else {
+        panic!()
     };
-    let MateRegistration::Registered(reg) = pinned(&case).1 else { panic!() };
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
+}
+
+// r[verify mate_registration.limits+2]
+/// Limit 1 happens: a 70-base unit, three copies in the molecule and two in
+/// the reference. The true offset is a unit beyond `max_shift` of the one the
+/// alignments imply, which pairs agreeing copies and is registered.
+#[test]
+fn a_tract_variant_of_a_unit_beyond_max_shift_registers_the_implied_offset() {
+    let case = tract_variant(0x11, xorshift_bases(0x70, 70), 210, 20, 100, -1);
+    let (built, result) = pinned(&case);
+    let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
+    assert_eq!(implied_offsets(&built), [case.true_offset() - 70]);
+    assert_eq!(reg.offset(), case.true_offset() - 70);
+}
+
+// r[verify mate_registration.limits+2]
+/// Limit 2 happens: a 66-base tract of a 30-base unit, the mates' true
+/// overlap 6 bases in it, the reference one copy short. The truth scores 6,
+/// below `rival_score`; the implied offset pairs a whole unit more, all
+/// agreeing, and the template it implies holds 36 tract bases, less than two
+/// copies.
+#[test]
+fn a_true_overlap_below_rival_score_registers_the_implied_offset() {
+    let case = tract_variant(0x22, xorshift_bases(0x30, 30), 66, 60, 6, -1);
+    let (built, result) = pinned(&case);
+    assert_eq!(
+        evidence(&built, case.true_offset(), &RegistrationParams::default()).unwrap().score(),
+        6
+    );
+    let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
+    assert_eq!(implied_offsets(&built), [reg.offset()]);
+    assert_ne!(reg.offset(), case.true_offset());
+}
+
+/// Reads of thousands of bases, unique and repetitive: no quadratic blow-up
+/// at the default `max_shift`, and the accessors agree with the offset.
+#[test]
+fn long_reads_register() {
+    let params = RegistrationParams::default();
+    let case = Case::clean(5000, 5000, 7000, xorshift_bases(0xb16, 17_000));
+    let (built, result) = pinned(&case);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!((reg.offset(), reg.compared(), reg.pairs().len()), (2000, 3000, 3000));
+    assert_eq!(reg.clone(), *reg);
+    assert!(!format!("{reg:?}").is_empty());
+    assert!(reg.pairs().all(|(f, r)| reg.partner(built.forward, f) == Some(r)));
+    assert_eq!(built.register(&RegistrationParams { max_shift: 1000, ..params }), result);
+
+    let mut repeat = case.clone();
+    Tract { start: 4000, len: 9000, unit: xorshift_bases(0x7, 7), diverged: vec![] }
+        .lay(&mut repeat.universe);
+    assert_eq!(pinned(&repeat).1, MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.limits+2]
+/// Limit 2 does not always register the implied offset. Inside a tract of a
+/// 7-base unit, the true offset is 7 (5 shared bases, below `rival_score`)
+/// and the alignments imply -7; the two 12-base reads are identical, so
+/// offset 0, which neither names, scores 12 and is registered.
+#[test]
+fn below_rival_score_another_considered_offset_can_be_registered() {
+    let read = b"GAAGTGTGAAGT";
+    let q = [30u8; 12];
+    let built = explicit_pair(read, read, -7, [&q, &q]);
+    assert_eq!(implied_offsets(&built), [-7]);
+    let MateRegistration::Registered(reg) = built.register(&RegistrationParams::default()) else {
+        panic!()
+    };
+    assert_eq!((reg.offset(), reg.score()), (0, 12));
+}
+
+// r[verify mate_registration.ambiguity_rate]
+/// Overlaps of 12 to 16 error-free bases between two 150 bp mates in
+/// pseudo-random sequence, 4,000 per length: at most one in 1,000 is
+/// ambiguous, and every other one is registered at the true offset.
+#[test]
+fn short_overlaps_in_random_sequence_are_rarely_ambiguous() {
+    let mut ambiguous = 0;
+    for overlap in 12..=16u32 {
+        for i in 0..4000u64 {
+            let seed = (u64::from(overlap) << 32) ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let template_len = 300 - overlap;
+            let case =
+                Case::clean(150, 150, template_len, xorshift_bases(seed, 600 - overlap as usize));
+            match pinned(&case).1 {
+                MateRegistration::Registered(reg) => assert_eq!(reg.offset(), case.true_offset()),
+                MateRegistration::Ambiguous => ambiguous += 1,
+                other => panic!("overlap {overlap}, seed {seed:#x}: {other:?}"),
+            }
+        }
+    }
+    assert!(ambiguous <= 20, "{ambiguous} of 20000 ambiguous");
 }
