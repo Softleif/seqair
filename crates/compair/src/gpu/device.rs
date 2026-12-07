@@ -459,11 +459,8 @@ impl GpuAligner {
         let context = Arc::clone(&self.context);
         let workgroup = self.options.workgroup_size;
 
-        // Launch order: grouped by class, so each class is one contiguous
-        // slice of the pair buffer, and by read length within one. A GPU
-        // runs neighbouring invocations in lockstep, each as many rows as
-        // the longest read among them, so one long read between short ones
-        // costs every neighbour its length.
+        // Launch order: grouped by class, stable within one, so each class is
+        // one contiguous slice of the pair buffer.
         self.order.clear();
         self.order.extend(
             pairs
@@ -475,7 +472,7 @@ impl GpuAligner {
         );
         self.order.sort_by_key(|&index| {
             let p = pairs.pairs.get(index as usize)?;
-            Some((p.class, p.record.read_len))
+            p.class
         });
         self.records.clear();
         self.records.extend(
