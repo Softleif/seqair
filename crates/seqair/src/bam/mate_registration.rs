@@ -743,17 +743,19 @@ impl<'s> Pair<'s> {
     }
 
     /// The template at offset `d`: at each forward coordinate from `min(0, d)`
-    /// on, the compared bases the mates read there, one plane per base.
+    /// on, the compared bases the mates read there, one plane per base, and
+    /// a fifth plane of the coordinates at which both mates compare one.
     fn template(&self, d: i64) -> Template {
         let start = d.min(0);
         let end = self.forward_len().max(d.saturating_add(self.reverse_len()));
         let mut words = SmallVec::new();
-        let mut t = start;
-        while t < end {
-            let (forward, reverse) = (self.f.at(t), self.r.at(t.saturating_sub(d)));
-            words
-                .push([0, 1, 2, 3].map(|code| base_mask(forward, code) | base_mask(reverse, code)));
-            t = t.saturating_add(WORD);
+        let mut x = start;
+        while x < end {
+            let (forward, reverse) = (self.f.at(x), self.r.at(x.saturating_sub(d)));
+            let [a, c, g, t] =
+                [0, 1, 2, 3].map(|code| base_mask(forward, code) | base_mask(reverse, code));
+            words.push([a, c, g, t, forward.2 & reverse.2]);
+            x = x.saturating_add(WORD);
         }
         Template { start, len: end.saturating_sub(start), words }
     }
@@ -780,16 +782,18 @@ struct Template {
     /// The forward coordinate of template position 0.
     start: i64,
     len: i64,
-    /// The four planes per word.
-    words: SmallVec<[u64; 4], TEMPLATE_WORDS>,
+    /// The planes of A, C, G and T, then the plane of positions both mates
+    /// compare, per word.
+    words: SmallVec<[u64; 5], TEMPLATE_WORDS>,
 }
 
 impl Template {
     // r[impl mate_registration.periodic+5]
     /// Whether, for some period `p` in `1..=max_shift`, a window of
     /// `max(L - p, p)` comparisons holding every comparison within the
-    /// overlap scores at least `min(rival, its known comparisons)` with
-    /// disagreements worth less than `bar`.
+    /// overlap scores at least `min(rival, its known comparisons)`, and the
+    /// overlap holds disagreements worth less than `bar` between positions
+    /// both mates compare.
     fn holds_copy(&self, overlap: &Range<i64>, max_shift: u32, rival: i64, bar: i64) -> bool {
         // A period as long as the template leaves no comparison inside it.
         let longest = i64::from(max_shift).min(self.len);
@@ -799,13 +803,13 @@ impl Template {
     // r[impl mate_registration.cost+3]
     /// Whether some window of period `p` passes. A window is counted 64
     /// comparisons at a time and abandoned once it holds a disagreement and
-    /// its score can no longer reach `rival`, or once it holds `refuting`
-    /// disagreements. A window's score changes by at most 4 per comparison
-    /// it slides (one dropped, worth at least -3; one taken, worth at most
-    /// +1), and a window scoring below 0 never passes, so a window whose score
-    /// is at most `-s` rules out the next `s / 4` too; one holding `D`
-    /// disagreements loses at most one per comparison it slides, and rules
-    /// out the next `D - refuting`.
+    /// its score can no longer reach `rival`. A window's score changes by at
+    /// most 4 per comparison it slides (one dropped, worth at least -3; one
+    /// taken, worth at most +1), and a window scoring below 0 never passes, so
+    /// a window whose score is at most `-s` rules out the next `s / 4` too.
+    /// Positions both mates compare lie in the overlap, whose comparisons
+    /// every window holds: once a window holds `refuting` disagreements
+    /// between two of them, no window of the period passes.
     #[expect(clippy::arithmetic_side_effects, reason = "bounded by the template's length")]
     fn copy_at(&self, overlap: &Range<i64>, p: i64, rival: i64, bar: i64) -> bool {
         // The fewest disagreements worth `bar`; at least 1, as `bar` is.
@@ -820,33 +824,41 @@ impl Template {
             let (mut score, mut disagreements, mut done) = (0, 0, 0);
             // At most the window's score.
             let mut bound = n;
+            let mut paired_disagreements = 0;
             while done < n {
-                let (known, disagree) = self.compare(a + done, p, n - done);
+                let (known, disagree, paired) = self.compare(a + done, p, n - done);
                 score += known - 4 * disagree;
                 disagreements += disagree;
+                paired_disagreements += paired;
+                if paired_disagreements >= refuting {
+                    return false;
+                }
                 done += WORD;
                 bound = score + (n - done).max(0);
-                if disagreements > 0 && (bound < rival || disagreements >= refuting) {
+                if disagreements > 0 && bound < rival {
                     break;
                 }
             }
-            if disagreements < refuting && (disagreements == 0 || bound >= rival) {
+            if disagreements == 0 || bound >= rival {
                 return true;
             }
-            a += (((-bound).max(1) + 3) / 4).max(disagreements - refuting + 1);
+            a += ((-bound).max(1) + 3) / 4;
         }
         false
     }
 
-    /// Known comparisons and disagreements among those of template positions
-    /// `i..i + take.min(64)` with the positions `p` further on.
-    fn compare(&self, i: i64, p: i64, take: i64) -> (i64, i64) {
-        let (a, b) = (bits_at(&self.words, i), bits_at(&self.words, i.saturating_add(p)));
-        let or = |x: [u64; 4]| x.iter().fold(0, |acc, w| acc | w);
-        let (here, there) = (or(a), or(b));
-        let shared = a.iter().zip(&b).fold(0, |acc, (x, y)| acc | x & y);
+    /// Known comparisons, disagreements, and disagreements between two
+    /// positions both mates compare, among the comparisons of template
+    /// positions `i..i + take.min(64)` with the positions `p` further on.
+    fn compare(&self, i: i64, p: i64, take: i64) -> (i64, i64, i64) {
+        let ([a, c, g, t, here_paired], [a2, c2, g2, t2, there_paired]) =
+            (bits_at(&self.words, i), bits_at(&self.words, i.saturating_add(p)));
+        let (here, there) = (a | c | g | t, a2 | c2 | g2 | t2);
+        let shared = a & a2 | c & c2 | g & g2 | t & t2;
         let known = here & there & low_bits(take);
-        (i64::from(known.count_ones()), i64::from((known & !shared).count_ones()))
+        let disagree = known & !shared;
+        let count = |x: u64| i64::from(x.count_ones());
+        (count(known), count(disagree), count(disagree & here_paired & there_paired))
     }
 }
 
