@@ -90,31 +90,51 @@ r[mate_registration.best+2]
 The *best* offset is a considered offset with the highest score. If its score
 is below `min_score`, nothing is registered (r[`mate_registration.no_fit+2`]).
 
-r[mate_registration.ambiguity+4]
-If any other considered offset scores at least `min(rival_score, best score)`,
-the result MUST be `Ambiguous`: the bases support that offset too, and an
-offset that ties the best one is supported as well as it is, whatever
-`rival_score` is. The threshold is otherwise absolute, not a difference from
-the best score: in a tandem repeat an offset that pairs more positions gains a
-unit's worth of agreements for free, so a large lead is no evidence against
-the shorter one.
+r[mate_registration.ambiguity+5]
+Two offsets are told apart only at positions both pair. The *lead* of the best
+offset `b` over another offset `d` MUST be the score of `b` less the score of
+`d` over the forward positions that both pair and at which either disagrees:
+`+4` where `d` disagrees and `b` agrees, `+3` where `d` disagrees and `b` does
+not compare, and `-4` and `-3` the other way round. Positions at which neither
+disagrees add nothing, so an agreement counts only against a disagreement: in
+a tandem repeat an offset a unit off agrees wherever the best one does, and
+those agreements, like the positions only one of the two pairs, are free. A
+disagreement at a compared position is evidence against its offset whether or
+not the other offset compares there; counting the agreement of a position the
+other does not compare would let a stretch of poor bases in one mate lend an
+offset a unit's worth of agreements. `b` *refutes* `d` when its lead is at
+least the *bar* `max(min_score, 4)`: disagreements worth what `min_score` asks
+of the best offset, and at least one, so that a lead of 0 never refutes.
+
+If another considered offset scores as much as the best one, the result MUST
+be `Ambiguous`: the scores do not say which of the two is the best, and the
+result must not depend on the order offsets are scored in. If another
+considered offset scores at least `min(rival_score, best score)` and the best
+does not refute it, the result MUST be `Ambiguous`: the bases support that
+offset too. The threshold is absolute, not a difference from the best score:
+in a tandem repeat an offset a unit off pairs a unit's positions more or fewer
+and gains or loses their agreements for free, so a difference of scores is no
+evidence. A lead counts no such position. Inside a pure tract an offset a whole
+number of units off disagrees wherever the best one does and nowhere else, so
+the lead is 0 and the rival stands; the bases refute it only through bases
+that are not part of the repeat (a flank, a diverged copy) or through errors.
 
 The alignments are a second witness. If the best offset is not an implied
-one, the result MUST be `Ambiguous` unless every implied offset scores below
-0, that is, the bases contradict each of them; an implied offset at which no
-position is compared (the mates share no base there, or none is comparable)
-scores 0 and is not contradicted. An implied offset the bases do not
-contradict may be the true one: when each mate sees about one copy of a
-repeat, a one-unit contraction allele gives identical reads and identical
+one, the result MUST be `Ambiguous` unless each implied offset is contradicted
+by the bases (it scores below 0) or refuted by the best one. An implied offset
+at which no position is compared (the mates share no base there, or none is
+comparable) scores 0, has a lead of 0, and is neither. An implied offset the
+bases leave standing may be the true one: when each mate sees about one copy
+of a repeat, a one-unit contraction allele gives identical reads and identical
 alignments, so the bases cannot overrule the reference geometry. A best offset
 that is itself implied is not affected.
 
-r[mate_registration.periodic+4]
+r[mate_registration.periodic+5]
 The bases can exclude another offset only through disagreements at positions
 it pairs, so an offset that pairs few positions — down to "the mates do not
 overlap" — is never excluded by them. The alignments exclude it only when they
-imply another offset the bases do not contradict
-(r[`mate_registration.ambiguity+4`]); otherwise only the template's own
+imply another offset the bases leave standing
+(r[`mate_registration.ambiguity+5`]); otherwise only the template's own
 periodicity witnesses it. The *template* at the best offset `d` holds, at
 every forward coordinate from `min(0, d)` to `max(forward_len, d +
 reverse_len)`, the set of compared-quality A, C, G and T bases the mates read
@@ -128,18 +148,25 @@ is the `n` comparisons of template position `i` with `i + p` for `i` in `[a, a
 inside the template. A window thus holds every comparison within the overlap,
 and at least one full period. A period with no such window is not checked:
 that is every period once the template reaches less than about `2p` around
-the overlap, and the reason r[`mate_registration.limits+4`] names short
+the overlap, and the reason r[`mate_registration.limits+5`] names short
 repeats. A comparison of two non-empty sets scores `+1` if they share a base
-and `-3` if not, and is *known*; one with an empty set scores 0. If any window
-scores at least `min(rival_score, its known comparisons)` — `rival_score`
-worth of support, or a full copy without a disagreement — the result MUST be
-`Ambiguous`: the template holds a tandem copy at the overlap, one more or one
-fewer copy explains the reads as well, and the molecule's tract length is not
-known.
+and `-3` if not, and is *known*; one with an empty set scores 0; a known
+comparison scoring `-3` is a *disagreement*. If any window scores at least
+`min(rival_score, its known comparisons)` — `rival_score` worth of support, or
+a full copy without a disagreement — and holds fewer disagreements than a lead
+needs to refute (4 times their number is below the bar of
+r[`mate_registration.ambiguity+5`]), the result MUST be `Ambiguous`: the
+template holds a tandem copy at the overlap, one more or one fewer copy
+explains the reads as well, and the molecule's tract length is not known. A
+disagreement is a position at which no base the template holds matches any it
+holds a period on, so one copy more or fewer pairs differing bases there: the
+evidence a lead counts, held to the same bar. Without that bar a long window
+in an imperfect repeat passes on its many agreements whatever it disagrees in,
+and a flank the mates pin down refutes nothing.
 
 r[mate_registration.outward+2]
-A pair whose best offset passes r[`mate_registration.ambiguity+4`] and
-r[`mate_registration.periodic+4`] MUST be `Unpaired(Outward)` when that offset
+A pair whose best offset passes r[`mate_registration.ambiguity+5`] and
+r[`mate_registration.periodic+5`] MUST be `Unpaired(Outward)` when that offset
 makes at least `max(min_score, 1)` bases of either mate read-through that its
 CIGAR aligns (M/=/X); without one such base nothing says the mates face
 outward, whatever `min_score` is. The rule presumes that read-through into the
@@ -172,29 +199,38 @@ length.
 
 ## Limits
 
-r[mate_registration.limits+4]
+r[mate_registration.limits+5]
 Three classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
 every implied offset, or one at which the mates share no base, is never
 weighed; in particular a tract-length difference of a tandem repeat whose unit
 exceeds `max_shift` moves the true offset out of reach. (2) A true offset that
 scores below `rival_score` cannot be told from chance unless the alignments
-name it and the bases do not contradict it: when it is not an implied offset,
+name it and the bases leave it standing: when it is not an implied offset,
 when the bases contradict it (it scores below 0), or when another implied
 offset is the best, another considered offset may be registered.
-r[`mate_registration.periodic+4`] sees a repeat only through a window, and a
+r[`mate_registration.periodic+5`] sees a repeat only through a window, and a
 period has a window only when the template reaches about two periods around
 the overlap: a repeat of two or three copies is invisible to it at any unit,
-and there the alignment witness of r[`mate_registration.ambiguity+4`] is the
-only guard. (3) An insertion or deletion error of the sequencer in one mate
-inside the overlap leaves no single true offset. When the part of the overlap
-past the error is short, the offset of the rest is registered and the
-positions past the error are paired one off: at the defaults, a 1-base indel
-error up to about 25 bases from an end of a 100-base overlap is registered,
-one further in is mostly refused. Such a registration carries the shifted
-positions' disagreements, and `mismatches()` and `score()` are what a caller
-has to judge it by. Outside these three classes a `Registered` result MUST
-carry the true offset.
+and there the alignment witness of r[`mate_registration.ambiguity+5`] is the
+only guard. A true offset the best one refutes is no rival and no witness, at
+any score. Over reads without errors the true offset disagrees nowhere, so the
+best one never leads it; a lead gains at most 4 per position at which the
+true offset disagrees, so refuting it takes sequencing errors at `bar / 4` or
+more positions (3 at the defaults). In a tandem repeat a pair of identical errors, one in
+each mate, that line up under an offset a whole number of units off gives two
+such positions, so two such pairs can have that offset registered. (3) An
+insertion or deletion error of the sequencer in one mate inside the overlap
+leaves no single true offset. When the part of the overlap past the error is
+short, the offset of the rest is registered and the positions past the error
+are paired one off: at the defaults, a 1-base indel error up to about 25 bases
+from an end of a 100-base overlap is registered, one further in is mostly
+refused. Such a registration carries the shifted positions' disagreements, and
+`mismatches()` and `score()` are what a caller has to judge it by. In a
+homopolymer, a mate that slipped (reading A15 where the molecule holds A16)
+puts the two readings a base apart, and the flank on one side can refute the
+offset of the other side's reading. Outside these three classes a `Registered`
+result MUST carry the true offset.
 
 ## Using a registration
 
@@ -223,7 +259,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits+4`] holds for every value.
+r[`mate_registration.limits+5`] holds for every value.
 
 r[mate_registration.ambiguity_rate]
 At the default parameters, two 150-base mates of pseudo-random sequence,
