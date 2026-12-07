@@ -462,9 +462,12 @@ impl<'s> Pair<'s> {
             }
         }
 
-        // r[impl mate_registration.search]
-        if fitting.is_empty() && (self.forward.clipped_or_gapped || self.reverse.clipped_or_gapped)
-        {
+        // r[impl mate_registration.search+2]
+        // A candidate that overlaps without fitting may be an indel aligned
+        // through with mismatches, which leaves both CIGARs gapless.
+        let suspect =
+            self.forward.clipped_or_gapped || self.reverse.clipped_or_gapped || alignments_overlap;
+        if fitting.is_empty() && suspect {
             self.search(&candidates, params, &mut fitting);
         }
 
