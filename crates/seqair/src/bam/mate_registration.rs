@@ -471,14 +471,14 @@ struct Scan {
     best: i64,
     best_score: Score,
     runner_up: i64,
-    /// The first offsets that reached the scan's floor, and how many did:
-    /// all of them while that is at most [`RECALLED`].
-    reached: [i64; RECALLED],
+    /// The first offsets that reached the scan's floor with their scores, and
+    /// how many did: all of them while that is at most [`RECALLED`].
+    reached: [(i64, i64); RECALLED],
     reached_count: usize,
 }
 
 /// How many offsets reaching its floor a scan remembers, so that the rival
-/// check rescans only when more did.
+/// check neither rescores them nor, unless more did, rescans.
 const RECALLED: usize = 8;
 
 /// Two records that passed the preconditions, forward mate first.
@@ -574,14 +574,15 @@ impl<'s> Pair<'s> {
         else {
             return self.no_fit(&implied, min_score);
         };
-        let Some(overlap) = self.overlap(scan.best) else {
+        let best = scan.best;
+        // Unreachable: the scan scored `best`, so its overlap is not empty.
+        let Some(overlap) = self.overlap(best) else {
             return self.no_fit(&implied, min_score);
         };
         if scan.best_score.score < min_score {
             return self.no_fit(&implied, min_score);
         }
-        let max_shift = i64::from(params.max_shift);
-        let (best, best_score) = (scan.best, scan.best_score.score);
+        let best_score = scan.best_score.score;
         let bar = min_score.max(4);
         // r[impl mate_registration.ambiguity+5]
         if scan.runner_up >= best_score {
@@ -589,14 +590,7 @@ impl<'s> Pair<'s> {
         }
         let floor = rival.min(best_score);
         if scan.runner_up >= floor
-            && {
-                let unrefuted =
-                    |d: i64| d != best && self.score(d, floor).is_some() && self.lead(best, d) < bar;
-                match scan.reached.get(..scan.reached_count) {
-                    Some(reached) => reached.iter().copied().any(unrefuted),
-                    None => self.considered(&implied, max_shift).any(unrefuted),
-                }
-            }
+            && self.unrefuted_rival(&scan, &implied, i64::from(params.max_shift), floor, bar)
         {
             return MateRegistration::Ambiguous;
         }
@@ -611,15 +605,41 @@ impl<'s> Pair<'s> {
         }
         // r[impl mate_registration.outward+2]
         let forward_through =
-            self.forward.aligned_in(scan.best.saturating_add(self.reverse_len())..i64::MAX);
-        let reverse_through = self.reverse.aligned_in(0..scan.best.saturating_neg());
+            self.forward.aligned_in(best.saturating_add(self.reverse_len())..i64::MAX);
+        let reverse_through = self.reverse.aligned_in(0..best.saturating_neg());
         if forward_through.max(reverse_through) >= min_score.max(1) {
             return MateRegistration::Unpaired(UnpairedReason::Outward);
         }
         // r[impl mate_registration.registered]
-        match self.registration(scan.best, scan.best_score, overlap, params.min_base_quality) {
+        // `registration` fails only when a read's length overflows `u32`.
+        match self.registration(best, scan.best_score, overlap, params.min_base_quality) {
             Some(registration) => MateRegistration::Registered(registration),
             None => self.no_fit(&implied, min_score),
+        }
+    }
+
+    // r[impl mate_registration.cost+4]
+    /// Whether an offset other than the scan's best scores at least `floor`
+    /// and the best does not refute it. The remembered offsets are all that
+    /// reached the scan's floor, which is at most `floor`, unless more did
+    /// than [`RECALLED`]: then `get` is `None` and the considered offsets are
+    /// rescored.
+    fn unrefuted_rival(
+        &self,
+        scan: &Scan,
+        implied: &[i64],
+        max_shift: i64,
+        floor: i64,
+        bar: i64,
+    ) -> bool {
+        let unrefuted = |d: i64, score: i64| {
+            d != scan.best && score >= floor && self.lead(scan.best, d) < bar
+        };
+        match scan.reached.get(..scan.reached_count) {
+            Some(reached) => reached.iter().any(|&(d, score)| unrefuted(d, score)),
+            None => self.considered(implied, max_shift).any(|d| {
+                self.score(d, floor).is_some_and(|score| unrefuted(d, score.score))
+            }),
         }
     }
 
@@ -637,11 +657,11 @@ impl<'s> Pair<'s> {
                 best: d,
                 best_score: score,
                 runner_up: i64::MIN,
-                reached: [0; RECALLED],
+                reached: [(0, 0); RECALLED],
                 reached_count: 0,
             });
             if let Some(slot) = s.reached.get_mut(s.reached_count) {
-                *slot = d;
+                *slot = (d, score.score);
             }
             s.reached_count = s.reached_count.saturating_add(1);
             if !first {
