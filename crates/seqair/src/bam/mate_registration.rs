@@ -7,7 +7,7 @@
 //! decide. Every offset within `max_shift` of a proposed one gets one score, a
 //! log likelihood ratio in units of `log 4` (`+1` per agreeing compared
 //! position, `-3` per disagreeing one). The best offset is registered when it
-//! reaches `min_score`, no other offset reaches `rival_score`, and the template
+//! reaches `min_score`, no other offset reaches `rival_score` or ties it, and the template
 //! it implies holds no tandem copy at the overlap. The last check is there
 //! because the bases can exclude an offset only through disagreements at the
 //! positions it pairs: inside a tandem repeat an offset that pairs few
@@ -38,8 +38,9 @@ pub struct RegistrationParams {
     /// `4^12` (about 17 million) to one that the mates share the template
     /// there, against about 130 offsets tried.
     pub min_score: u32,
-    /// Another offset scoring this much, or a tandem copy at the overlap worth
-    /// this much, makes the result ambiguous. Default 8: odds of `4^8` (about
+    /// Another offset scoring this much (or as much as the best one), or a
+    /// tandem copy at the overlap worth this much, makes the result ambiguous.
+    /// Default 8: odds of `4^8` (about
     /// 65,000) to one.
     pub rival_score: u32,
     /// A base below this quality is not compared. Default Q20.
@@ -74,7 +75,8 @@ pub enum MateRegistration {
     /// before the reverse mate's begins: the reads cannot share a base.
     Apart,
     /// The bases support more than one offset: another offset scores at least
-    /// `rival_score`, or the template holds a tandem copy at the overlap.
+    /// `rival_score` or as much as the best one, or the template holds a
+    /// tandem copy at the overlap.
     Ambiguous,
     /// No offset scores, though an alignment-implied offset compares at least
     /// `min_score` positions: the alignments say the mates share enough bases
@@ -547,8 +549,8 @@ impl<'s> Pair<'s> {
         if scan.best_score.score < min_score {
             return self.no_fit(&implied, min_score);
         }
-        // r[impl mate_registration.ambiguity+2]
-        if scan.runner_up >= rival {
+        // r[impl mate_registration.ambiguity+3]
+        if scan.runner_up >= rival.min(scan.best_score.score) {
             return MateRegistration::Ambiguous;
         }
         // r[impl mate_registration.periodic+3]

@@ -1240,7 +1240,8 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
         return expected_no_fit(built, params);
     };
     let best = considered.iter().find(|&&(_, s)| s == best_score).unwrap().0;
-    if considered.iter().any(|&(d, s)| d != best && s >= i64::from(params.rival_score)) {
+    let rival = i64::from(params.rival_score).min(best_score);
+    if considered.iter().any(|&(d, s)| d != best && s >= rival) {
         return MateRegistration::Ambiguous;
     }
     // The template's base sets, forward coordinates `start..end`.
@@ -2179,8 +2180,7 @@ fn a_tie_for_best_is_ambiguous_below_rival_score() {
     let forward = b"ATGCTTGTTCTCCCGTGTGATCCATCGCTC";
     let reverse = b"CTCGCTCACTCTTTCTCGTAGCACCTGTCT";
     let built = explicit_pair(forward, reverse, 23, [&[30; 30], &[30; 30]]);
-    let mut params = RegistrationParams::default();
-    params.min_score = 3;
+    let params = RegistrationParams { min_score: 3, ..RegistrationParams::default() };
     assert_eq!(evidence(&built, 23, &params).unwrap().score(), 3);
     assert_eq!(evidence(&built, 27, &params).unwrap().score(), 3);
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
