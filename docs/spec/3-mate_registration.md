@@ -146,4 +146,4 @@ r[mate_registration.cost]
 For two gapless, unclipped alignments with an acceptable offset, registration
 MUST cost one pass over the overlap plus the ambiguity check, which stops
 scoring a shifted offset as soon as it cannot be a contender. It MUST NOT
-allocate on the heap for CIGARs of up to eight aligned blocks each.
+allocate on the heap for CIGARs of up to four aligned blocks each.
