@@ -649,7 +649,7 @@ fn note_cigars(tc: &TestCase, built: &Built) {
 
 // r[verify mate_registration.offset]
 // r[verify mate_registration.candidates]
-// r[verify mate_registration.search]
+// r[verify mate_registration.search+2]
 // r[verify mate_registration.best]
 /// Soundness: whatever the bases and however the aligner spelled the mates,
 /// a registration carries the true offset.
@@ -667,16 +667,16 @@ fn a_registration_is_never_a_wrong_offset(tc: TestCase) {
 }
 
 // r[verify mate_registration.scoring]
-// r[verify mate_registration.search]
+// r[verify mate_registration.search+2]
 // r[verify mate_registration.best]
 /// Completeness: when the bases alone decide the offset (checked by brute
 /// force over every offset), registration finds it, however the alignments
 /// are spelled — an indel hidden under a clip or aligned through included.
 ///
 /// Except where the search is not allowed to run: two unclipped, gapless
-/// alignments propose one offset, and when an indel aligned through with
-/// mismatches makes that offset wrong, the result is a refusal, not a
-/// registration.
+/// alignments whose one proposed offset overlaps by fewer than `min_overlap`
+/// compared positions are not searched, so when an indel aligned through
+/// with mismatches makes that offset wrong, the result is a refusal.
 #[hegel::test]
 fn decidable_overlaps_are_registered(tc: TestCase) {
     let params = RegistrationParams::default();
@@ -691,7 +691,12 @@ fn decidable_overlaps_are_registered(tc: TestCase) {
     if !proposed.contains(&case.true_offset()) {
         let plain =
             built.cigars.iter().all(|c| c.iter().all(|op| op.op_type() == CigarOpType::Match));
-        tc.assume(!plain);
+        if plain {
+            let overlapping = proposed.iter().any(|&d| {
+                oracle_score(&built, d, &params).is_some_and(|(c, _)| c >= params.min_overlap)
+            });
+            tc.assume(overlapping);
+        }
         // The search tries at most `4 * (2 * max_shift + 1)` offsets here (two
         // blocks per mate at most), so it asks for at most five more compared
         // positions than `min_overlap`.
@@ -863,7 +868,7 @@ fn cigar_text(cigar: &[CigarOp]) -> String {
     crate::bam::CigarStr(cigar).to_string()
 }
 
-// r[verify mate_registration.search]
+// r[verify mate_registration.search+2]
 /// The reviewer's counterexample: a 30 bp insertion in the overlap, the
 /// forward mate `100M50S`, the reverse `50S100M`. The only block pair implies
 /// an offset 30 off the true one; the search finds the true one.
@@ -1065,4 +1070,52 @@ fn an_outward_pair_is_refused() {
         built.store.register_mates(built.reverse, built.forward, &RegistrationParams::default()),
         MateRegistration::Unpaired(UnpairedReason::Outward)
     );
+}
+
+/// Two gapless 150 bp mates; the forward one aligns straight through an indel
+/// at template position 40, which the reverse one does not reach, so the one
+/// proposed offset is off by the indel's length.
+fn aligned_through(template_len: u32, indel: Indel) -> Case {
+    Case {
+        forward_len: 150,
+        reverse_len: 150,
+        template_len,
+        universe: xorshift_bases(0x1d, (300 + template_len) as usize),
+        indel: Some(indel),
+        forward: Aligner { spelling: Spelling::Ungapped, anchor: Anchor::Start, ..PLAIN },
+        reverse: PLAIN,
+        errors: vec![],
+    }
+}
+
+// r[verify mate_registration.search+2]
+/// A 70-base overlap carries the extra evidence the search asks for: the true
+/// offset is registered although both CIGARs are `150M` and propose an offset
+/// five bases off.
+#[test]
+fn a_deletion_aligned_through_is_registered_at_the_true_offset() {
+    let (built, result) = pinned(&aligned_through(230, Indel::Deletion { at: 40, len: 5 }));
+    assert_eq!(cigar_text(&built.cigars[0]), "150M");
+    assert_eq!(cigar_text(&built.cigars[1]), "150M");
+    assert_eq!(alignment_offsets(&built), [85]);
+    let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 80);
+    assert_eq!(reg.compared(), 70);
+}
+
+// r[verify mate_registration.search+2]
+// r[verify mate_registration.no_fit]
+/// A 12-base true overlap is too short for the evidence a search asks for
+/// (`min_overlap` + 4 here): with the proposed offset overlapping by 17 the
+/// pair is inconsistent; with it overlapping by 7 it is too short to search.
+#[test]
+fn a_short_overlap_aligned_through_is_refused() {
+    let (built, result) = pinned(&aligned_through(288, Indel::Insertion { at: 40, len: 5 }));
+    assert_eq!(cigar_text(&built.cigars[0]), "150M");
+    assert_eq!(alignment_offsets(&built), [133]);
+    assert_eq!(result, MateRegistration::Inconsistent);
+
+    let (built, result) = pinned(&aligned_through(288, Indel::Deletion { at: 40, len: 5 }));
+    assert_eq!(alignment_offsets(&built), [143]);
+    assert_eq!(result, MateRegistration::TooShort);
 }
