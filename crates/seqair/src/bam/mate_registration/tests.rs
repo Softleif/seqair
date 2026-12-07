@@ -1170,3 +1170,106 @@ fn a_search_hit_inside_a_repeat_is_not_registered() {
     assert_eq!(cigar_text(&built.cigars[1]), "67S5M");
     assert!(!matches!(result, MateRegistration::Registered(_)), "{result:?}");
 }
+
+/// A linked pair from explicit reads, both `nM`, the forward mate at 1000 and
+/// the reverse mate `implied` further right, so its alignments imply offset
+/// `implied`; `qual` gives every base of each read its quality.
+fn explicit_pair(forward: &[u8], reverse: &[u8], implied: u32, qual: [&[u8]; 2]) -> Built {
+    let fseq = IupacBase::from_ascii_slice(forward);
+    let rseq = IupacBase::from_ascii_slice(reverse);
+    let fcigar = vec![CigarOp::new(CigarOpType::Match, fseq.len() as u32)];
+    let rcigar = vec![CigarOp::new(CigarOpType::Match, rseq.len() as u32)];
+    let (fpos, rpos) = (Pos0::new(1000).unwrap(), Pos0::new(1000 + implied).unwrap());
+    let mut store = RecordStore::new();
+    let mut push = |pos: Pos0, mate: Pos0, flags: u16, cigar: &[CigarOp], seq: &[IupacBase], q: &[u8]| {
+        let (matching, indels) = calc_matches_indels(cigar);
+        store
+            .push_fields(
+                pos,
+                compute_end_pos(pos, cigar).unwrap(),
+                BamFlags::from(flags),
+                MappingQuality::from_byte(60),
+                matching,
+                indels,
+                b"frag",
+                cigar,
+                seq,
+                q,
+                &[],
+                Some(tid(0)),
+                MateFields { tid: Some(tid(0)), pos: Some(mate), template_len: None },
+                &mut (),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let f = push(fpos, rpos, 0x1 | 0x40, &fcigar, &fseq, qual[0]);
+    let r = push(rpos, fpos, 0x1 | 0x10 | 0x80, &rcigar, &rseq, qual[1]);
+    assert_eq!(store.link_mates().pairs, 1);
+    Built {
+        store,
+        forward: f,
+        reverse: r,
+        seqs: [fseq, rseq],
+        quals: [qual[0].to_vec(), qual[1].to_vec()],
+        cigars: [fcigar, rcigar],
+    }
+}
+
+// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.limits]
+/// A molecule with seven copies of a 20-base unit between unique flanks,
+/// aligned the way BWA aligns a tract-length variant: each mate gapless and
+/// anchored on its own flank, so the implied offset (130) is a unit off the
+/// true one (110), and offset 70 pairs 80 bases that all agree. The template
+/// holds the repeat, so no offset is registered.
+#[test]
+fn a_tract_length_variant_of_a_twenty_base_unit_is_ambiguous() {
+    let forward = b"TCGAAAATGCAACGTCGAAGATCGATTCGCGTGTGGCATAGCGGAAGTTGTGCCAGAGCATCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTG";
+    let reverse = b"GATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTCAGAGATTGGATAAAGAGCTATGCGAAGATCCGGCGAGACTCACACGGTGGGAAAGTTCCCCATCGGCCGATGCCTAAC";
+    let q = [30u8; 150];
+    let built = explicit_pair(forward, reverse, 130, [&q, &q]);
+    let result =
+        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
+    assert_eq!(result, MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.periodic+3]
+/// A `CT` repeat of 50 copies; the reference holds 48, so the implied offset
+/// (66) is two units short of the true one (70). One sequencing error in each
+/// mate introduces the same base, and the two pair up under offset 66, which
+/// then disagrees nowhere among its good bases. The template is a two-base
+/// repeat, so no offset is registered.
+#[test]
+fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
+    let forward = b"GGTCACTTAGGAGAATATGGGCCTGAATCTCCGCATTCCAGCCCCTCCAGTCCGACCAACTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCGCTCTCTCTCTCTCTCTCTCTATCTCTCTCTCTCTCTC";
+    let reverse = b"TCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCGCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCACGAATAGAGATCACATCTTTATTCGTAAACTATGTCCCGAGCTGGTTCCCTCAGTAGTC";
+    let mut fq = [30u8; 150];
+    fq[142..].fill(10);
+    let mut rq = [30u8; 150];
+    rq[..8].fill(10);
+    let built = explicit_pair(forward, reverse, 66, [&fq, &rq]);
+    let result =
+        built.store.register_mates(built.forward, built.reverse, &RegistrationParams::default());
+    assert_eq!(result, MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.ambiguity+2]
+/// A 12-base overlap of two 150 bp mates in pseudo-random sequence, plain
+/// alignments, no errors: its 12 agreements reach `min_score`, and the shifted
+/// offsets that pair only a few positions of it are no rivals.
+#[test]
+fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
+    let case = Case {
+        forward_len: 150,
+        reverse_len: 150,
+        template_len: 288,
+        universe: xorshift_bases(64, 588),
+        indel: None,
+        forward: PLAIN,
+        reverse: PLAIN,
+        errors: vec![],
+    };
+    let MateRegistration::Registered(reg) = pinned(&case).1 else { panic!() };
+    assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
+}
