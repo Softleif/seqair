@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A Metal launch is one dispatch at its widest band class.** On Metal a launch takes as long
+  as its longest pair, and its dispatches run one after another, so a launch with several band
+  classes waited once per class. The whole launch is now one dispatch at its widest class; a
+  narrower pair masks the positions past its own band, so the scores are identical. In rastair,
+  NA12878 chr12 at 26x with `--gpu` runs in 11.24 s instead of 12.16 s. Other backends keep one
+  dispatch per class.
 - MSRV 1.98.1 → 1.100: `smallvec` 2.0.0-beta.5, which the lock file resolves, declares `rust-version = "1.100"`.
 
 ## v0.4.0 (2026-10-30)

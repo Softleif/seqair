@@ -346,7 +346,8 @@ struct Buffers {
 /// A launch groups its pairs by **band class** -- the half-width rounded up to
 /// a multiple of four -- and dispatches each class through a shader whose
 /// row buffer is sized for it, because WGSL has no private arrays of run-time
-/// size. A pair narrower than its class computes the extra positions masked.
+/// size. A pair narrower than its class computes the extra positions masked,
+/// which is what lets a Metal launch run all its pairs at its widest class.
 ///
 /// The aligner owns its buffers, so a launch is [`submit`](Self::submit) then
 /// [`Handle::collect`], and the handle borrows the aligner: a second launch
@@ -459,8 +460,9 @@ impl GpuAligner {
         let context = Arc::clone(&self.context);
         let workgroup = self.options.workgroup_size;
 
-        // Launch order: grouped by class, stable within one, so each class is
-        // one contiguous slice of the pair buffer.
+        // Launch order: grouped by class, stable within one, so that on
+        // backends other than Metal each class is one contiguous slice of the
+        // pair buffer for its own dispatches.
         self.order.clear();
         self.order.extend(
             pairs
@@ -483,22 +485,35 @@ impl GpuAligner {
         );
 
         // One dispatch per class, split where a class outgrows one dispatch's
-        // workgroup count.
+        // workgroup count. On Metal the whole launch is one dispatch at its
+        // widest class instead: a launch there takes as long as its longest
+        // pair however many pairs it holds, and its dispatches run one after
+        // another, so each further class costs the launch another such wait,
+        // while the positions a narrower pair masks in a wider band cost
+        // nothing that is waited for. Not measured on other backends, where
+        // a wider unrolled band costs registers.
+        let widest = (context.info.backend == wgpu::Backend::Metal)
+            .then(|| pairs.pairs.iter().filter_map(|p| p.class).max())
+            .flatten();
         self.dispatches.clear();
         let per_dispatch =
             context.limits.max_compute_workgroups_per_dimension.saturating_mul(workgroup);
         let mut start = 0usize;
         while let Some(&first) = self.order.get(start) {
-            let class = pairs.pairs.get(first as usize).and_then(|p| p.class).unwrap_or(0);
-            let run = self
-                .order
-                .get(start..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|&&index| {
-                    pairs.pairs.get(index as usize).and_then(|p| p.class) == Some(class)
-                })
-                .count();
+            let rest = self.order.get(start..).unwrap_or_default();
+            let (class, run) = match widest {
+                Some(widest) => (widest, rest.len()),
+                None => {
+                    let class = pairs.pairs.get(first as usize).and_then(|p| p.class).unwrap_or(0);
+                    let run = rest
+                        .iter()
+                        .take_while(|&&index| {
+                            pairs.pairs.get(index as usize).and_then(|p| p.class) == Some(class)
+                        })
+                        .count();
+                    (class, run)
+                }
+            };
             let variant = Variant {
                 half_width: class,
                 style: self
