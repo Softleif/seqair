@@ -339,27 +339,84 @@ fn diagonals(pos: i64, cigar: &[CigarOp]) -> SmallVec<i64, 8> {
     out
 }
 
-/// A read position as scoring sees it: A, C, G and T at compared quality are
-/// 0 to 3, anything else is [`NOT_COMPARED`].
-type Code = u8;
-const NOT_COMPARED: Code = 4;
+/// Bits in a word of a packed read or template.
+const WORD: i64 = 64;
+/// Words of a packed read of up to [`INLINE_READ`] bases.
+const READ_WORDS: usize = INLINE_READ.div_ceil(64);
+/// Words of a packed template of two such reads.
+const TEMPLATE_WORDS: usize = (2 * INLINE_READ).div_ceil(64);
 
-fn codes(
-    seq: &[IupacBase],
-    qual: &[BaseQuality],
-    min_quality: BaseQuality,
-) -> SmallVec<Code, INLINE_READ> {
-    seq.iter()
-        .zip(qual)
-        .map(|(b, &q)| match *b {
-            _ if !compared_quality(q, min_quality) => NOT_COMPARED,
-            IupacBase::A => 0,
-            IupacBase::C => 1,
-            IupacBase::G => 2,
-            IupacBase::T => 3,
-            _ => NOT_COMPARED,
-        })
-        .collect()
+/// A read as bitplanes, position `i` at bit `i % 64` of word `i / 64`: the
+/// two bits of its base code (A 0, C 1, G 2, T 3) and whether it is compared
+/// (A, C, G or T at compared quality).
+struct PackedRead {
+    lo: SmallVec<u64, READ_WORDS>,
+    hi: SmallVec<u64, READ_WORDS>,
+    known: SmallVec<u64, READ_WORDS>,
+    len: i64,
+}
+
+impl PackedRead {
+    fn new(seq: &[IupacBase], qual: &[BaseQuality], min_quality: BaseQuality) -> Self {
+        let mut out = Self {
+            lo: SmallVec::new(),
+            hi: SmallVec::new(),
+            known: SmallVec::new(),
+            len: i64::try_from(seq.len()).unwrap_or(i64::MAX),
+        };
+        for (bases, quals) in seq.chunks(64).zip(qual.chunks(64)) {
+            let (mut lo, mut hi, mut known) = (0u64, 0u64, 0u64);
+            for (bit, (b, &q)) in bases.iter().zip(quals).enumerate() {
+                // The BAM code is one-hot for A, C, G and T, its bit index the
+                // base code.
+                let nibble = b.code();
+                let compared = nibble.is_power_of_two() & compared_quality(q, min_quality);
+                let code = u64::from(nibble.trailing_zeros() & 3);
+                let known_bit = u64::from(compared);
+                lo |= (code & known_bit) << bit;
+                hi |= (code >> 1 & known_bit) << bit;
+                known |= known_bit << bit;
+            }
+            out.lo.push(lo);
+            out.hi.push(hi);
+            out.known.push(known);
+        }
+        out
+    }
+
+    /// The positions from `x` on, as one word per plane: `(lo, hi, known)`.
+    fn at(&self, x: i64) -> (u64, u64, u64) {
+        (bits_at(&self.lo, x), bits_at(&self.hi, x), bits_at(&self.known, x))
+    }
+}
+
+/// 64 bits of `words` from bit `x` on; bits outside `words` are 0.
+fn bits_at(words: &[u64], x: i64) -> u64 {
+    let word = |w: i64| usize::try_from(w).ok().and_then(|w| words.get(w)).copied().unwrap_or(0);
+    let (w, shift) = (x.div_euclid(WORD), x.rem_euclid(WORD));
+    let Ok(shift) = u32::try_from(shift) else { return 0 };
+    let low = word(w) >> shift;
+    match shift {
+        0 => low,
+        _ => low | word(w.saturating_add(1)) << u64::BITS.wrapping_sub(shift),
+    }
+}
+
+/// The lowest `n` bits set, `n` clamped to `0..=64`.
+fn low_bits(n: i64) -> u64 {
+    match u32::try_from(n) {
+        Ok(n) if n < u64::BITS => (1u64 << n).wrapping_sub(1),
+        Ok(_) => u64::MAX,
+        Err(_) if n > 0 => u64::MAX,
+        Err(_) => 0,
+    }
+}
+
+/// The positions of one base among a word of packed positions.
+fn base_mask((lo, hi, known): (u64, u64, u64), code: u8) -> u64 {
+    let lo = if code & 1 == 1 { lo } else { !lo };
+    let hi = if code & 2 == 2 { hi } else { !hi };
+    known & lo & hi
 }
 
 /// Whether a base of quality `q` is good enough to compare. A read without
@@ -396,8 +453,8 @@ struct Pair<'s> {
     reverse_seq: &'s [IupacBase],
     forward_qual: &'s [BaseQuality],
     reverse_qual: &'s [BaseQuality],
-    f: SmallVec<Code, INLINE_READ>,
-    r: SmallVec<Code, INLINE_READ>,
+    f: PackedRead,
+    r: PackedRead,
 }
 
 impl<'s> Pair<'s> {
@@ -432,8 +489,8 @@ impl<'s> Pair<'s> {
             return Err(UnpairedReason::NoAlignedBlock);
         }
         Ok(Self {
-            f: codes(forward.seq(), forward.qual(), min_quality),
-            r: codes(reverse.seq(), reverse.qual(), min_quality),
+            f: PackedRead::new(forward.seq(), forward.qual(), min_quality),
+            r: PackedRead::new(reverse.seq(), reverse.qual(), min_quality),
             forward_seq: forward.seq(),
             reverse_seq: reverse.seq(),
             forward_qual: forward.qual(),
@@ -444,11 +501,11 @@ impl<'s> Pair<'s> {
     }
 
     fn forward_len(&self) -> i64 {
-        i64::try_from(self.f.len()).unwrap_or(i64::MAX)
+        self.f.len
     }
 
     fn reverse_len(&self) -> i64 {
-        i64::try_from(self.r.len()).unwrap_or(i64::MAX)
+        self.r.len
     }
 
     // r[impl mate_registration.offset]
@@ -542,29 +599,28 @@ impl<'s> Pair<'s> {
 
     // r[impl mate_registration.scoring+2]
     // r[impl mate_registration.cost+2]
-    /// The score of offset `d`; `None` when its overlap is empty or once its
-    /// score can no longer reach `floor`.
+    /// The score of offset `d`, 64 positions at a time; `None` when its
+    /// overlap is empty or once its score can no longer reach `floor`.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "counts and scores are bounded by the overlap's length, far below i64::MAX"
     )]
     fn score(&self, d: i64, floor: i64) -> Option<Score> {
         let overlap = self.overlap(d)?;
-        let start = usize::try_from(overlap.start).ok()?;
-        let n = usize::try_from(overlap.end - overlap.start).ok()?;
-        let reverse_start = usize::try_from(overlap.start - d).ok()?;
-        let forward = self.f.get(start..)?.get(..n)?;
-        let reverse = self.r.get(reverse_start..)?.get(..n)?;
+        let n = overlap.end - overlap.start;
         let mut out = Score::default();
-        let mut left = i64::try_from(n).ok()?;
-        for (&a, &b) in forward.iter().zip(reverse) {
-            let compared = (a != NOT_COMPARED) & (b != NOT_COMPARED);
-            let differ = compared & (a != b);
-            out.compared += u32::from(compared);
-            out.mismatches += u32::from(differ);
-            out.score += i64::from(compared) - 4 * i64::from(differ);
-            left -= 1;
-            if out.score + left < floor {
+        let mut done = 0;
+        while done < n {
+            let (x, y) = (overlap.start + done, overlap.start - d + done);
+            let ((flo, fhi, fk), (rlo, rhi, rk)) = (self.f.at(x), self.r.at(y));
+            let known = fk & rk & low_bits(n - done);
+            let disagree = known & ((flo ^ rlo) | (fhi ^ rhi));
+            let (compared, mismatches) = (known.count_ones(), disagree.count_ones());
+            out.compared += compared;
+            out.mismatches += mismatches;
+            out.score += i64::from(compared) - 4 * i64::from(mismatches);
+            done += WORD;
+            if out.score + (n - done).max(0) < floor {
                 return None;
             }
         }
@@ -595,7 +651,7 @@ impl<'s> Pair<'s> {
             forward: self.forward.idx,
             reverse: self.reverse.idx,
             offset,
-            reverse_len: u32::try_from(self.r.len()).ok()?,
+            reverse_len: u32::try_from(self.r.len).ok()?,
             reverse_start: u32::try_from(reverse_start).ok()?,
             overlap: u32::try_from(overlap.start).ok()?..u32::try_from(overlap.end).ok()?,
             score: score.score,
@@ -606,25 +662,20 @@ impl<'s> Pair<'s> {
     }
 
     /// The template at offset `d`: at each forward coordinate from `min(0, d)`
-    /// on, the compared bases the mates read there, one bit each.
+    /// on, the compared bases the mates read there, one plane per base.
     fn template(&self, d: i64) -> Template {
         let start = d.min(0);
         let end = self.forward_len().max(d.saturating_add(self.reverse_len()));
-        let bit = |code: Option<&Code>| match code {
-            Some(&c) if c != NOT_COMPARED => 1u8 << c,
-            _ => 0,
-        };
-        let sets = (start..end)
-            .map(|j| {
-                let forward = usize::try_from(j).ok().and_then(|j| self.f.get(j));
-                let reverse = j
-                    .checked_sub(d)
-                    .and_then(|k| usize::try_from(k).ok())
-                    .and_then(|k| self.r.get(k));
-                bit(forward) | bit(reverse)
-            })
-            .collect();
-        Template { start, sets }
+        let mut planes: [SmallVec<u64, TEMPLATE_WORDS>; 4] = Default::default();
+        let mut t = start;
+        while t < end {
+            let (forward, reverse) = (self.f.at(t), self.r.at(t.saturating_sub(d)));
+            for (code, plane) in (0u8..).zip(planes.iter_mut()) {
+                plane.push(base_mask(forward, code) | base_mask(reverse, code));
+            }
+            t = t.saturating_add(WORD);
+        }
+        Template { start, len: end.saturating_sub(start), planes }
     }
 
     // r[impl mate_registration.no_fit+2]
@@ -642,112 +693,76 @@ impl<'s> Pair<'s> {
     }
 }
 
-/// The template a registration implies, as sets of compared bases: bit `c` of
-/// a set is base code `c`, an empty set a position no mate compares.
+/// The template a registration implies, as sets of compared bases: bit `t`
+/// of plane `c` is set when a mate read base code `c` at compared quality at
+/// template position `t`; a position in no plane is one no mate compares.
 struct Template {
-    /// The forward coordinate of `sets[0]`.
+    /// The forward coordinate of template position 0.
     start: i64,
-    sets: SmallVec<u8, { 2 * INLINE_READ }>,
-}
-
-/// Comparisons of template positions with the positions one period on.
-#[derive(Debug, Default, Clone, Copy)]
-struct Tally {
-    score: i64,
-    known: i64,
-    disagreements: i64,
-}
-
-#[expect(clippy::arithmetic_side_effects, reason = "bounded by the template's length")]
-impl Tally {
-    fn plus(self, o: Self) -> Self {
-        Self {
-            score: self.score + o.score,
-            known: self.known + o.known,
-            disagreements: self.disagreements + o.disagreements,
-        }
-    }
-
-    fn minus(self, o: Self) -> Self {
-        Self {
-            score: self.score - o.score,
-            known: self.known - o.known,
-            disagreements: self.disagreements - o.disagreements,
-        }
-    }
+    len: i64,
+    planes: [SmallVec<u64, TEMPLATE_WORDS>; 4],
 }
 
 impl Template {
-    fn set(&self, i: i64) -> u8 {
-        i.checked_sub(self.start)
-            .and_then(|k| usize::try_from(k).ok())
-            .and_then(|k| self.sets.get(k).copied())
-            .unwrap_or(0)
-    }
-
-    /// Position `i` against position `i + p`.
-    fn compare(&self, i: i64, p: i64) -> Tally {
-        let (a, b) = (self.set(i), self.set(i.saturating_add(p)));
-        if a == 0 || b == 0 {
-            Tally::default()
-        } else if a & b != 0 {
-            Tally { score: 1, known: 1, disagreements: 0 }
-        } else {
-            Tally { score: -3, known: 1, disagreements: 1 }
-        }
-    }
-
-    fn end(&self) -> i64 {
-        self.start.saturating_add(i64::try_from(self.sets.len()).unwrap_or(i64::MAX))
-    }
-
     // r[impl mate_registration.periodic+3]
     /// Whether, for some period `p` in `1..=max_shift`, a window of
     /// `max(L - p, p)` comparisons holding every comparison within the
     /// overlap scores at least `min(rival, its known comparisons)`.
     fn holds_copy(&self, overlap: &Range<i64>, max_shift: u32, rival: i64) -> bool {
         // A period as long as the template leaves no comparison inside it.
-        let longest = i64::from(max_shift).min(self.end().saturating_sub(self.start));
+        let longest = i64::from(max_shift).min(self.len);
         (1..=longest).any(|p| self.copy_at(overlap, p, rival))
     }
 
     // r[impl mate_registration.cost+2]
-    /// Whether some window of period `p` passes; windows slide one comparison
-    /// at a time. The comparisons every window holds (the core) are tallied
-    /// first, and the period is dropped once the core has a disagreement and
-    /// cannot reach `rival` even if every other comparison of a window agreed.
+    /// Whether some window of period `p` passes. A window is counted 64
+    /// comparisons at a time and abandoned once it holds a disagreement and
+    /// its score can no longer reach `rival`. A window's score changes by at
+    /// most 4 per comparison it slides (one dropped, worth at least -3; one
+    /// taken, worth at most +1), and a window scoring below 0 never passes, so
+    /// a window whose score is at most `-s` rules out the next `s / 4` too.
     #[expect(clippy::arithmetic_side_effects, reason = "bounded by the template's length")]
     fn copy_at(&self, overlap: &Range<i64>, p: i64, rival: i64) -> bool {
         let len = overlap.end - overlap.start;
         let n = (len - p).max(p);
-        let first = (overlap.end - p - n).max(self.start);
-        let last = overlap.start.min(self.end() - p - n);
-        if first > last {
-            return false;
-        }
-        // Empty when the windows share no comparison (an overlap no longer
-        // than the period).
-        let (core_start, core_end) = (last.min(first + n), first + n);
-        let outside = n - (core_end - core_start);
-        let mut core = Tally::default();
-        for i in core_start..core_end {
-            core = core.plus(self.compare(i, p));
-            if core.disagreements > 0 && core.score + (core_end - 1 - i) + outside < rival {
-                return false;
+        // In template positions: windows start in `first..=last`.
+        let first = (overlap.end - p - n - self.start).max(0);
+        let last = (overlap.start - self.start).min(self.len - p - n);
+        let mut a = first;
+        while a <= last {
+            let (mut score, mut disagreements, mut done) = (0, 0, 0);
+            // At most the window's score.
+            let mut bound = n;
+            while done < n {
+                let (known, disagree) = self.compare(a + done, p, n - done);
+                score += known - 4 * disagree;
+                disagreements += disagree;
+                done += WORD;
+                bound = score + (n - done).max(0);
+                if disagreements > 0 && bound < rival {
+                    break;
+                }
             }
-        }
-        let passes = |t: Tally| t.score >= rival.min(t.known);
-        let mut window = (first..core_start).fold(core, |t, i| t.plus(self.compare(i, p)));
-        if passes(window) {
-            return true;
-        }
-        for a in first + 1..=last {
-            window = window.minus(self.compare(a - 1, p)).plus(self.compare(a + n - 1, p));
-            if passes(window) {
+            if disagreements == 0 || bound >= rival {
                 return true;
             }
+            a += ((-bound).max(1) + 3) / 4;
         }
         false
+    }
+
+    /// Known comparisons and disagreements among those of template positions
+    /// `i..i + take.min(64)` with the positions `p` further on.
+    fn compare(&self, i: i64, p: i64, take: i64) -> (i64, i64) {
+        let (mut here, mut there, mut shared) = (0u64, 0u64, 0u64);
+        for plane in &self.planes {
+            let (a, b) = (bits_at(plane, i), bits_at(plane, i.saturating_add(p)));
+            here |= a;
+            there |= b;
+            shared |= a & b;
+        }
+        let known = here & there & low_bits(take);
+        (i64::from(known.count_ones()), i64::from((known & !shared).count_ones()))
     }
 }
 
