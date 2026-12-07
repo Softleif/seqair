@@ -41,11 +41,11 @@ each other's linked mate (`NotMates` — registration works on the store's mate
 links, r[`record_store.link_mates`], which already require both to be mapped,
 primary and on one reference); both have the same strand (`SameStrand`);
 either has a hard clip, so its stored SEQ no longer starts or ends at the read's
-end (`HardClipped`); either has no stored sequence (`NoSequence`); either has
-no aligned block, so the alignments propose nothing (`NoAlignedBlock`); or the
-reverse mate's clip-extended span ends before the forward mate's begins
-(`Outward`), which a fragment read inward from both ends cannot produce. The
-checks run in that order and the first that applies is reported.
+end (`HardClipped`); either has no stored sequence (`NoSequence`); or either has
+no aligned block, so the alignments propose nothing (`NoAlignedBlock`). The
+checks run in that order and the first that applies is reported. A pair whose
+reverse mate lies wholly before its forward mate is `Unpaired(Outward)`
+(r[`mate_registration.no_fit`]).
 
 r[mate_registration.symmetric]
 The result MUST NOT depend on the order of the two indices.
@@ -61,11 +61,15 @@ deduplicated.
 
 r[mate_registration.scoring]
 An offset is scored over its overlap by comparing bases as bases: a position
-where both mates hold A, C, G or T is *compared*, and a *mismatch* when they
-differ; any other code on either side (`N`, an ambiguity code, `=`) is neither.
-An offset is *acceptable* when it has at least `min_overlap` compared bases and
-at most `max(at_least, compared * percent / 100)` mismatches
-(`MismatchAllowance`).
+where both mates hold A, C, G or T and both base qualities are at least
+`min_base_quality` is *compared*, and a *mismatch* when the bases differ. A
+position with any other code on either side (`N`, an ambiguity code, `=`) or a
+base below `min_base_quality` is neither: overlaps sit at the low-quality ends
+of both reads, and most mate disagreements involve a low-quality base. A read
+without qualities (`QUAL` `*`) has no base below the threshold. An offset *fits*
+when it has at most `max(at_least, compared * percent / 100)` mismatches
+(`MismatchAllowance`), and is *acceptable* when it fits with at least
+`min_overlap` compared positions.
 
 r[mate_registration.search]
 If no candidate is acceptable and either mate has a soft clip or an indel, the
@@ -78,10 +82,19 @@ r[mate_registration.best]
 The registered offset MUST be the acceptable offset with the fewest mismatches.
 
 r[mate_registration.ambiguity]
-If any other scored offset, or the best offset shifted by `1..=max_period`
-either way, is acceptable and has at most `ambiguity_margin` more mismatches
-than the best, the result MUST be `Ambiguous`: the overlap lies in a repeat and
-the offset is not determined. Registration MUST NOT guess.
+If any other scored offset is acceptable and has at most `ambiguity_margin`
+more mismatches than the best, the result MUST be `Ambiguous`.
+
+r[mate_registration.periodic]
+For every pair, including two gapless alignments with a single candidate, the
+best offset shifted by each of `1..=max_period` either way MUST be scored. If
+any such shift fits (whatever its number of compared positions) and has at
+most `ambiguity_margin` more mismatches than the best, the result MUST be
+`Ambiguous`: the overlap holds no bases that tell the offset from the shift, as
+when it lies inside a tandem repeat — then the molecule's tract length is not
+known, and registration MUST NOT guess. A shift that does not overlap the other
+mate at all is no contender. `Registered` therefore requires that the overlap
+tells the offset from every shift.
 
 ## Outcomes when nothing fits
 
@@ -89,16 +102,22 @@ r[mate_registration.no_fit]
 When no scored offset is acceptable the result MUST be, in this order:
 `Apart` when the forward mate's clip-extended span (its alignment extended by
 its soft clips) ends before the reverse mate's begins — the reads cannot share
-a base; `Inconsistent` when some candidate offset has at least `min_overlap`
-compared bases — the alignments say the reads overlap but no offset makes their
-bases agree; and otherwise `ShortOverlap` — the alignments place the mates too
-close to share `min_overlap` compared bases, so nothing can be confirmed.
+a base; `Unpaired(Outward)` when the reverse mate's clip-extended span ends
+before the forward mate's begins, which a fragment read inward from both ends
+cannot produce; `Inconsistent` when some candidate offset has at least
+`min_overlap` compared positions — the alignments say the reads overlap but no
+offset makes their bases agree; and otherwise `TooShort` — the alignments say
+the reads share fewer than `min_overlap` compared positions, too few to check.
+Geometry is consulted only here, after the search, because a hidden indel moves
+a clip-extended span by its length.
 
 ## Using a registration
 
 r[mate_registration.pairs]
 `Registration::pairs()` MUST yield `(forward index, reverse index)` for exactly
-the overlap, in forward order. `partner(of, q)` MUST map a query index of either
+the overlap, in forward order. `mismatches()` MUST count the mismatches among compared positions, and
+`low_quality_mismatches()` the positions where both bases are A, C, G or T and
+differ but a base quality is below `min_base_quality`. `partner(of, q)` MUST map a query index of either
 mate to its partner's, or `None` outside the overlap or for a record that is
 not one of the two. `template(of)` MUST return the query range of that mate
 that reads template: `[0, min(forward_len, d + reverse_len))` for the forward
@@ -107,9 +126,10 @@ mate, `[max(0, -d), reverse_len)` for the reverse mate.
 ## Parameters and cost
 
 r[mate_registration.params]
-`RegistrationParams` MUST hold `min_overlap`, the mismatch allowance,
-`max_shift`, `max_period` and `ambiguity_margin`. The defaults are 10, 10 % but
-at least 1, 64, 8 and 1. They are provisional until measured on real
+`RegistrationParams` MUST hold `min_overlap`, `min_base_quality`, the mismatch
+allowance, `max_shift`, `max_period` and `ambiguity_margin`. The defaults are
+10, Q20, 10 % but at least 1, 64, 8 and 1. `min_overlap` counts compared
+positions only, and is at least one whatever the parameter says. They are provisional until measured on real
 libraries, and the documentation MUST say so.
 
 r[mate_registration.cost]
