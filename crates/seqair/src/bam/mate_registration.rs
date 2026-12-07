@@ -478,31 +478,36 @@ impl<'s> Pair<'s> {
             [one] => *one,
             [_, _, ..] => return MateRegistration::Ambiguous,
         };
-        let contender_cap = best_score.mismatches.saturating_add(params.ambiguity_margin);
 
         let Some(overlap) = self.reads.overlap(best) else {
             return MateRegistration::TooShort;
         };
 
-        // r[impl mate_registration.periodic]
+        // r[impl mate_registration.periodic+2]
+        // The best offset's mismatches among the first and last `p` overlap
+        // positions, which a shift by `p` leaves unpaired.
+        let (mut head, mut tail) = (0u32, 0u32);
+        let mismatch_at = |j: u32| {
+            self.reads.score_in(best, j..j.saturating_add(1), u32::MAX).map_or(0, |s| s.mismatches)
+        };
         for p in 1..=params.max_period {
             // Shifted by `+p`, forward `j` meets the partner of `j - p`; by
             // `-p`, that of `j + p`. Both must lie in the overlap.
             let up = overlap.start.saturating_add(p)..overlap.end;
             let down = overlap.start..overlap.end.saturating_sub(p);
+            if up.is_empty() {
+                break;
+            }
+            head = head.saturating_add(mismatch_at(up.start.saturating_sub(1)));
+            tail = tail.saturating_add(mismatch_at(down.end));
             let shifts = [
-                (best.saturating_add(i64::from(p)), up),
-                (best.saturating_sub(i64::from(p)), down),
+                (best.saturating_add(i64::from(p)), up, head),
+                (best.saturating_sub(i64::from(p)), down, tail),
             ];
-            for (shifted, within) in shifts {
-                if within.is_empty() {
-                    continue;
-                }
-                let contends = self
-                    .reads
-                    .score_in(shifted, within, contender_cap)
-                    .is_some_and(|s| s.mismatches <= allowance.allowed(s.compared));
-                if contends {
+            for (shifted, within, unpaired) in shifts {
+                let best_there = best_score.mismatches.saturating_sub(unpaired);
+                let cap = best_there.saturating_add(params.ambiguity_margin);
+                if self.reads.score_in(shifted, within, cap).is_some() {
                     return MateRegistration::Ambiguous;
                 }
             }

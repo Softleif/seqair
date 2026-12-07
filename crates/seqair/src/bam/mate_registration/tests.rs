@@ -409,9 +409,9 @@ fn acceptable(params: &RegistrationParams, score: (u32, u32)) -> bool {
 /// each of its period shifts.
 fn bases_decide(built: &Built, case: &Case, params: &RegistrationParams) -> bool {
     let d = case.true_offset();
-    let Some(best) = oracle_score(built, d, params).filter(|&s| acceptable(params, s)) else {
+    if !oracle_score(built, d, params).is_some_and(|s| acceptable(params, s)) {
         return false;
-    };
+    }
     let others_unacceptable = (-i64::from(case.reverse_len) + 1..i64::from(case.forward_len))
         .filter(|&o| o != d)
         .all(|o| oracle_score(built, o, params).is_none_or(|s| !acceptable(params, s)));
@@ -424,24 +424,22 @@ fn bases_decide(built: &Built, case: &Case, params: &RegistrationParams) -> bool
     let shared =
         case.template_len.saturating_sub(case.reverse_len)..case.forward_len.min(case.template_len);
     let partner = |j: u32| (i64::from(j) - d) as usize;
+    let differs = |j: u32, other: usize| {
+        let (a, b) = (f[j as usize], r[other]);
+        let counted =
+            ACGT.contains(&a) && ACGT.contains(&b) && fq[j as usize] >= min_q && rq[other] >= min_q;
+        u32::from(counted && a != b)
+    };
     let shifts_told_apart = (1..=params.max_period).all(|p| {
         [(p, 0), (0, p)].into_iter().all(|(up, down)| {
-            let (mut any, mut compared, mut mismatches) = (false, 0u32, 0u32);
+            // The shift and the truth, over the same forward positions.
+            let (mut any, mut shifted, mut truth) = (false, 0u32, 0u32);
             for j in shared.start + up..shared.end.saturating_sub(down) {
-                let other = partner(j + down - up);
                 any = true;
-                let (a, b) = (f[j as usize], r[other]);
-                if ACGT.contains(&a)
-                    && ACGT.contains(&b)
-                    && fq[j as usize] >= min_q
-                    && rq[other] >= min_q
-                {
-                    compared += 1;
-                    mismatches += u32::from(a != b);
-                }
+                shifted += differs(j, partner(j + down - up));
+                truth += differs(j, partner(j));
             }
-            !any || !(fits(params, (compared, mismatches))
-                && mismatches <= best.1 + params.ambiguity_margin)
+            !any || shifted > truth + params.ambiguity_margin
         })
     });
     others_unacceptable && shifts_told_apart
@@ -635,6 +633,10 @@ fn draw_case(tc: &TestCase, shape: Shape) -> Case {
         case.overlap_len(),
         case.errors
     ));
+    tc.note(&format!(
+        "universe {}",
+        String::from_utf8_lossy(&IupacBase::to_ascii_slice(&case.universe))
+    ));
     case
 }
 
@@ -712,7 +714,7 @@ fn decidable_overlaps_are_registered(tc: TestCase) {
     assert_eq!((reg.compared(), reg.mismatches()), (compared, mismatches));
 }
 
-// r[verify mate_registration.periodic]
+// r[verify mate_registration.periodic+2]
 // r[verify mate_registration.ambiguity]
 /// An overlap that is periodic with a unit of at most `max_period` cannot
 /// tell the offset from a shift by the unit, so it is never registered —
@@ -733,7 +735,7 @@ fn periodic_overlaps_are_never_registered(tc: TestCase) {
 
 /// The brief's tandem-repeat case: a pure repeat around a long overlap, plain
 /// alignments, and the result is `Ambiguous` rather than any other refusal.
-// r[verify mate_registration.periodic]
+// r[verify mate_registration.periodic+2]
 #[hegel::test]
 fn a_long_overlap_inside_a_repeat_is_ambiguous(tc: TestCase) {
     let params = RegistrationParams::default();
@@ -924,7 +926,7 @@ fn a_read_through_pair_pairs_only_template_bases() {
 
 /// Two gapless mates with one candidate, overlapping inside a CA repeat with
 /// unique flanks: the offset and the offset ± 2 fit equally.
-// r[verify mate_registration.periodic]
+// r[verify mate_registration.periodic+2]
 #[test]
 fn a_gapless_pair_overlapping_in_a_repeat_is_ambiguous() {
     let mut universe = xorshift_bases(0xca, 400);
@@ -1118,4 +1120,32 @@ fn a_short_overlap_aligned_through_is_refused() {
     let (built, result) = pinned(&aligned_through(288, Indel::Deletion { at: 40, len: 5 }));
     assert_eq!(alignment_offsets(&built), [143]);
     assert_eq!(result, MateRegistration::TooShort);
+}
+
+// r[verify mate_registration.periodic+2]
+/// A 5-base fragment read by a 20 bp and a 72 bp mate, both reads running on
+/// into a `TTAAG` repeat in the adapter sequence. The true overlap is too short
+/// to register; the search finds an offset 15 off that fits the repeat with two
+/// mismatches. Its period shifts must be compared with it on the same
+/// positions: judged against the mismatch allowance instead, they were ruled
+/// out and the wrong offset was registered.
+#[test]
+fn a_search_hit_inside_a_repeat_is_not_registered() {
+    let universe = IupacBase::from_ascii_slice(
+        b"AAAAAGATTGCCTTCCTCTGATCCGCAGAGTAACATCACTGAACTGTGTTTTGCTAAGTTAAGTTAAGTTAAGTTAAGTTAAGTTTCGTTAAGGTGC",
+    );
+    let case = Case {
+        forward_len: 20,
+        reverse_len: 72,
+        template_len: 5,
+        universe,
+        indel: None,
+        forward: PLAIN,
+        reverse: PLAIN,
+        errors: vec![],
+    };
+    let (built, result) = pinned(&case);
+    assert_eq!(cigar_text(&built.cigars[0]), "5M15S");
+    assert_eq!(cigar_text(&built.cigars[1]), "67S5M");
+    assert!(!matches!(result, MateRegistration::Registered(_)), "{result:?}");
 }
