@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v0.4.0 (2026-12-07)
 
 ### Changed
 
@@ -16,11 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   NA12878 chr12 at 26x with `--gpu` runs in 11.24 s instead of 12.16 s. Other backends keep one
   dispatch per class.
 - MSRV 1.98.1 → 1.100: `smallvec` 2.0.0-beta.5, which the lock file resolves, declares `rust-version = "1.100"`.
-
-## v0.4.0 (2026-10-30)
-
-### Changed
-
 - **Both ends of a read are scored alike, which GATK's pair-HMM does not do.** GATK starts every
   read in the deletion row but sums the last row's match and insertion cells, so a read may end
   with an insertion but not begin with one, and a mismatch at a read's last base is about twice
@@ -34,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and by `log10(1 + match_to_insertion / (eps / 3))` where it does not (`0.34` at Q40 and Q44),
   which is what a mismatched last base always got; a read that runs past its haplotype's end is
   now impossible. GATK's own write-up of its model calls the limitation unnecessary. The crate
-  docs' *Where compair differs from GATK* says why, how, and how far the numbers move;
+  docs' _Where compair differs from GATK_ says why, how, and how far the numbers move;
   `align_full_gatk` (doc-hidden) keeps GATK's ends for the tests that compare with GATK and
   rust-bio. In rastair on NA12878 chr12 (26x and 73x, GIAB and Platinum Genomes) SNV and indel
   F1 move by at most 0.0001.
