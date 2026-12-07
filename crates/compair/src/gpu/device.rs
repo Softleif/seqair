@@ -460,8 +460,9 @@ impl GpuAligner {
         let context = Arc::clone(&self.context);
         let workgroup = self.options.workgroup_size;
 
-        // Launch order: grouped by class, stable within one, so each class is
-        // one contiguous slice of the pair buffer.
+        // Launch order: grouped by class, stable within one, so that on
+        // backends other than Metal each class is one contiguous slice of the
+        // pair buffer for its own dispatches.
         self.order.clear();
         self.order.extend(
             pairs
