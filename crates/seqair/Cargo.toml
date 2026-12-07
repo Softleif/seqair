@@ -116,6 +116,10 @@ name = "vcf"
 harness = false
 
 [[bench]]
+name = "mate_registration"
+harness = false
+
+[[bench]]
 name = "cram"
 harness = false
 required-features = ["cram"]
