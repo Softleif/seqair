@@ -54,6 +54,7 @@ pub mod index;
 pub(crate) mod long_cigar;
 pub use long_cigar::LongCigarError;
 pub mod mate;
+pub mod mate_registration;
 pub mod nm_md;
 pub mod owned_record;
 pub mod pileup;
@@ -87,6 +88,7 @@ pub use depth_cap::{DepthCap, DepthLimit};
 pub use header::{BamHeader, BamHeaderError, ContigInfo};
 pub use index::{AlignmentIndex, BaiError, BamIndex, MappedCounts, ReferenceStats};
 pub use mate::MateFields;
+pub use mate_registration::{MateRegistration, Registration, RegistrationParams, UnpairedReason};
 pub use nm_md::NmMdError;
 pub use owned_record::{OwnedBamRecord, OwnedRecordError};
 pub use pileup::{
