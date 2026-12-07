@@ -1401,7 +1401,7 @@ fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
 /// universe with clean reads, the pair is registered at the true offset
 /// exactly when that offset is weighed and reaches `min_score`, unless it
 /// makes `min_score` aligned bases read-through, which is outward. Otherwise
-/// it is neither registered nor ambiguous. However the alignments are
+/// nothing reaches `min_score` and the geometry decides. However the alignments are
 /// spelled: hidden indels, clips, `=`/`X`, `N`, `P`, trims.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCase) {
@@ -1414,10 +1414,7 @@ fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCas
     let reachable = considered(&built, truth, &params)
         && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
     if !reachable {
-        assert!(
-            !matches!(result, MateRegistration::Registered(_) | MateRegistration::Ambiguous),
-            "{result:?}"
-        );
+        assert_eq!(result, expected_no_fit(&built, &params));
     } else if aligned_read_through(&built, truth) >= i64::from(params.min_score) {
         assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
     } else {
