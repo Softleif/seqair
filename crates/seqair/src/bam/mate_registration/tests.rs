@@ -1207,6 +1207,101 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     }
 }
 
+/// The spec read as plainly as possible: every offset scored in full, every
+/// window of every period counted. Slow, and written from the spec's text.
+fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
+    let (f, r) = (built.seqs[0].len() as i64, built.seqs[1].len() as i64);
+    let max_shift = i64::from(params.max_shift);
+    let implied = implied_offsets(built);
+    let considered: Vec<(i64, i64)> = (1 - r..f)
+        .filter(|d| implied.iter().any(|c| (d - c).abs() <= max_shift))
+        .filter_map(|d| Some((d, evidence(built, d, params)?.score())))
+        .collect();
+    let best_score = considered.iter().map(|&(_, s)| s).max();
+    let Some(best_score) = best_score.filter(|&s| s >= i64::from(params.min_score)) else {
+        return expected_no_fit(built, params);
+    };
+    let best = considered.iter().find(|&&(_, s)| s == best_score).unwrap().0;
+    if considered.iter().any(|&(d, s)| d != best && s >= i64::from(params.rival_score)) {
+        return MateRegistration::Ambiguous;
+    }
+    // The template's base sets, forward coordinates `start..end`.
+    let good = |q: u8| q == NO_QUAL || q >= params.min_base_quality.as_byte();
+    let bit = |seq: &[IupacBase], qual: &[u8], i: i64| -> u8 {
+        let Ok(i) = usize::try_from(i) else { return 0 };
+        match (seq.get(i), qual.get(i)) {
+            (Some(b), Some(&q)) if good(q) => {
+                ACGT.iter().position(|x| x == b).map_or(0, |k| 1 << k)
+            }
+            _ => 0,
+        }
+    };
+    let (start, end) = (best.min(0), f.max(best + r));
+    let sets: Vec<u8> = (start..end)
+        .map(|j| {
+            bit(&built.seqs[0], &built.quals[0], j) | bit(&built.seqs[1], &built.quals[1], j - best)
+        })
+        .collect();
+    let set = |j: i64| sets[(j - start) as usize];
+    let (s, e) = (best.max(0), f.min(best + r));
+    let len = e - s;
+    for p in 1..=max_shift.min(end - start) {
+        // Prefix sums of (score, known) over comparisons `i` against `i + p`.
+        let mut prefix = vec![(0i64, 0i64)];
+        for i in start..end - p {
+            let (a, b) = (set(i), set(i + p));
+            let (score, known) = match (a, b) {
+                (0, _) | (_, 0) => (0, 0),
+                _ if a & b != 0 => (1, 1),
+                _ => (-3, 1),
+            };
+            let &(ps, pk) = prefix.last().unwrap();
+            prefix.push((ps + score, pk + known));
+        }
+        let n = (len - p).max(p);
+        for a in (e - p - n).max(start)..=s.min(end - p - n) {
+            let (hi, lo) = (prefix[(a + n - start) as usize], prefix[(a - start) as usize]);
+            let (score, known) = (hi.0 - lo.0, hi.1 - lo.1);
+            if score >= i64::from(params.rival_score).min(known) {
+                return MateRegistration::Ambiguous;
+            }
+        }
+    }
+    if aligned_read_through(built, best) >= i64::from(params.min_score) {
+        return MateRegistration::Unpaired(UnpairedReason::Outward);
+    }
+    MateRegistration::Registered(Registration {
+        forward: built.forward,
+        reverse: built.reverse,
+        offset: best,
+        reverse_len: r as u32,
+        overlap: s as u32..e as u32,
+        reverse_start: (s - best) as u32,
+        score: best_score,
+        compared: evidence(built, best, params).unwrap().compared(),
+        mismatches: evidence(built, best, params).unwrap().mismatches,
+        low_quality_mismatches: evidence(built, best, params).unwrap().low_quality_mismatches,
+    })
+}
+
+// r[verify mate_registration.candidates+2]
+// r[verify mate_registration.scoring+2]
+// r[verify mate_registration.best+2]
+// r[verify mate_registration.ambiguity+2]
+// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.outward]
+// r[verify mate_registration.registered]
+// r[verify mate_registration.no_fit+2]
+/// The whole decision equals the spec read plainly, over the whole domain.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn registration_is_the_spec_read_plainly(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    assert_eq!(built.register(&params), spec_model(&built, &params));
+}
+
 // r[verify mate_registration.symmetric]
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn the_order_of_the_two_mates_does_not_matter(tc: TestCase) {
