@@ -627,7 +627,7 @@ impl<'s> Pair<'s> {
     }
 
     // r[impl mate_registration.scoring+2]
-    // r[impl mate_registration.cost+2]
+    // r[impl mate_registration.cost+3]
     /// The score of offset `d`, 64 positions at a time; `None` when its
     /// overlap is empty or once its score can no longer reach `floor`.
     #[expect(
@@ -743,7 +743,7 @@ impl Template {
         (1..=longest).any(|p| self.copy_at(overlap, p, rival))
     }
 
-    // r[impl mate_registration.cost+2]
+    // r[impl mate_registration.cost+3]
     /// Whether some window of period `p` passes. A window is counted 64
     /// comparisons at a time and abandoned once it holds a disagreement and
     /// its score can no longer reach `rival`. A window's score changes by at

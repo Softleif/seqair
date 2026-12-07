@@ -234,10 +234,19 @@ offset a few bases off pairs a few of its positions, and those agreeing by
 chance can reach `rival_score`. Measured on 20,000 such pairs (4,000 per
 overlap length), 5 are ambiguous.
 
-r[mate_registration.cost+2]
-For two 150 bp mates, registration SHOULD take under a microsecond. Scoring an
-offset MUST stop as soon as it can no longer reach `min(rival_score,
-min_score)`, and checking a period MUST stop as soon as no window can reach
-`rival_score` or a disagreement-free copy. Registration MUST NOT allocate on
-the heap for reads of up to 300 bases and CIGARs of up to four aligned blocks
-each.
+r[mate_registration.cost+3]
+Two 150 bp mates with one aligned block each take about 1 to 2 µs (release
+build on an Apple M-series laptop, minima of three interleaved runs): 1.0 µs
+at a 130-base overlap, 1.1 µs at 75 and 1.9 µs at 20 in pseudo-random
+sequence, 1.6 to 2.1 µs at `max_shift` 150, and 0.6 µs for a pair a tandem
+repeat makes `Ambiguous`. Most of it is the tandem-copy check, then the offset
+scan. The cost grows with the number of aligned blocks, because every pair of
+blocks implies an offset to scan around: with both CIGARs `(1M1I)×75` a pair
+takes about 32 µs. Scoring an offset MUST stop within 64 positions of the
+point where it can no longer reach `min(rival_score, min_score)`. A window of
+r[`mate_registration.periodic+4`] MUST be abandoned within 64 comparisons of
+the point where it holds a disagreement and can no longer reach
+`rival_score`, and a window scoring `-s` rules out the next `s / 4` starts,
+since sliding a window by one comparison changes its score by at most 4.
+Registration MUST NOT allocate on the heap for reads of up to 300 bases and
+CIGARs of up to four aligned blocks each.
