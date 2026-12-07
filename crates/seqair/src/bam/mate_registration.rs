@@ -62,8 +62,11 @@ impl Default for RegistrationParams {
 }
 
 /// What [`RecordStore::register_mates`] found.
+///
+/// Exhaustive on purpose: a caller decides per outcome what becomes of the
+/// pair, so a new outcome has to fail its `match` rather than fall into a
+/// wildcard.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum MateRegistration {
     /// The mates share template bases, and the bases support one offset.
     Registered(Registration),
