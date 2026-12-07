@@ -212,15 +212,36 @@ impl Case {
         };
         let mut forward = cut(self.reverse_len, self.forward_len);
         let mut reverse = cut(self.template_len, self.reverse_len);
-        for e in &self.errors {
+        let rotate = |b: IupacBase, by: u8| {
+            let i = ACGT.iter().position(|&x| x == b).unwrap_or(0);
+            ACGT[(i + usize::from(by)) % 4]
+        };
+        // Errors that introduce the same base in both mates can line up under
+        // a wrong offset and read as a variant the molecule carries; then the
+        // bases rightly favour that offset. Sequencing errors do not conspire,
+        // so the reverse mate's substitutions avoid the forward mate's bases.
+        let mut introduced = Vec::new();
+        let ordered = self
+            .errors
+            .iter()
+            .filter(|e| e.forward)
+            .chain(self.errors.iter().filter(|e| !e.forward));
+        for e in ordered {
             let (seq, qual) = if e.forward { &mut forward } else { &mut reverse };
             let at = (e.at as usize) % seq.len();
-            let rotate = |b: IupacBase, by: u8| {
-                let i = ACGT.iter().position(|&x| x == b).unwrap_or(0);
-                ACGT[(i + usize::from(by)) % 4]
-            };
             match e.kind {
-                ErrorKind::Substitution(by) => seq[at] = rotate(seq[at], by),
+                ErrorKind::Substitution(by) if e.forward => {
+                    seq[at] = rotate(seq[at], by);
+                    introduced.push(seq[at]);
+                }
+                ErrorKind::Substitution(by) => {
+                    let original = seq[at];
+                    seq[at] = [by, by % 3 + 1, (by + 1) % 3 + 1]
+                        .into_iter()
+                        .map(|r| rotate(original, r))
+                        .find(|b| !introduced.contains(b))
+                        .unwrap_or(IupacBase::N);
+                }
                 ErrorKind::N => seq[at] = IupacBase::N,
                 ErrorKind::PoorSubstitution(by) => {
                     seq[at] = rotate(seq[at], by);
