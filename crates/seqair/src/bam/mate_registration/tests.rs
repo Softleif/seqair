@@ -1222,7 +1222,7 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 // ---------------------------------------------------------------------------
 // Properties.
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 // r[verify mate_registration.best+2]
 // r[verify mate_registration.ambiguity+5]
 /// Soundness: a registration at a wrong offset only happens in one of the
@@ -1258,7 +1258,7 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     }
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Over reads without an insertion or deletion error, no offset refutes the
 /// true one but through base errors at `bar / 4` or more positions: each
 /// position the lead counts for it is one at which the truth disagrees.
@@ -1718,7 +1718,7 @@ fn tract_variant(
     case
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 1 is where it is stated: BWA-aligned tract-length variants (one
 /// unit) of clean reads whose true offset reaches `rival_score`, with units
 /// on both sides of `max_shift`. A wrong registration only happens once the
@@ -1745,7 +1745,7 @@ fn a_tract_variant_is_misregistered_only_beyond_max_shift(tc: TestCase) {
     assert!(reg.offset() == truth || !reaches || unit_len > max_shift, "{reg:?}");
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 2 is where it is stated: BWA-aligned tract-length variants whose
 /// shift is within `max_shift`, the true offset weakened by a short overlap,
 /// sequencing errors and errors that coincide under the implied offset. A
@@ -2285,7 +2285,7 @@ fn linked_pair(
 }
 
 // r[verify mate_registration.periodic+5]
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
 /// anchored on its own flank, so the implied offset (130) is a unit off the
@@ -2332,7 +2332,7 @@ fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 1 happens: a 70-base unit, three copies in the molecule and two in
 /// the reference. The true offset is a unit beyond `max_shift` of the one the
 /// alignments imply, which pairs agreeing copies and is registered.
@@ -2345,7 +2345,7 @@ fn a_tract_variant_of_a_unit_beyond_max_shift_registers_the_implied_offset() {
     assert_eq!(reg.offset(), case.true_offset() - 70);
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 2 happens: a 66-base tract of a 30-base unit, the mates' true
 /// overlap 6 bases in it, the reference one copy short. The truth scores 6,
 /// below `rival_score`; the implied offset pairs a whole unit more, all
@@ -2384,7 +2384,7 @@ fn long_reads_register() {
     assert_eq!(pinned(&repeat).1, MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 2 does not always register an implied offset. Inside a tract of a
 /// 7-base unit the true offset is 7 (5 shared bases, below `rival_score`) and
 /// the alignments imply -3, where the bases disagree; the two 12-base reads
@@ -2454,7 +2454,7 @@ fn min_score_zero_is_not_outward_without_read_through() {
 }
 
 // r[verify mate_registration.ambiguity+5]
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// The alignments are a witness: when the true offset is an implied one and
 /// the bases do not contradict it (it scores at least 0, or pairs nothing),
 /// no offset the alignments do not imply is registered unless it refutes the
@@ -2513,7 +2513,7 @@ fn a_unit_off_offset_does_not_overrule_mates_that_do_not_meet() {
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 3 happens: a one-base insertion error in the reverse mate, 25 bases
 /// before the end of a 100-base overlap in random sequence. The offset of the
 /// 75 bases before it is registered: the inserted base and the 24 after it
@@ -2705,7 +2705,7 @@ fn an_implied_offset_the_best_does_not_refute_stays_a_witness() {
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 3 happens, on real reads at chr12:118462926: an `A×16` tract that
 /// the forward mate reads as `A15` (`36M1D32M`) and the reverse mate, behind
 /// a junk 10-base clip, as `A16`. The two readings are a base apart, and the
@@ -2770,7 +2770,7 @@ fn an_insertion_a_spanning_mate_soft_clips_is_registered_at_the_truth() {
 }
 
 // r[verify mate_registration.periodic+5]
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// A molecule with a 64-base unit, read 150 bases from each end, the truth
 /// (146) a 4-base overlap and the alignments one unit short (82). Offset 82
 /// pairs 68 tract bases that all agree; the copy windows of period 64 reach
@@ -2789,7 +2789,7 @@ fn flanks_beyond_the_overlap_do_not_refute_a_copy() {
 }
 
 // r[verify mate_registration.periodic+5]
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 1 happens with diverged copies: a 64-base unit whose copies differ at
 /// one base in ten, error-free reads, the truth (146) a 4-base overlap and the
 /// alignments two units short (18). The truth is two units, beyond
@@ -2811,7 +2811,7 @@ fn diverged_copies_two_units_off_register_the_implied_offset() {
     assert_eq!(reg.offset(), 18);
 }
 
-// r[verify mate_registration.limits+6]
+// r[verify mate_registration.limits+7]
 /// Limit 2 happens through coincident errors: an `AGCAAC` tract, the
 /// alignments two units short (60) of the truth (72), and three pairs of
 /// identical errors, one in each mate, that line up under offset 60. The truth

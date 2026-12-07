@@ -56,6 +56,13 @@ no aligned block, so the alignments propose nothing (`NoAlignedBlock`). The
 checks run in that order and the first that applies is reported. A pair facing
 outward is `Unpaired(Outward)` (r[`mate_registration.outward+2`]).
 
+Every stored base, soft clips included, is compared as template. Bases at a
+mate's 5' end that are not template — an inline UMI, a spacer — must be
+removed from SEQ (trimmed like 5' quality trimming, r[`mate_registration.read_through+2`])
+or masked to `N` before registration: where a short fragment's overlap reaches
+them they disagree with the other mate's template bases, and three of them
+can contradict or refute the true offset.
+
 r[mate_registration.symmetric]
 The result MUST NOT depend on the order of the two indices.
 
@@ -148,7 +155,7 @@ is the `n` comparisons of template position `i` with `i + p` for `i` in `[a, a
 inside the template. A window thus holds every comparison within the overlap,
 and at least one full period. A period with no such window is not checked:
 that is every period once the template reaches less than about `2p` around
-the overlap, and the reason r[`mate_registration.limits+6`] names short
+the overlap, and the reason r[`mate_registration.limits+7`] names short
 repeats. A comparison of two non-empty sets scores `+1` if they share a base
 and `-3` if not, and is *known*; one with an empty set scores 0; a known
 comparison scoring `-3` is a *disagreement*. If any window scores at least
@@ -204,7 +211,7 @@ length.
 
 ## Limits
 
-r[mate_registration.limits+6]
+r[mate_registration.limits+7]
 Three classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
 every implied offset, or one at which the mates share no base, is never
@@ -220,10 +227,15 @@ the overlap: a repeat of two or three copies is invisible to it at any unit,
 and there the alignment witness of r[`mate_registration.ambiguity+5`] is the
 only guard. A disagreement inside the overlap refutes the offset one period
 away, not its further multiples, and periods beyond `max_shift` are not
-checked: with copies that diverge from each other and a unit longer than
-`max_shift / 2`, a molecule two copies longer or shorter than the alignments
-say leaves its true offset unweighed (class 1) and no window to keep the pair
-`Ambiguous`, and the implied offset is registered. A true offset the best one
+checked: with a unit longer than `max_shift / 2`, pure or diverged copies, a
+molecule two copies longer or shorter than the alignments say leaves its true
+offset unweighed (class 1) and no window to keep the pair `Ambiguous`, and
+another considered offset — the implied one, or one between it and the truth
+— may be registered. The witness counts every implied offset, however far
+from the best: a block pair far apart on the reference (a long deletion or
+skip in one CIGAR) can imply an offset whose overlap is empty, which is
+neither contradicted nor refuted, so a best offset that is not implied is
+then `Ambiguous`, never registered. A true offset the best one
 refutes is no rival and no witness, at any score. The lead of any offset over
 the true one is at most 4 times the number of positions at which the true
 offset disagrees, and over reads without errors it disagrees nowhere; so
@@ -270,7 +282,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits+6`] holds for every value.
+r[`mate_registration.limits+7`] holds for every value.
 
 r[mate_registration.ambiguity_rate]
 At the default parameters, two 150-base mates of pseudo-random sequence,
