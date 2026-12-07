@@ -1869,11 +1869,13 @@ fn draw_repeat_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 /// at the truth differs from itself shifted by `q` at `bar / 4` or more
 /// positions, for every `q` up to `max_shift` and up to the farthest
 /// considered offset — unless the alignments imply offsets at which the mates
-/// share no base and not the truth. Every other considered offset is then
-/// refuted or scores below the truth, and every tandem-copy window holds
-/// those positions as disagreements; a flank or a diverged copy in the
-/// overlap is enough, however many copies surround it and however the aligner
-/// hid a tract-length difference.
+/// share no base and not the truth, or another offset scores as much as the
+/// truth: one that pairs more of the repeat gains those agreements for free
+/// and can tie it though the truth refutes it, and a tie is ambiguous. Every
+/// other considered offset is then refuted or scores below `rival_score`, and
+/// every tandem-copy window holds those positions as disagreements; a flank or
+/// a diverged copy in the overlap is enough, however many copies surround it
+/// and however the aligner hid a tract-length difference.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn a_truth_the_bases_pin_in_a_repeat_is_registered(tc: TestCase) {
     let params = draw_params(&tc);
@@ -1896,8 +1898,13 @@ fn a_truth_the_bases_pin_in_a_repeat_is_registered(tc: TestCase) {
         .max()
         .unwrap_or(0);
     let implied = implied_offsets(&built);
+    let truth_score = evidence(&built, truth, &params).map_or(i64::MIN, Evidence::score);
+    let highest = (1 - r..f)
+        .filter(|&d| d != truth && considered(&built, d, &params))
+        .all(|d| evidence(&built, d, &params).unwrap().score() < truth_score);
     let decided = considered(&built, truth, &params)
-        && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score)
+        && truth_score >= i64::from(params.min_score)
+        && highest
         && (1..=farthest.max(i64::from(params.max_shift))).all(pinned_against)
         && (implied.contains(&truth)
             || implied.iter().all(|&d| evidence(&built, d, &params).is_some()))
@@ -2823,4 +2830,23 @@ fn three_coincident_error_pairs_register_the_offset_they_line_up_under() {
     let result = built.register(&params);
     let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
     assert_eq!(reg.offset(), 60);
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// Both mates start in an `AAGT` repeat: the truth (4) pairs 13 agreeing
+/// bases, and offset 0 pairs four more repeat bases for free and one
+/// disagreement, scoring 13 as well. The truth refutes offset 0 (lead 4, the
+/// bar at `min_score` 0), but a tie is ambiguous.
+#[test]
+fn a_refuted_offset_that_ties_the_truth_is_ambiguous() {
+    let forward = b"AAGTAAGTAAGTAAGTC";
+    let reverse =
+        b"AAGTAAGTAAGTCAGTCAAACATCTAGTACGGTCGATAAATACCACGTCTCAAGTCTAACACAGAGTTACTGGGAACATTCCGC";
+    let built = explicit_pair(forward, reverse, 4, [&[30; 17], &[30; 84]]);
+    let params =
+        RegistrationParams { min_score: 0, rival_score: 0, max_shift: 4, ..Default::default() };
+    assert_eq!(evidence(&built, 4, &params).unwrap().score(), 13);
+    assert_eq!(evidence(&built, 0, &params).unwrap().score(), 13);
+    assert!(refutes(&built, 4, 0, &params));
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
