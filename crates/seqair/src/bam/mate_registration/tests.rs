@@ -2850,3 +2850,23 @@ fn a_refuted_offset_that_ties_the_truth_is_ambiguous() {
     assert!(refutes(&built, 4, 0, &params));
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
+
+// r[verify mate_registration.limits+7]
+/// Limit 1 happens with pure copies too, and registers neither the implied
+/// offset nor the truth: two copies of a 47-base unit, error-free reads, the
+/// alignments (42) two units short of the truth (136). The truth is beyond
+/// `max_shift` of the implied offset and never weighed; offset 89, one unit
+/// from each, is registered.
+#[test]
+fn pure_copies_two_units_off_register_an_offset_between() {
+    let t = b"ACAGTACAAAGTTGGTACTTTAGACCTTCGACAAATCAGGATCTAATGCGCGTTTTTGTAGAGCTGTGGGACGTGACTGAGAGGCCACGTTGACGCCACTTAACTATCTCCGCATGAGAGTTTGGCGGCAGACCCTGAATCTGCTTCAAGTTATCTCCGCATGAGAGTTTGGCGGCAGACCCTGAATCTGCTTCAAGTCCAAGCCGAACCGCCATGACTTTGAGGTTATCACGCCACTGCTCTCCTGCAAATGACCTATCAGCTGGTACTATTTCACATCGAACGC";
+    let q = [30u8; 150];
+    let built = explicit_pair(&t[..150], &t[136..], 42, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [42]);
+    assert_eq!(evidence(&built, 136, &params).unwrap().score(), 14);
+    assert!(!considered(&built, 136, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!((reg.offset(), reg.score(), reg.compared(), reg.mismatches()), (89, 13, 61, 12));
+}
