@@ -1,5 +1,5 @@
 //! Registration allocates nothing for reads of up to 300 bases and CIGARs of
-//! up to four aligned blocks (`r[mate_registration.cost+3]`). Its own test
+//! up to four aligned blocks (`r[mate_registration.cost+4]`). Its own test
 //! binary: the allocator counts every allocation of the process.
 #![allow(
     clippy::unwrap_used,
@@ -105,7 +105,7 @@ fn draw_cigar(tc: &TestCase, len: u32) -> Vec<CigarOp> {
     ops
 }
 
-// r[verify mate_registration.cost+3]
+// r[verify mate_registration.cost+4]
 #[hegel::test(test_cases = pinned::cases(1000))]
 fn registration_does_not_allocate(tc: TestCase) {
     let header = BamHeader::synthetic(1, 1_000_000);

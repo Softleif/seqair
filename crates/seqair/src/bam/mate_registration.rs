@@ -471,7 +471,15 @@ struct Scan {
     best: i64,
     best_score: Score,
     runner_up: i64,
+    /// The first offsets that reached the scan's floor, and how many did:
+    /// all of them while that is at most [`RECALLED`].
+    reached: [i64; RECALLED],
+    reached_count: usize,
 }
+
+/// How many offsets reaching its floor a scan remembers, so that the rival
+/// check rescans only when more did.
+const RECALLED: usize = 8;
 
 /// Two records that passed the preconditions, forward mate first.
 struct Pair<'s> {
@@ -581,9 +589,14 @@ impl<'s> Pair<'s> {
         }
         let floor = rival.min(best_score);
         if scan.runner_up >= floor
-            && self
-                .considered(&implied, max_shift)
-                .any(|d| d != best && self.score(d, floor).is_some() && self.lead(best, d) < bar)
+            && {
+                let unrefuted =
+                    |d: i64| d != best && self.score(d, floor).is_some() && self.lead(best, d) < bar;
+                match scan.reached.get(..scan.reached_count) {
+                    Some(reached) => reached.iter().copied().any(unrefuted),
+                    None => self.considered(&implied, max_shift).any(unrefuted),
+                }
+            }
         {
             return MateRegistration::Ambiguous;
         }
@@ -619,13 +632,26 @@ impl<'s> Pair<'s> {
         let mut found: Option<Scan> = None;
         for d in self.considered(implied, max_shift) {
             let Some(score) = self.score(d, floor) else { continue };
-            found = Some(match found {
-                None => Scan { best: d, best_score: score, runner_up: i64::MIN },
-                Some(s) if score.score > s.best_score.score => {
-                    Scan { best: d, best_score: score, runner_up: s.best_score.score }
-                }
-                Some(s) => Scan { runner_up: s.runner_up.max(score.score), ..s },
+            let first = found.is_none();
+            let mut s = found.take().unwrap_or(Scan {
+                best: d,
+                best_score: score,
+                runner_up: i64::MIN,
+                reached: [0; RECALLED],
+                reached_count: 0,
             });
+            if let Some(slot) = s.reached.get_mut(s.reached_count) {
+                *slot = d;
+            }
+            s.reached_count = s.reached_count.saturating_add(1);
+            if !first {
+                if score.score > s.best_score.score {
+                    (s.runner_up, s.best, s.best_score) = (s.best_score.score, d, score);
+                } else {
+                    s.runner_up = s.runner_up.max(score.score);
+                }
+            }
+            found = Some(s);
         }
         found
     }
@@ -679,7 +705,7 @@ impl<'s> Pair<'s> {
     }
 
     // r[impl mate_registration.scoring+2]
-    // r[impl mate_registration.cost+3]
+    // r[impl mate_registration.cost+4]
     /// The score of offset `d`, 64 positions at a time; `None` when its
     /// overlap is empty or once its score can no longer reach `floor`.
     #[expect(
@@ -800,7 +826,7 @@ impl Template {
         (1..=longest).any(|p| self.copy_at(overlap, p, rival, bar))
     }
 
-    // r[impl mate_registration.cost+3]
+    // r[impl mate_registration.cost+4]
     /// Whether some window of period `p` passes. A window is counted 64
     /// comparisons at a time and abandoned once it holds a disagreement and
     /// its score can no longer reach `rival`. A window's score changes by at
