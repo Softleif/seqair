@@ -89,7 +89,7 @@ pub use header::{BamHeader, BamHeaderError, ContigInfo};
 pub use index::{AlignmentIndex, BaiError, BamIndex, MappedCounts, ReferenceStats};
 pub use mate::MateFields;
 pub use mate_registration::{
-    MateRegistration, MismatchAllowance, Registration, RegistrationParams, UnpairedReason,
+    MateRegistration, Registration, RegistrationParams, UnpairedReason,
 };
 pub use nm_md::NmMdError;
 pub use owned_record::{OwnedBamRecord, OwnedRecordError};
