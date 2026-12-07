@@ -90,12 +90,14 @@ r[mate_registration.best+2]
 The *best* offset is a considered offset with the highest score. If its score
 is below `min_score`, nothing is registered (r[`mate_registration.no_fit+2`]).
 
-r[mate_registration.ambiguity+2]
-If any other considered offset scores at least `rival_score`, the result MUST
-be `Ambiguous`: the bases support that offset too. The threshold is absolute,
-not a difference from the best score: in a tandem repeat an offset that pairs
-more positions gains a unit's worth of agreements for free, so a large lead is
-no evidence against the shorter one.
+r[mate_registration.ambiguity+3]
+If any other considered offset scores at least `min(rival_score, best score)`,
+the result MUST be `Ambiguous`: the bases support that offset too, and an
+offset that ties the best one is supported as well as it is, whatever
+`rival_score` is. The threshold is otherwise absolute, not a difference from
+the best score: in a tandem repeat an offset that pairs more positions gains a
+unit's worth of agreements for free, so a large lead is no evidence against
+the shorter one.
 
 r[mate_registration.periodic+3]
 The bases can exclude another offset only through disagreements at positions
@@ -119,7 +121,7 @@ fewer copy explains the reads as well, and the molecule's tract length is not
 known.
 
 r[mate_registration.outward]
-A pair whose best offset passes r[`mate_registration.ambiguity+2`] and
+A pair whose best offset passes r[`mate_registration.ambiguity+3`] and
 r[`mate_registration.periodic+3`] MUST be `Unpaired(Outward)` when that offset
 makes at least `min_score` bases of either mate read-through that its CIGAR
 aligns (M/=/X). An aligner extends a read into its adapter only as far as the
