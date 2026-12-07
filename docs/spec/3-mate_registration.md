@@ -79,11 +79,13 @@ offset away from every block pair's. The search MUST NOT run when a candidate
 is acceptable, nor for two unclipped, gapless alignments.
 
 r[mate_registration.best]
-The registered offset MUST be the acceptable offset with the fewest mismatches.
+The registered offset MUST be the one acceptable offset.
 
 r[mate_registration.ambiguity]
-If any other scored offset is acceptable and has at most `ambiguity_margin`
-more mismatches than the best, the result MUST be `Ambiguous`.
+If more than one scored offset is acceptable, the result MUST be `Ambiguous`,
+however their mismatch counts compare. Raw counts over overlaps of different
+lengths do not rank offsets: a chance 11-base match with no mismatch beats a
+56-base true overlap with two sequencing errors by more than any small margin.
 
 r[mate_registration.periodic]
 For every pair, including two gapless alignments with a single candidate, the
