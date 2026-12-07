@@ -6,16 +6,22 @@
 //! the same template base. The alignments only propose offsets; the bases
 //! decide. Every offset within `max_shift` of a proposed one gets one score, a
 //! log likelihood ratio in units of `log 4` (`+1` per agreeing compared
-//! position, `-3` per disagreeing one). The best offset is registered when it
-//! reaches `min_score`, no other offset reaches `rival_score` or ties it, it
-//! is implied by the alignments or the bases contradict every implied offset,
-//! and the template it implies holds no tandem copy at the overlap. The last
-//! two checks are there because the bases can exclude an offset only through
-//! disagreements at the positions it pairs: inside a tandem repeat an offset
-//! that pairs few positions is never excluded, the aligner may be wrong by whole
-//! units, and the repeat itself, or the alignments, are the only witness. See
-//! `docs/spec/3-mate_registration.md`, which also states the two classes of
-//! pair this cannot decide.
+//! position, `-3` per disagreeing one). Two offsets are compared like for
+//! like: the *lead* of one over another is their difference of scores over
+//! the positions both pair at which either disagrees, and the best offset
+//! refutes another it leads by `max(min_score, 4)`. The best offset is
+//! registered when it reaches `min_score`, no other offset ties it, none
+//! reaches `rival_score` unrefuted, it is implied by the alignments or the
+//! bases contradict or it refutes every implied offset, and the template it
+//! implies holds no tandem copy at the overlap with fewer disagreements than a
+//! refutation needs. A lead counts no free agreement: inside a tandem repeat an
+//! offset a unit off agrees wherever the best one does, so only a flank, a
+//! diverged copy or errors refute it. The last two checks are there because
+//! the bases can exclude an offset only through disagreements at the positions
+//! it pairs: an offset that pairs few positions is never excluded, the aligner
+//! may be wrong by whole units, and the repeat itself, or the alignments, are
+//! the only witness. See `docs/spec/3-mate_registration.md`, which also states
+//! the three classes of pair this cannot decide.
 
 use super::cigar::{CigarOp, CigarOpType};
 use super::record_idx::{RecordIdx, RecordRef};
@@ -41,12 +47,14 @@ pub struct RegistrationParams {
     /// there, against about 130 offsets tried.
     ///
     /// It is also how many aligned read-through bases (at least one) make
-    /// the pair [`UnpairedReason::Outward`].
+    /// the pair [`UnpairedReason::Outward`], and the lead (at least 4, one
+    /// disagreement against an agreement) by which the best offset refutes
+    /// another.
     pub min_score: u32,
-    /// Another offset scoring this much (or as much as the best one), or a
-    /// tandem copy at the overlap worth this much, makes the result ambiguous.
-    /// Default 8: odds of `4^8` (about
-    /// 65,000) to one.
+    /// Another offset scoring this much that the best one does not refute, or
+    /// a tandem copy at the overlap worth this much, makes the result
+    /// ambiguous; so does another offset scoring as much as the best one.
+    /// Default 8: odds of `4^8` (about 65,000) to one.
     pub rival_score: u32,
     /// A base below this quality is not compared. Default Q20.
     pub min_base_quality: BaseQuality,
@@ -79,9 +87,9 @@ pub enum MateRegistration {
     /// No offset scores, and the forward mate's clip-extended span ends
     /// before the reverse mate's begins: the reads cannot share a base.
     Apart,
-    /// The bases support more than one offset: another offset scores at least
-    /// `rival_score` or as much as the best one, or the template holds a
-    /// tandem copy at the overlap.
+    /// The bases support more than one offset: another offset scores as much
+    /// as the best one, or at least `rival_score` without the best refuting
+    /// it, or the template holds a tandem copy at the overlap.
     Ambiguous,
     /// No offset scores, though an alignment-implied offset compares at least
     /// `min_score` positions: the alignments say the mates share enough bases
@@ -252,7 +260,7 @@ impl Registration {
 
 impl<U> RecordStore<U> {
     // r[impl mate_registration.symmetric]
-    // r[impl mate_registration.limits+4]
+    // r[impl mate_registration.limits+5]
     /// Register mates `a` and `b` against each other; the order of the two
     /// does not matter. See [`MateRegistration`] for the outcomes,
     /// [`RegistrationParams`] for the evidence asked for, and
@@ -264,7 +272,9 @@ impl<U> RecordStore<U> {
     /// repeat whose unit exceeds `max_shift` is one. A true offset scoring
     /// below `rival_score` (a few shared bases, or errors among them) does not
     /// stop another from being registered, unless the alignments imply it,
-    /// the bases do not contradict it and no other implied offset is the best.
+    /// the bases do not contradict it and no other implied offset is the best;
+    /// nor does one the best offset refutes, which over reads without errors
+    /// takes base errors at `max(min_score, 4) / 4` positions or more.
     /// The tandem-copy check needs about two periods of template around the
     /// overlap, so a repeat of two or three copies is invisible to it; there
     /// the alignments are the only witness. An insertion or deletion error in
@@ -562,17 +572,28 @@ impl<'s> Pair<'s> {
         if scan.best_score.score < min_score {
             return self.no_fit(&implied, min_score);
         }
-        // r[impl mate_registration.ambiguity+4]
-        if scan.runner_up >= rival.min(scan.best_score.score) {
+        let max_shift = i64::from(params.max_shift);
+        let (best, best_score) = (scan.best, scan.best_score.score);
+        let bar = min_score.max(4);
+        // r[impl mate_registration.ambiguity+5]
+        if scan.runner_up >= best_score {
             return MateRegistration::Ambiguous;
         }
-        if implied.binary_search(&scan.best).is_err()
-            && !implied.iter().all(|&d| self.contradicted(d))
+        let floor = rival.min(best_score);
+        if scan.runner_up >= floor
+            && self
+                .considered(&implied, max_shift)
+                .any(|d| d != best && self.score(d, floor).is_some() && self.lead(best, d) < bar)
         {
             return MateRegistration::Ambiguous;
         }
-        // r[impl mate_registration.periodic+4]
-        if self.template(scan.best).holds_copy(&overlap, params.max_shift, rival) {
+        if implied.binary_search(&best).is_err()
+            && !implied.iter().all(|&d| self.contradicted(d) || self.lead(best, d) >= bar)
+        {
+            return MateRegistration::Ambiguous;
+        }
+        // r[impl mate_registration.periodic+5]
+        if self.template(best).holds_copy(&overlap, params.max_shift, rival, bar) {
             return MateRegistration::Ambiguous;
         }
         // r[impl mate_registration.outward+2]
@@ -595,29 +616,60 @@ impl<'s> Pair<'s> {
     /// most `min_score` and `rival_score` they can be neither registered nor
     /// a rival. `None` when no offset reached `floor`.
     fn scan(&self, implied: &[i64], max_shift: i64, floor: i64) -> Option<Scan> {
-        let lowest = 1i64.saturating_sub(self.reverse_len());
-        let highest = self.forward_len().saturating_sub(1);
         let mut found: Option<Scan> = None;
-        let mut next = lowest;
-        for &c in implied {
-            let from = c.saturating_sub(max_shift).max(next);
-            let to = c.saturating_add(max_shift).min(highest);
-            if from > to {
-                continue;
-            }
-            next = to.saturating_add(1);
-            for d in from..=to {
-                let Some(score) = self.score(d, floor) else { continue };
-                found = Some(match found {
-                    None => Scan { best: d, best_score: score, runner_up: i64::MIN },
-                    Some(s) if score.score > s.best_score.score => {
-                        Scan { best: d, best_score: score, runner_up: s.best_score.score }
-                    }
-                    Some(s) => Scan { runner_up: s.runner_up.max(score.score), ..s },
-                });
-            }
+        for d in self.considered(implied, max_shift) {
+            let Some(score) = self.score(d, floor) else { continue };
+            found = Some(match found {
+                None => Scan { best: d, best_score: score, runner_up: i64::MIN },
+                Some(s) if score.score > s.best_score.score => {
+                    Scan { best: d, best_score: score, runner_up: s.best_score.score }
+                }
+                Some(s) => Scan { runner_up: s.runner_up.max(score.score), ..s },
+            });
         }
         found
+    }
+
+    /// The offsets within `max_shift` of an implied one (`implied` sorted)
+    /// at which the mates share a position, in increasing order, each once.
+    fn considered(&self, implied: &[i64], max_shift: i64) -> impl Iterator<Item = i64> {
+        let lowest = 1i64.saturating_sub(self.reverse_len());
+        let highest = self.forward_len().saturating_sub(1);
+        let mut next = lowest;
+        implied.iter().flat_map(move |&c| {
+            let from = c.saturating_sub(max_shift).max(next);
+            let to = c.saturating_add(max_shift).min(highest);
+            next = next.max(to.saturating_add(1));
+            from..=to
+        })
+    }
+
+    // r[impl mate_registration.ambiguity+5]
+    /// The lead of offset `best` over offset `d`: their difference of scores
+    /// over the forward positions both pair at which either disagrees.
+    #[expect(clippy::arithmetic_side_effects, reason = "bounded by the overlap's length")]
+    fn lead(&self, best: i64, d: i64) -> i64 {
+        let (Some(a), Some(b)) = (self.overlap(best), self.overlap(d)) else { return 0 };
+        let end = a.end.min(b.end);
+        let mut lead = 0;
+        let mut x = a.start.max(b.start);
+        while x < end {
+            let (flo, fhi, fk) = self.f.at(x);
+            let score = |(lo, hi, k): (u64, u64, u64)| {
+                let compared = fk & k & low_bits(end - x);
+                (compared, compared & ((flo ^ lo) | (fhi ^ hi)))
+            };
+            let (best_compared, best_disagrees) = score(self.r.at(x - best));
+            let (d_compared, d_disagrees) = score(self.r.at(x - d));
+            let either = best_disagrees | d_disagrees;
+            let points = |compared: u64, disagrees: u64| {
+                i64::from((either & compared & !disagrees).count_ones())
+                    - 3 * i64::from(disagrees.count_ones())
+            };
+            lead += points(best_compared, best_disagrees) - points(d_compared, d_disagrees);
+            x += WORD;
+        }
+        lead
     }
 
     /// Whether the bases contradict offset `d`: it pairs compared positions
@@ -733,25 +785,31 @@ struct Template {
 }
 
 impl Template {
-    // r[impl mate_registration.periodic+4]
+    // r[impl mate_registration.periodic+5]
     /// Whether, for some period `p` in `1..=max_shift`, a window of
     /// `max(L - p, p)` comparisons holding every comparison within the
-    /// overlap scores at least `min(rival, its known comparisons)`.
-    fn holds_copy(&self, overlap: &Range<i64>, max_shift: u32, rival: i64) -> bool {
+    /// overlap scores at least `min(rival, its known comparisons)` with
+    /// disagreements worth less than `bar`.
+    fn holds_copy(&self, overlap: &Range<i64>, max_shift: u32, rival: i64, bar: i64) -> bool {
         // A period as long as the template leaves no comparison inside it.
         let longest = i64::from(max_shift).min(self.len);
-        (1..=longest).any(|p| self.copy_at(overlap, p, rival))
+        (1..=longest).any(|p| self.copy_at(overlap, p, rival, bar))
     }
 
     // r[impl mate_registration.cost+3]
     /// Whether some window of period `p` passes. A window is counted 64
     /// comparisons at a time and abandoned once it holds a disagreement and
-    /// its score can no longer reach `rival`. A window's score changes by at
-    /// most 4 per comparison it slides (one dropped, worth at least -3; one
-    /// taken, worth at most +1), and a window scoring below 0 never passes, so
-    /// a window whose score is at most `-s` rules out the next `s / 4` too.
+    /// its score can no longer reach `rival`, or once it holds `refuting`
+    /// disagreements. A window's score changes by at most 4 per comparison
+    /// it slides (one dropped, worth at least -3; one taken, worth at most
+    /// +1), and a window scoring below 0 never passes, so a window whose score
+    /// is at most `-s` rules out the next `s / 4` too; one holding `D`
+    /// disagreements loses at most one per comparison it slides, and rules
+    /// out the next `D - refuting`.
     #[expect(clippy::arithmetic_side_effects, reason = "bounded by the template's length")]
-    fn copy_at(&self, overlap: &Range<i64>, p: i64, rival: i64) -> bool {
+    fn copy_at(&self, overlap: &Range<i64>, p: i64, rival: i64, bar: i64) -> bool {
+        // The fewest disagreements worth `bar`; at least 1, as `bar` is.
+        let refuting = (bar + 3) / 4;
         let len = overlap.end - overlap.start;
         let n = (len - p).max(p);
         // In template positions: windows start in `first..=last`.
@@ -768,14 +826,14 @@ impl Template {
                 disagreements += disagree;
                 done += WORD;
                 bound = score + (n - done).max(0);
-                if disagreements > 0 && bound < rival {
+                if disagreements > 0 && (bound < rival || disagreements >= refuting) {
                     break;
                 }
             }
-            if disagreements == 0 || bound >= rival {
+            if disagreements < refuting && (disagreements == 0 || bound >= rival) {
                 return true;
             }
-            a += ((-bound).max(1) + 3) / 4;
+            a += (((-bound).max(1) + 3) / 4).max(disagreements - refuting + 1);
         }
         false
     }
