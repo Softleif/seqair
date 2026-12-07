@@ -128,7 +128,7 @@ is the `n` comparisons of template position `i` with `i + p` for `i` in `[a, a
 inside the template. A window thus holds every comparison within the overlap,
 and at least one full period. A period with no such window is not checked:
 that is every period once the template reaches less than about `2p` around
-the overlap, and the reason r[`mate_registration.limits+3`] names short
+the overlap, and the reason r[`mate_registration.limits+4`] names short
 repeats. A comparison of two non-empty sets scores `+1` if they share a base
 and `-3` if not, and is *known*; one with an empty set scores 0. If any window
 scores at least `min(rival_score, its known comparisons)` — `rival_score`
@@ -172,8 +172,8 @@ length.
 
 ## Limits
 
-r[mate_registration.limits+3]
-Two classes of pair are beyond what registration decides, and the
+r[mate_registration.limits+4]
+Three classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
 every implied offset, or one at which the mates share no base, is never
 weighed; in particular a tract-length difference of a tandem repeat whose unit
@@ -186,8 +186,15 @@ r[`mate_registration.periodic+4`] sees a repeat only through a window, and a
 period has a window only when the template reaches about two periods around
 the overlap: a repeat of two or three copies is invisible to it at any unit,
 and there the alignment witness of r[`mate_registration.ambiguity+4`] is the
-only guard. Outside these two classes a `Registered` result MUST carry the
-true offset.
+only guard. (3) An insertion or deletion error of the sequencer in one mate
+inside the overlap leaves no single true offset. When the part of the overlap
+past the error is short, the offset of the rest is registered and the
+positions past the error are paired one off: at the defaults, a 1-base indel
+error up to about 25 bases from an end of a 100-base overlap is registered,
+one further in is mostly refused. Such a registration carries the shifted
+positions' disagreements, and `mismatches()` and `score()` are what a caller
+has to judge it by. Outside these three classes a `Registered` result MUST
+carry the true offset.
 
 ## Using a registration
 
@@ -216,7 +223,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits+3`] holds for every value.
+r[`mate_registration.limits+4`] holds for every value.
 
 r[mate_registration.ambiguity_rate]
 At the default parameters, two 150-base mates of pseudo-random sequence,
