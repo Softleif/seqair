@@ -29,6 +29,7 @@ use super::record_store::RecordStore;
 use seqair_types::{BaseQuality, IupacBase, QPos, SmallVec};
 use std::ops::Range;
 
+// r[impl mate_registration.cost+4]
 /// Reads of up to this many bases are registered without a heap allocation.
 const INLINE_READ: usize = 300;
 
@@ -51,10 +52,13 @@ pub struct RegistrationParams {
     /// disagreement against an agreement) by which the best offset refutes
     /// another.
     pub min_score: u32,
+    // r[impl mate_registration.ambiguity_rate]
     /// Another offset scoring this much that the best one does not refute, or
-    /// a tandem copy at the overlap worth this much, makes the result
+    /// a tandem copy at the overlap worth this much (or a whole copy without a
+    /// disagreement) that the overlap does not refute, makes the result
     /// ambiguous; so does another offset scoring as much as the best one.
-    /// Default 8: odds of `4^8` (about 65,000) to one.
+    /// Default 8: odds of `4^8` (about 65,000) to one, which keeps short
+    /// overlaps in unique sequence from being ambiguous by chance.
     pub rival_score: u32,
     /// A base below this quality is not compared. Default Q20.
     pub min_base_quality: BaseQuality,
@@ -63,7 +67,6 @@ pub struct RegistrationParams {
     pub max_shift: u32,
 }
 
-// r[impl mate_registration.ambiguity_rate]
 impl Default for RegistrationParams {
     fn default() -> Self {
         Self {
@@ -82,21 +85,28 @@ impl Default for RegistrationParams {
 /// wildcard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MateRegistration {
-    /// The mates share template bases, and the bases support one offset.
+    /// The best offset reaches `min_score`, scores more than any other,
+    /// refutes every other that reaches `rival_score`, is implied by the
+    /// alignments or every implied offset is contradicted or refuted, implies
+    /// a template without a tandem copy at the overlap, and does not make the
+    /// mates face outward.
     Registered(Registration),
-    /// No offset scores, and the forward mate's clip-extended span ends
-    /// before the reverse mate's begins: the reads cannot share a base.
+    /// No offset reaches `min_score`, and the forward mate's clip-extended
+    /// span ends before the reverse mate's begins: the reads cannot share a
+    /// base.
     Apart,
     /// The bases support more than one offset: another offset scores as much
     /// as the best one, or at least `rival_score` without the best refuting
-    /// it, or the template holds a tandem copy at the overlap.
+    /// it, or the best offset is not one the alignments imply and an implied
+    /// one stands that the bases neither contradict nor refute, or the
+    /// template holds a tandem copy at the overlap.
     Ambiguous,
-    /// No offset scores, though an alignment-implied offset compares at least
-    /// `min_score` positions: the alignments say the mates share enough bases
-    /// to decide, but no offset's bases agree.
+    /// No offset reaches `min_score`, though an alignment-implied offset
+    /// compares at least `min_score` positions: the alignments say the mates
+    /// share enough bases to decide, but no offset's bases agree.
     Inconsistent,
-    /// No offset scores, and the alignment-implied offsets compare fewer than
-    /// `min_score` positions: too few ever to decide.
+    /// No offset reaches `min_score`, and the alignment-implied offsets
+    /// compare fewer than `min_score` positions: too few ever to decide.
     TooShort,
     /// Not a pair this can register.
     Unpaired(UnpairedReason),
@@ -277,7 +287,11 @@ impl<U> RecordStore<U> {
     /// takes base errors at `max(min_score, 4) / 4` positions or more.
     /// The tandem-copy check needs about two periods of template around the
     /// overlap, so a repeat of two or three copies is invisible to it; there
-    /// the alignments are the only witness. An insertion or deletion error in
+    /// the alignments are the only witness. It checks periods up to
+    /// `max_shift` only, so with a unit above `max_shift / 2` a molecule two
+    /// copies off the alignments can register an offset between the implied
+    /// one and the truth. In a repeat, identical errors in both mates that line
+    /// up a whole number of units off can refute the truth. An insertion or deletion error in
     /// one mate inside the overlap leaves no single true offset: when the part
     /// past it is short, the rest's offset is registered with that part paired
     /// one off, and [`Registration::mismatches`] and [`Registration::score`]
