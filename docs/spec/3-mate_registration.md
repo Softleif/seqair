@@ -87,14 +87,18 @@ more mismatches than the best, the result MUST be `Ambiguous`.
 
 r[mate_registration.periodic]
 For every pair, including two gapless alignments with a single candidate, the
-best offset shifted by each of `1..=max_period` either way MUST be scored. If
-any such shift fits (whatever its number of compared positions) and has at
-most `ambiguity_margin` more mismatches than the best, the result MUST be
-`Ambiguous`: the overlap holds no bases that tell the offset from the shift, as
-when it lies inside a tandem repeat — then the molecule's tract length is not
-known, and registration MUST NOT guess. A shift that does not overlap the other
-mate at all is no contender. `Registered` therefore requires that the overlap
-tells the offset from every shift.
+best offset shifted by each of `1..=max_period` either way MUST be scored over
+the overlap alone: shifted by `p`, forward index `j` pairs with the reverse
+partner of forward index `j - p`, for every `j` where both `j` and `j - p` lie in
+the best offset's overlap. Bases outside the overlap (a mate's flank, the
+adapter a read-through pair reads) MUST NOT count, so the rule asks whether the
+overlap's own sequence is periodic. If any shift fits (whatever its number of
+compared positions) and has at most `ambiguity_margin` more mismatches than the
+best, the result MUST be `Ambiguous`: the overlap holds no bases that tell the
+offset from the shift, as when it lies inside a tandem repeat — then the
+molecule's tract length is not known, and registration MUST NOT guess. A shift
+that leaves no overlap position paired is no contender. `Registered` therefore
+requires that the overlap tells the offset from every shift.
 
 ## Outcomes when nothing fits
 
