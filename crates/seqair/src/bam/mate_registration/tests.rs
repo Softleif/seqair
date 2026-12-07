@@ -1339,34 +1339,38 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
         }
     };
     let (start, end) = (best.min(0), f.max(best + r));
-    let sets: Vec<u8> = (start..end)
-        .map(|j| {
-            bit(&built.seqs[0], &built.quals[0], j) | bit(&built.seqs[1], &built.quals[1], j - best)
-        })
-        .collect();
+    let mates = |j: i64| {
+        (bit(&built.seqs[0], &built.quals[0], j), bit(&built.seqs[1], &built.quals[1], j - best))
+    };
+    let sets: Vec<u8> = (start..end).map(|j| mates(j).0 | mates(j).1).collect();
     let set = |j: i64| sets[(j - start) as usize];
+    let both = |j: i64| mates(j).0 != 0 && mates(j).1 != 0;
     let (s, e) = (best.max(0), f.min(best + r));
     let len = e - s;
     for p in 1..=max_shift.min(end - start) {
-        // Prefix sums of (score, known, disagreements) over comparisons `i`
-        // against `i + p`.
-        let mut prefix = vec![(0i64, 0i64, 0i64)];
+        let refuting = (start..end - p)
+            .filter(|&i| both(i) && both(i + p) && set(i) & set(i + p) == 0)
+            .count() as i64;
+        if 4 * refuting >= bar(params) {
+            continue;
+        }
+        // Prefix sums of (score, known) over comparisons `i` against `i + p`.
+        let mut prefix = vec![(0i64, 0i64)];
         for i in start..end - p {
             let (a, b) = (set(i), set(i + p));
-            let (score, known, disagreement) = match (a, b) {
-                (0, _) | (_, 0) => (0, 0, 0),
-                _ if a & b != 0 => (1, 1, 0),
-                _ => (-3, 1, 1),
+            let (score, known) = match (a, b) {
+                (0, _) | (_, 0) => (0, 0),
+                _ if a & b != 0 => (1, 1),
+                _ => (-3, 1),
             };
-            let &(ps, pk, pd) = prefix.last().unwrap();
-            prefix.push((ps + score, pk + known, pd + disagreement));
+            let &(ps, pk) = prefix.last().unwrap();
+            prefix.push((ps + score, pk + known));
         }
         let n = (len - p).max(p);
         for a in (e - p - n).max(start)..=s.min(end - p - n) {
             let (hi, lo) = (prefix[(a + n - start) as usize], prefix[(a - start) as usize]);
-            let (score, known, disagreements) = (hi.0 - lo.0, hi.1 - lo.1, hi.2 - lo.2);
-            if score >= i64::from(params.rival_score).min(known) && 4 * disagreements < bar(params)
-            {
+            let (score, known) = (hi.0 - lo.0, hi.1 - lo.1);
+            if score >= i64::from(params.rival_score).min(known) {
                 return MateRegistration::Ambiguous;
             }
         }
@@ -2756,4 +2760,23 @@ fn an_insertion_a_spanning_mate_soft_clips_is_registered_at_the_truth() {
     assert!(evidence(&built, 46, &params).unwrap().score() >= 8);
     let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
     assert_eq!(reg.offset(), 48);
+}
+
+// r[verify mate_registration.periodic+5]
+// r[verify mate_registration.limits+5]
+/// A molecule with a 64-base unit, read 150 bases from each end, the truth
+/// (146) a 4-base overlap and the alignments one unit short (82). Offset 82
+/// pairs 68 tract bases that all agree; the copy windows of period 64 reach
+/// into the flanks, where each read disagrees with itself, but the overlap
+/// holds no disagreement, so the copy stands and the pair stays ambiguous.
+#[test]
+fn flanks_beyond_the_overlap_do_not_refute_a_copy() {
+    let forward = b"TCTCTAAACAGATGGTTTCCAAGCTCACCTTCTGATGTATAGCGATTAGAAAATTTTGGACTCTCGACCTACACAGTACTTATGGCGTGACAGATGTTCCGCAAGATGAAGAGTGTGACATGGTCTCTCGACCTACACAGTACTTATGGC";
+    let reverse = b"TGGCGTGACAGATGTTCCGCAAGATGAAGAGTGTGACATGGTCTCTCGACCTACACAGTACTTATGGCGTGACAGATGTTCCGCAAGATGTCGGATCCAGTTTAAACAAGGTGCTAAATGTTATCTTTCCCGCTCCAGAAAGCCAATCAC";
+    let q = [30u8; 150];
+    let built = explicit_pair(forward, reverse, 82, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(evidence(&built, 146, &params).unwrap().score(), 4);
+    assert_eq!(evidence(&built, 82, &params).unwrap().score(), 68);
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
