@@ -54,7 +54,7 @@ either has a hard clip, so its stored SEQ no longer starts or ends at the read's
 end (`HardClipped`); either has no stored sequence (`NoSequence`); or either has
 no aligned block, so the alignments propose nothing (`NoAlignedBlock`). The
 checks run in that order and the first that applies is reported. A pair facing
-outward is `Unpaired(Outward)` (r[`mate_registration.outward`]).
+outward is `Unpaired(Outward)` (r[`mate_registration.outward+2`]).
 
 r[mate_registration.symmetric]
 The result MUST NOT depend on the order of the two indices.
@@ -120,14 +120,20 @@ worth of support, or a full copy without a disagreement — the result MUST be
 fewer copy explains the reads as well, and the molecule's tract length is not
 known.
 
-r[mate_registration.outward]
+r[mate_registration.outward+2]
 A pair whose best offset passes r[`mate_registration.ambiguity+3`] and
 r[`mate_registration.periodic+3`] MUST be `Unpaired(Outward)` when that offset
-makes at least `min_score` bases of either mate read-through that its CIGAR
-aligns (M/=/X). An aligner extends a read into its adapter only as far as the
-adapter happens to match the reference, and `min_score` such bases are as
-unlikely as a chance registration; the offset then describes mates facing
-outward, which a fragment read inward from both ends cannot produce.
+makes at least `max(min_score, 1)` bases of either mate read-through that its
+CIGAR aligns (M/=/X); without one such base nothing says the mates face
+outward, whatever `min_score` is. The rule presumes that read-through into the
+adapter is soft-clipped by the aligner or trimmed before alignment, so that an
+aligner extends a read into its adapter only as far as the adapter happens to
+match the reference; `min_score` such bases are then as unlikely as a chance
+registration, and the offset describes mates facing outward, which a fragment
+read inward from both ends cannot produce. An end-to-end aligner (bowtie2's
+default mode, `bwa aln`) aligns untrimmed read-through as M: a short fragment
+from such a pipeline with `min_score` or more aligned adapter bases is
+`Unpaired(Outward)`, a refusal rather than a wrong registration.
 
 r[mate_registration.registered]
 Otherwise the result MUST be `Registered` with the best offset.
