@@ -321,10 +321,12 @@ struct Reads<'s> {
     min_quality: u8,
 }
 
-/// How many positions [`Reads::score`] runs between checks of its cap: long
-/// enough for the loop body to stay branch-free, short enough that a shifted
-/// offset is abandoned early.
-const CAP_CHECK_STRIDE: usize = 16;
+/// Whether a 4-bit base code is A, C, G or T: the one-bit codes 1, 2, 4 and 8.
+#[inline]
+fn is_acgt(code: u8) -> bool {
+    const ACGT_CODES: u16 = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 8);
+    ACGT_CODES.checked_shr(u32::from(code)).is_some_and(|bits| bits & 1 == 1)
+}
 
 impl Reads<'_> {
     // r[impl mate_registration.offset]
@@ -361,22 +363,15 @@ impl Reads<'_> {
         let reverse = self.reverse.get(reverse_start..)?.get(..n)?;
         let reverse_qual = self.reverse_qual.get(reverse_start..)?.get(..n)?;
         let mut score = Score::default();
-        let chunks = forward
-            .chunks(CAP_CHECK_STRIDE)
-            .zip(forward_qual.chunks(CAP_CHECK_STRIDE))
-            .zip(reverse.chunks(CAP_CHECK_STRIDE))
-            .zip(reverse_qual.chunks(CAP_CHECK_STRIDE));
-        for (((f, fq), r), rq) in chunks {
-            for (((a, qa), b), qb) in f.iter().zip(fq).zip(r).zip(rq) {
-                let (a, b) = (a.code(), b.code());
-                // A, C, G and T are the one-bit codes.
-                let bases = (a.count_ones() == 1) & (b.count_ones() == 1);
-                let differ = bases & (a != b);
-                let good = (qa.as_byte() >= self.min_quality) & (qb.as_byte() >= self.min_quality);
-                score.compared += u32::from(bases & good);
-                score.mismatches += u32::from(differ & good);
-                score.low_quality_mismatches += u32::from(differ & !good);
-            }
+        let positions = forward.iter().zip(forward_qual).zip(reverse).zip(reverse_qual);
+        for (((a, qa), b), qb) in positions {
+            let (a, b) = (a.code(), b.code());
+            let bases = is_acgt(a) & is_acgt(b);
+            let differ = bases & (a != b);
+            let good = (qa.as_byte() >= self.min_quality) & (qb.as_byte() >= self.min_quality);
+            score.compared += u32::from(bases & good);
+            score.mismatches += u32::from(differ & good);
+            score.low_quality_mismatches += u32::from(differ & !good);
             if score.mismatches > cap {
                 return None;
             }
@@ -459,6 +454,10 @@ impl<'s> Pair<'s> {
                 alignments_overlap |= score.compared >= min_compared;
                 if acceptable(&score) {
                     fitting.push((d, score));
+                    if fitting.len() > 1 {
+                        // Ambiguous already; the rest cannot change that.
+                        break;
+                    }
                 }
             }
         }
