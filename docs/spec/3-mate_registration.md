@@ -109,22 +109,29 @@ repeat, a one-unit contraction allele gives identical reads and identical
 alignments, so the bases cannot overrule the reference geometry. A best offset
 that is itself implied is not affected.
 
-r[mate_registration.periodic+3]
+r[mate_registration.periodic+4]
 The bases can exclude another offset only through disagreements at positions
 it pairs, so an offset that pairs few positions — down to "the mates do not
-overlap" — is never excluded by them; inside a tandem repeat the alignments do
-not exclude it either, and only the template's own periodicity witnesses it.
-The *template* at the best offset `d` holds, at every forward coordinate from
-`min(0, d)` to `max(forward_len, d + reverse_len)`, the set of compared-quality
-A, C, G and T bases the mates read there: empty for none, two bases where the
-mates disagree. Let the overlap be `[s, e)` with length `L`. For every period
-`p` in `1..=max_shift`, let `n = max(L - p, p)`; a *window* is the `n`
-comparisons of template position `i` with `i + p` for `i` in `[a, a + n)`, for
-every start `a` from `e - p - n` to `s` whose comparisons lie inside the
-template. A window thus holds every comparison within the overlap, and at least
-one full period. A comparison of two non-empty sets scores `+1` if they share a
-base and `-3` if not, and is *known*; one with an empty set scores 0. If any
-window scores at least `min(rival_score, its known comparisons)` — `rival_score`
+overlap" — is never excluded by them. The alignments exclude it only when they
+imply another offset the bases do not contradict
+(r[`mate_registration.ambiguity+4`]); otherwise only the template's own
+periodicity witnesses it. The *template* at the best offset `d` holds, at
+every forward coordinate from `min(0, d)` to `max(forward_len, d +
+reverse_len)`, the set of compared-quality A, C, G and T bases the mates read
+there: empty for none, two bases where the mates disagree. It spans both reads
+whole, so read-through bases, which r[`mate_registration.read_through+2`]
+keeps out of the template ranges, take part here; they can only add windows,
+and so only `Ambiguous` results. Let the overlap be `[s, e)` with length `L`.
+For every period `p` in `1..=max_shift`, let `n = max(L - p, p)`; a *window*
+is the `n` comparisons of template position `i` with `i + p` for `i` in `[a, a
++ n)`, for every start `a` from `e - p - n` to `s` whose comparisons lie
+inside the template. A window thus holds every comparison within the overlap,
+and at least one full period. A period with no such window is not checked:
+that is every period once the template reaches less than about `2p` around
+the overlap, and the reason r[`mate_registration.limits+3`] names short
+repeats. A comparison of two non-empty sets scores `+1` if they share a base
+and `-3` if not, and is *known*; one with an empty set scores 0. If any window
+scores at least `min(rival_score, its known comparisons)` — `rival_score`
 worth of support, or a full copy without a disagreement — the result MUST be
 `Ambiguous`: the template holds a tandem copy at the overlap, one more or one
 fewer copy explains the reads as well, and the molecule's tract length is not
@@ -132,7 +139,7 @@ known.
 
 r[mate_registration.outward+2]
 A pair whose best offset passes r[`mate_registration.ambiguity+4`] and
-r[`mate_registration.periodic+3`] MUST be `Unpaired(Outward)` when that offset
+r[`mate_registration.periodic+4`] MUST be `Unpaired(Outward)` when that offset
 makes at least `max(min_score, 1)` bases of either mate read-through that its
 CIGAR aligns (M/=/X); without one such base nothing says the mates face
 outward, whatever `min_score` is. The rule presumes that read-through into the
@@ -175,7 +182,7 @@ scores below `rival_score` cannot be told from chance unless the alignments
 name it and the bases do not contradict it: when it is not an implied offset,
 when the bases contradict it (it scores below 0), or when another implied
 offset is the best, another considered offset may be registered.
-r[`mate_registration.periodic+3`] sees a repeat only through a window, and a
+r[`mate_registration.periodic+4`] sees a repeat only through a window, and a
 period has a window only when the template reaches about two periods around
 the overlap: a repeat of two or three copies is invisible to it at any unit,
 and there the alignment witness of r[`mate_registration.ambiguity+4`] is the

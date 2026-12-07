@@ -1316,7 +1316,7 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
 // r[verify mate_registration.scoring+2]
 // r[verify mate_registration.best+2]
 // r[verify mate_registration.ambiguity+4]
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 // r[verify mate_registration.outward+2]
 // r[verify mate_registration.registered]
 // r[verify mate_registration.no_fit+2]
@@ -1572,7 +1572,7 @@ fn draw_copy_case(tc: &TestCase, params: &RegistrationParams) -> Case {
     case
 }
 
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 // r[verify mate_registration.ambiguity+4]
 /// A tandem copy around the overlap: once the true offset is weighed and
 /// reaches `rival_score`, the pair is never registered (another copy count
@@ -1861,7 +1861,7 @@ fn aligned_read_through_is_outward() {
     assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
 }
 
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 /// Two gapless mates overlapping inside a CA repeat with unique flanks: the
 /// offset and the offset ± 2 fit equally.
 #[test]
@@ -1994,7 +1994,7 @@ fn a_short_overlap_aligned_through_is_registered_at_the_true_offset() {
     }
 }
 
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 /// A 5-base fragment read by a 20 bp and a 72 bp mate, both running on into a
 /// `TTAAG` repeat in the adapter sequence. The true overlap is too short to
 /// register; an offset 15 off fits the repeat, and the template it implies
@@ -2047,7 +2047,7 @@ fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2])
     Built { store, forward, reverse, seqs, quals: qual.map(<[u8]>::to_vec), cigars, starts }
 }
 
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 // r[verify mate_registration.limits+3]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
@@ -2063,7 +2063,7 @@ fn a_tract_length_variant_of_a_twenty_base_unit_is_ambiguous() {
     assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.periodic+3]
+// r[verify mate_registration.periodic+4]
 /// A `CT` repeat of 50 copies; the reference holds 48, so the implied offset
 /// (66) is two units short of the true one (70). One sequencing error in each
 /// mate introduces the same base, and the two pair up under offset 66, which

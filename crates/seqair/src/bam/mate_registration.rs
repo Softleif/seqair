@@ -568,7 +568,7 @@ impl<'s> Pair<'s> {
         {
             return MateRegistration::Ambiguous;
         }
-        // r[impl mate_registration.periodic+3]
+        // r[impl mate_registration.periodic+4]
         if self.template(scan.best).holds_copy(&overlap, params.max_shift, rival) {
             return MateRegistration::Ambiguous;
         }
@@ -730,7 +730,7 @@ struct Template {
 }
 
 impl Template {
-    // r[impl mate_registration.periodic+3]
+    // r[impl mate_registration.periodic+4]
     /// Whether, for some period `p` in `1..=max_shift`, a window of
     /// `max(L - p, p)` comparisons holding every comparison within the
     /// overlap scores at least `min(rival, its known comparisons)`.
