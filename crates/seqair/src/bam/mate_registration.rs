@@ -252,22 +252,26 @@ impl Registration {
 
 impl<U> RecordStore<U> {
     // r[impl mate_registration.symmetric]
-    // r[impl mate_registration.limits+3]
+    // r[impl mate_registration.limits+4]
     /// Register mates `a` and `b` against each other; the order of the two
     /// does not matter. See [`MateRegistration`] for the outcomes,
     /// [`RegistrationParams`] for the evidence asked for, and
     /// `docs/spec/3-mate_registration.md` for the rules.
     ///
-    /// Two classes of pair are beyond it. A true offset farther than
+    /// Three classes of pair are beyond it. A true offset farther than
     /// `max_shift` from every alignment-implied one, or one at which the mates
     /// share no base, is never weighed: a tract-length difference of a tandem
     /// repeat whose unit exceeds `max_shift` is one. A true offset scoring
     /// below `rival_score` (a few shared bases, or errors among them) does not
-    /// stop another from being registered unless the alignments imply it and
-    /// the bases do not contradict it. Either may leave the pair registered at
-    /// a wrong offset. The tandem-copy check needs about two periods of
-    /// template around the overlap, so a repeat of two or three copies is
-    /// invisible to it; there the alignments are the only witness.
+    /// stop another from being registered, unless the alignments imply it,
+    /// the bases do not contradict it and no other implied offset is the best.
+    /// The tandem-copy check needs about two periods of template around the
+    /// overlap, so a repeat of two or three copies is invisible to it; there
+    /// the alignments are the only witness. An insertion or deletion error in
+    /// one mate inside the overlap leaves no single true offset: when the part
+    /// past it is short, the rest's offset is registered with that part paired
+    /// one off, and [`Registration::mismatches`] and [`Registration::score`]
+    /// are what to judge it by.
     #[must_use]
     pub fn register_mates(
         &self,

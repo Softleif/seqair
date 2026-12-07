@@ -1181,7 +1181,7 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 // ---------------------------------------------------------------------------
 // Properties.
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 // r[verify mate_registration.best+2]
 // r[verify mate_registration.ambiguity+4]
 /// Soundness: a registration at a wrong offset only happens in one of the
@@ -1634,7 +1634,7 @@ fn tract_variant(
     case
 }
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// Limit 1 is where it is stated: BWA-aligned tract-length variants (one
 /// unit) of clean reads whose true offset reaches `rival_score`, with units
 /// on both sides of `max_shift`. A wrong registration only happens once the
@@ -1661,7 +1661,7 @@ fn a_tract_variant_is_misregistered_only_beyond_max_shift(tc: TestCase) {
     assert!(reg.offset() == truth || !reaches || unit_len > max_shift, "{reg:?}");
 }
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// Limit 2 is where it is stated: BWA-aligned tract-length variants whose
 /// shift is within `max_shift`, the true offset weakened by a short overlap,
 /// sequencing errors and errors that coincide under the implied offset. A
@@ -2048,7 +2048,7 @@ fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2])
 }
 
 // r[verify mate_registration.periodic+4]
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
 /// anchored on its own flank, so the implied offset (130) is a unit off the
@@ -2095,7 +2095,7 @@ fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
 }
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// Limit 1 happens: a 70-base unit, three copies in the molecule and two in
 /// the reference. The true offset is a unit beyond `max_shift` of the one the
 /// alignments imply, which pairs agreeing copies and is registered.
@@ -2108,7 +2108,7 @@ fn a_tract_variant_of_a_unit_beyond_max_shift_registers_the_implied_offset() {
     assert_eq!(reg.offset(), case.true_offset() - 70);
 }
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// Limit 2 happens: a 66-base tract of a 30-base unit, the mates' true
 /// overlap 6 bases in it, the reference one copy short. The truth scores 6,
 /// below `rival_score`; the implied offset pairs a whole unit more, all
@@ -2147,7 +2147,7 @@ fn long_reads_register() {
     assert_eq!(pinned(&repeat).1, MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// Limit 2 does not always register an implied offset. Inside a tract of a
 /// 7-base unit the true offset is 7 (5 shared bases, below `rival_score`) and
 /// the alignments imply -3, where the bases disagree; the two 12-base reads
@@ -2217,7 +2217,7 @@ fn min_score_zero_is_not_outward_without_read_through() {
 }
 
 // r[verify mate_registration.ambiguity+4]
-// r[verify mate_registration.limits+3]
+// r[verify mate_registration.limits+4]
 /// The alignments are a witness: when the true offset is an implied one and
 /// the bases do not contradict it (it scores at least 0, or pairs nothing),
 /// no offset the alignments do not imply is registered. Another implied
@@ -2271,4 +2271,27 @@ fn a_unit_off_offset_does_not_overrule_mates_that_do_not_meet() {
     let params = RegistrationParams::default();
     assert_eq!(evidence(&built, 105, &params).unwrap().score(), 45);
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.limits+4]
+/// Limit 3 happens: a one-base insertion error in the reverse mate, 25 bases
+/// before the end of a 100-base overlap in random sequence. The offset of the
+/// 75 bases before it is registered: the inserted base and the 24 after it
+/// are paired with the wrong template bases, which leaves 21 disagreements
+/// in `mismatches()` and a score of 16.
+#[test]
+fn an_insertion_error_near_the_overlap_end_is_registered_with_its_mismatches() {
+    let t = ascii(&xorshift_bases(11, 200));
+    let t = t.as_bytes();
+    let inserted = if t[125] == b'G' { b'C' } else { b'G' };
+    let reverse = [&t[50..125], &[inserted], &t[125..199]].concat();
+    let q = [30u8; 150];
+    let built = explicit_pair(&t[..150], &reverse, 50, [&q, &q]);
+    let result = built.register(&RegistrationParams::default());
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    // Reverse index `k` reads template base `50 + k` before the insertion
+    // (k < 75) and `49 + k` after it.
+    let misplaced = reg.pairs().filter(|&(f, r)| r.get() >= 75 && f.get() != r.get() + 49).count();
+    assert_eq!((reg.offset(), reg.compared(), reg.mismatches(), reg.score()), (50, 100, 21, 16));
+    assert_eq!(misplaced, 25);
 }
