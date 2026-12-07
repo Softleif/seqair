@@ -260,7 +260,7 @@ impl Registration {
 
 impl<U> RecordStore<U> {
     // r[impl mate_registration.symmetric]
-    // r[impl mate_registration.limits+5]
+    // r[impl mate_registration.limits+6]
     /// Register mates `a` and `b` against each other; the order of the two
     /// does not matter. See [`MateRegistration`] for the outcomes,
     /// [`RegistrationParams`] for the evidence asked for, and

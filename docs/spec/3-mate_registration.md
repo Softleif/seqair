@@ -148,7 +148,7 @@ is the `n` comparisons of template position `i` with `i + p` for `i` in `[a, a
 inside the template. A window thus holds every comparison within the overlap,
 and at least one full period. A period with no such window is not checked:
 that is every period once the template reaches less than about `2p` around
-the overlap, and the reason r[`mate_registration.limits+5`] names short
+the overlap, and the reason r[`mate_registration.limits+6`] names short
 repeats. A comparison of two non-empty sets scores `+1` if they share a base
 and `-3` if not, and is *known*; one with an empty set scores 0; a known
 comparison scoring `-3` is a *disagreement*. If any window scores at least
@@ -204,7 +204,7 @@ length.
 
 ## Limits
 
-r[mate_registration.limits+5]
+r[mate_registration.limits+6]
 Three classes of pair are beyond what registration decides, and the
 documentation MUST state them. (1) An offset farther than `max_shift` from
 every implied offset, or one at which the mates share no base, is never
@@ -218,13 +218,19 @@ r[`mate_registration.periodic+5`] sees a repeat only through a window, and a
 period has a window only when the template reaches about two periods around
 the overlap: a repeat of two or three copies is invisible to it at any unit,
 and there the alignment witness of r[`mate_registration.ambiguity+5`] is the
-only guard. A true offset the best one refutes is no rival and no witness, at
-any score. Over reads without errors the true offset disagrees nowhere, so the
-best one never leads it; a lead gains at most 4 per position at which the
-true offset disagrees, so refuting it takes sequencing errors at `bar / 4` or
-more positions (3 at the defaults). In a tandem repeat a pair of identical errors, one in
-each mate, that line up under an offset a whole number of units off gives two
-such positions, so two such pairs can have that offset registered. (3) An
+only guard. A disagreement inside the overlap refutes the offset one period
+away, not its further multiples, and periods beyond `max_shift` are not
+checked: with copies that diverge from each other and a unit longer than
+`max_shift / 2`, a molecule two copies longer or shorter than the alignments
+say leaves its true offset unweighed (class 1) and no window to keep the pair
+`Ambiguous`, and the implied offset is registered. A true offset the best one
+refutes is no rival and no witness, at any score. The lead of any offset over
+the true one is at most 4 times the number of positions at which the true
+offset disagrees, and over reads without errors it disagrees nowhere; so
+refuting it takes sequencing errors at `bar / 4` or more positions (3 at the
+defaults). In a tandem repeat a pair of identical errors, one in each mate,
+that line up under an offset a whole number of units off gives two such
+positions, so two such pairs can have that offset registered. (3) An
 insertion or deletion error of the sequencer in one mate inside the overlap
 leaves no single true offset. When the part of the overlap past the error is
 short, the offset of the rest is registered and the positions past the error
@@ -264,7 +270,7 @@ offset, against about 130 offsets considered at the default `max_shift`;
 `rival_score` 8 counts odds of `4^8` (about 65,000) to one for any other offset
 as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
-r[`mate_registration.limits+5`] holds for every value.
+r[`mate_registration.limits+6`] holds for every value.
 
 r[mate_registration.ambiguity_rate]
 At the default parameters, two 150-base mates of pseudo-random sequence,
