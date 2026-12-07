@@ -153,16 +153,21 @@ repeats. A comparison of two non-empty sets scores `+1` if they share a base
 and `-3` if not, and is *known*; one with an empty set scores 0; a known
 comparison scoring `-3` is a *disagreement*. If any window scores at least
 `min(rival_score, its known comparisons)` — `rival_score` worth of support, or
-a full copy without a disagreement — and holds fewer disagreements than a lead
-needs to refute (4 times their number is below the bar of
-r[`mate_registration.ambiguity+5`]), the result MUST be `Ambiguous`: the
+a full copy without a disagreement — the result MUST be `Ambiguous`: the
 template holds a tandem copy at the overlap, one more or one fewer copy
 explains the reads as well, and the molecule's tract length is not known. A
-disagreement is a position at which no base the template holds matches any it
-holds a period on, so one copy more or fewer pairs differing bases there: the
-evidence a lead counts, held to the same bar. Without that bar a long window
-in an imperfect repeat passes on its many agreements whatever it disagrees in,
-and a flank the mates pin down refutes nothing.
+period MUST NOT count, though, when the overlap refutes it: when 4 times the
+number of its disagreements between two positions at each of which both mates
+compare a base reaches the bar of r[`mate_registration.ambiguity+5`]. Both
+mates compare a position only inside the overlap, and every window holds those
+comparisons. Were the truth one period away, each of them would share a base
+unless a base error intervened, since the template puts at one of the two
+positions the base the other copy count pairs with the other; so these
+disagreements, like the positions of a lead, refute one copy more or fewer
+only through base errors. A disagreement that reaches outside the overlap
+compares a read with itself, or with the other mate across the overlap's
+edge; the reads need not repeat there for one copy more or fewer to explain
+them, and it does not count.
 
 r[mate_registration.outward+2]
 A pair whose best offset passes r[`mate_registration.ambiguity+5`] and
