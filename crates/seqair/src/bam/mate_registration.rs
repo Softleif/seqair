@@ -250,7 +250,7 @@ impl Registration {
 
 impl<U> RecordStore<U> {
     // r[impl mate_registration.symmetric]
-    // r[impl mate_registration.limits+2]
+    // r[impl mate_registration.limits+3]
     /// Register mates `a` and `b` against each other; the order of the two
     /// does not matter. See [`MateRegistration`] for the outcomes,
     /// [`RegistrationParams`] for the evidence asked for, and
@@ -554,7 +554,7 @@ impl<'s> Pair<'s> {
         if scan.best_score.score < min_score {
             return self.no_fit(&implied, min_score);
         }
-        // r[impl mate_registration.ambiguity+3]
+        // r[impl mate_registration.ambiguity+4]
         if scan.runner_up >= rival.min(scan.best_score.score) {
             return MateRegistration::Ambiguous;
         }

@@ -1181,9 +1181,9 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 // ---------------------------------------------------------------------------
 // Properties.
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// Soundness: a registration at a wrong offset only happens in one of the
 /// two stated limits — the true offset was never weighed (farther than
 /// `max_shift` from every implied offset, or no overlap), or it scores below
@@ -1207,7 +1207,7 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     }
 }
 
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// A registered offset has no rival: every other considered offset scores
 /// below `rival_score` and below the registered score.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
@@ -1306,7 +1306,7 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
 // r[verify mate_registration.candidates+2]
 // r[verify mate_registration.scoring+2]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 // r[verify mate_registration.periodic+3]
 // r[verify mate_registration.outward+2]
 // r[verify mate_registration.registered]
@@ -1557,7 +1557,7 @@ fn draw_copy_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 }
 
 // r[verify mate_registration.periodic+3]
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// A tandem copy around the overlap: once the true offset is weighed and
 /// reaches `rival_score`, the pair is never registered (another copy count
 /// explains the reads as well), and it is ambiguous once the true offset also
@@ -1618,7 +1618,7 @@ fn tract_variant(
     case
 }
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// Limit 1 is where it is stated: BWA-aligned tract-length variants (one
 /// unit) of clean reads whose true offset reaches `rival_score`, with units
 /// on both sides of `max_shift`. A wrong registration only happens once the
@@ -1645,7 +1645,7 @@ fn a_tract_variant_is_misregistered_only_beyond_max_shift(tc: TestCase) {
     assert!(reg.offset() == truth || !reaches || unit_len > max_shift, "{reg:?}");
 }
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// Limit 2 is where it is stated: BWA-aligned tract-length variants whose
 /// shift is within `max_shift`, the true offset weakened by a short overlap,
 /// sequencing errors and errors that coincide under the implied offset. A
@@ -1963,7 +1963,7 @@ fn a_deletion_aligned_through_is_registered_at_the_true_offset() {
 }
 
 // r[verify mate_registration.candidates+2]
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// A 12-base true overlap reaches `min_score` however far from it the
 /// implied offset is within `max_shift`: here it pairs 17 bases, or 7.
 #[test]
@@ -2032,7 +2032,7 @@ fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2])
 }
 
 // r[verify mate_registration.periodic+3]
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
 /// anchored on its own flank, so the implied offset (130) is a unit off the
@@ -2065,7 +2065,7 @@ fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
     assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// A 12-base overlap of two 150 bp mates in pseudo-random sequence, plain
 /// alignments, no errors: its 12 agreements reach `min_score`, and the shifted
 /// offsets that pair only a few positions of it are no rivals.
@@ -2079,7 +2079,7 @@ fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
 }
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// Limit 1 happens: a 70-base unit, three copies in the molecule and two in
 /// the reference. The true offset is a unit beyond `max_shift` of the one the
 /// alignments imply, which pairs agreeing copies and is registered.
@@ -2092,7 +2092,7 @@ fn a_tract_variant_of_a_unit_beyond_max_shift_registers_the_implied_offset() {
     assert_eq!(reg.offset(), case.true_offset() - 70);
 }
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// Limit 2 happens: a 66-base tract of a 30-base unit, the mates' true
 /// overlap 6 bases in it, the reference one copy short. The truth scores 6,
 /// below `rival_score`; the implied offset pairs a whole unit more, all
@@ -2131,7 +2131,7 @@ fn long_reads_register() {
     assert_eq!(pinned(&repeat).1, MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+2]
+// r[verify mate_registration.limits+3]
 /// Limit 2 does not always register the implied offset. Inside a tract of a
 /// 7-base unit, the true offset is 7 (5 shared bases, below `rival_score`)
 /// and the alignments imply -7; the two 12-base reads are identical, so
@@ -2171,7 +2171,7 @@ fn short_overlaps_in_random_sequence_are_rarely_ambiguous() {
     assert!(ambiguous <= 20, "{ambiguous} of 20000 ambiguous");
 }
 
-// r[verify mate_registration.ambiguity+3]
+// r[verify mate_registration.ambiguity+4]
 /// Two 30-base mates of random sequence whose best offsets, 23 and 27, both
 /// score 3, and whose template shows no copy. With `min_score` 3 the tie is
 /// below `rival_score`, and it is still ambiguous.
@@ -2197,4 +2197,54 @@ fn min_score_zero_is_not_outward_without_read_through() {
     let result = built.register(&params);
     let MateRegistration::Registered(reg) = result else { panic!("{result:?}") };
     assert_eq!(reg.offset(), 100);
+}
+
+// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.limits+3]
+/// The alignments are a witness: when the true offset is an implied one and
+/// the bases do not contradict it (it scores at least 0, or pairs nothing),
+/// the pair is registered there or not at all.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn an_implied_truth_the_bases_do_not_contradict_is_never_overruled(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let uncontradicted = evidence(&built, truth, &params).map_or(0, Evidence::score) >= 0;
+    if !(implied_offsets(&built).contains(&truth) && uncontradicted) {
+        return;
+    }
+    if let MateRegistration::Registered(reg) = built.register(&params) {
+        assert_eq!(reg.offset(), truth);
+    }
+}
+
+/// A 294-base molecule with two copies of a 32-base unit, read 150 bases from
+/// each end and aligned plainly at the truth (offset 144, a 6-base overlap).
+/// Offset 112 pairs 38 agreeing bases, a unit more than the truth, but the
+/// truth is implied and its 6 bases agree.
+// r[verify mate_registration.ambiguity+4]
+#[test]
+fn a_unit_off_offset_does_not_overrule_an_uncontradicted_implied_one() {
+    let t = b"AGCATGGCCCAGCGTACCACTGCGAATGAACGCGCGGGAGTGCACAAATTCGGCGATAAGCATGGCCCAGCGTACCACTGCGAATGAACGCGCGGGAGTGCACAAATTCGGTGAGGGTGGAAGTTCCTATCTAGCCAATGAAGTGAGGGTGGAAGTTCCTATCTAGCCAATGAAGTGAGGGTGGAAGTTCCTTCCTTGCAAAGTGGAAGCGAGCTACCATGACAGAGACGCGGTCCTGTTATAGACGTAGGAATCCACAGTTCTCCTAGTAAACTGATACGTTGTAACATCAAA";
+    let q = [30u8; 150];
+    let built = explicit_pair(&t[..150], &t[144..], 144, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(evidence(&built, 112, &params).unwrap().score(), 38);
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
+}
+
+/// Mates 9 bases apart in a repeat of a 54-base unit, aligned plainly at the
+/// truth (offset 159, no shared base). Offset 105 pairs 45 agreeing bases,
+/// but the implied offset pairs nothing and so is not contradicted.
+// r[verify mate_registration.ambiguity+4]
+#[test]
+fn a_unit_off_offset_does_not_overrule_mates_that_do_not_meet() {
+    let t = b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATTAACTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGGTTGGAATCTTTGCTTAATTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGGTTGGAATCTTTGCTTAATTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGTCCAAATAAAATTACATCGCGATACCTACGACCACAGTCGTTGGCTCCATTAAAGGGACAATTGAAGTAATGATAGATCATCAATCCTTTTCGAGATTTTC";
+    let q = [30u8; 150];
+    let built = explicit_pair(&t[..150], &t[159..], 159, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(evidence(&built, 105, &params).unwrap().score(), 45);
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
