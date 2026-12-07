@@ -191,6 +191,15 @@ as support. Both are provisional until measured on real libraries, and the
 documentation MUST say so. Every value is accepted, and
 r[`mate_registration.limits+2`] holds for every value.
 
+r[mate_registration.ambiguity_rate]
+At the default parameters, two 150-base mates of pseudo-random sequence,
+aligned plainly and overlapping by 12 to 16 error-free bases, SHOULD be
+`Ambiguous` for at most one pair in 1,000, and each such pair that is not MUST
+be registered at the true offset. A short overlap leaves room for chance: an
+offset a few bases off pairs a few of its positions, and those agreeing by
+chance can reach `rival_score`. Measured on 20,000 such pairs (4,000 per
+overlap length), 5 are ambiguous.
+
 r[mate_registration.cost+2]
 For two 150 bp mates, registration SHOULD take under a microsecond. Scoring an
 offset MUST stop as soon as it can no longer reach `min(rival_score,
