@@ -37,6 +37,9 @@ pub struct RegistrationParams {
     /// The score the best offset needs to be registered. Default 12: odds of
     /// `4^12` (about 17 million) to one that the mates share the template
     /// there, against about 130 offsets tried.
+    ///
+    /// It is also how many aligned read-through bases (at least one) make
+    /// the pair [`UnpairedReason::Outward`].
     pub min_score: u32,
     /// Another offset scoring this much (or as much as the best one), or a
     /// tandem copy at the overlap worth this much, makes the result ambiguous.
@@ -112,8 +115,10 @@ pub enum UnpairedReason {
     NoAlignedBlock,
     /// The mates face outward, which a fragment read inward from both ends
     /// cannot produce: the reverse mate lies wholly before the forward mate,
-    /// or the offset the bases support makes `min_score` aligned bases of a
-    /// mate read-through.
+    /// or the offset the bases support makes `min_score` (at least one)
+    /// aligned bases of a mate read-through. This presumes read-through is
+    /// soft-clipped or trimmed: an end-to-end aligner that aligns adapter
+    /// bases lands short fragments here.
     Outward,
 }
 
@@ -557,11 +562,11 @@ impl<'s> Pair<'s> {
         if self.template(scan.best).holds_copy(&overlap, params.max_shift, rival) {
             return MateRegistration::Ambiguous;
         }
-        // r[impl mate_registration.outward]
+        // r[impl mate_registration.outward+2]
         let forward_through =
             self.forward.aligned_in(scan.best.saturating_add(self.reverse_len())..i64::MAX);
         let reverse_through = self.reverse.aligned_in(0..scan.best.saturating_neg());
-        if forward_through.max(reverse_through) >= min_score {
+        if forward_through.max(reverse_through) >= min_score.max(1) {
             return MateRegistration::Unpaired(UnpairedReason::Outward);
         }
         // r[impl mate_registration.registered]

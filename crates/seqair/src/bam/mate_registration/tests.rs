@@ -1286,7 +1286,7 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
             }
         }
     }
-    if aligned_read_through(built, best) >= i64::from(params.min_score) {
+    if aligned_read_through(built, best) >= i64::from(params.min_score.max(1)) {
         return MateRegistration::Unpaired(UnpairedReason::Outward);
     }
     MateRegistration::Registered(Registration {
@@ -1434,7 +1434,7 @@ fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCas
         && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
     if !reachable {
         assert_eq!(result, expected_no_fit(&built, &params));
-    } else if aligned_read_through(&built, truth) >= i64::from(params.min_score) {
+    } else if aligned_read_through(&built, truth) >= i64::from(params.min_score.max(1)) {
         assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
     } else {
         let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
