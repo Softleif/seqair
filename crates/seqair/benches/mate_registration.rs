@@ -63,6 +63,7 @@ fn pair(overlap: u32) -> (RecordStore, RecordIdx, RecordIdx) {
     (store, forward, reverse)
 }
 
+// r[verify mate_registration.cost]
 fn register_mates(c: &mut Criterion) {
     let mut group = c.benchmark_group("register_mates");
     let params = RegistrationParams::default();
