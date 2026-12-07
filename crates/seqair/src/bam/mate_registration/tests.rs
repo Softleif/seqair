@@ -2780,3 +2780,47 @@ fn flanks_beyond_the_overlap_do_not_refute_a_copy() {
     assert_eq!(evidence(&built, 82, &params).unwrap().score(), 68);
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
+
+// r[verify mate_registration.periodic+5]
+// r[verify mate_registration.limits+6]
+/// Limit 1 happens with diverged copies: a 64-base unit whose copies differ at
+/// one base in ten, error-free reads, the truth (146) a 4-base overlap and the
+/// alignments two units short (18). The truth is two units, beyond
+/// `max_shift`, from the implied offset and never weighed; the overlap holds
+/// disagreements between the diverged copies, which refute period 64, and
+/// period 128 is not checked. The implied offset is registered.
+#[test]
+fn diverged_copies_two_units_off_register_the_implied_offset() {
+    let forward = b"GTGGTGGACAAATATCGGAACTCAGTCTGATTCTGGTGTTCCCGTCCAGCCTTATTGTACAAACCCGCAAACGACGACGCATTATCTAGTCTCATTCTGGTGTACCCATCCAGCCTTATTGGACAAACCCGCAAAAGACCACGGATCTCT";
+    let reverse = b"CTCTCATTCCCATTTTGGTGGATCAATCCAGCCTTATGGGACAAACCGGCAAAAGACCACGCATCACCCAGTCTCATTCGAGTGTTCCCATCGAGCCTTATAGGACAAACACGCAAAAGACCAAGGATCACGCCCATCTCTATATGCGTG";
+    let q = [30u8; 150];
+    let built = explicit_pair(forward, reverse, 18, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [18]);
+    assert_eq!(evidence(&built, 146, &params).unwrap().score(), 4);
+    assert!(!considered(&built, 146, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 18);
+}
+
+// r[verify mate_registration.limits+6]
+/// Limit 2 happens through coincident errors: an `AGCAAC` tract, the
+/// alignments two units short (60) of the truth (72), and three pairs of
+/// identical errors, one in each mate, that line up under offset 60. The truth
+/// scores 66, but offset 60 leads it by 12, the bar, on the positions the
+/// errors make it disagree, so offset 60 refutes it and is registered.
+#[test]
+fn three_coincident_error_pairs_register_the_offset_they_line_up_under() {
+    let forward = b"CGGCCATTCCACATTAACGGCGGAGAAATTCTAACAACAAGCCACCTAGATCCCGATTCTAGCAACAGAAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAACAACGGCAAC";
+    let reverse = b"AGCAACAGAAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAGCAACAACAACGGCAACTTATTTAGCACCCGAATCGGCGCCAAGGGTAGGACGAGGCCACACCGGCTTTGCCCTCGA";
+    let q = [30u8; 150];
+    let built = explicit_pair(forward, reverse, 60, [&q, &q]);
+    let params = RegistrationParams::default();
+    assert_eq!(evidence(&built, 72, &params).unwrap().score(), 66);
+    assert_eq!(lead(&built, 60, 72, &params), bar(&params));
+    assert!(refutes(&built, 60, 72, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 60);
+}
