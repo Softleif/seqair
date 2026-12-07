@@ -668,6 +668,47 @@ fn evidence(built: &Built, d: i64, params: &RegistrationParams) -> Option<Eviden
     out
 }
 
+/// The lead that refutes an offset: `max(min_score, 4)`.
+fn bar(params: &RegistrationParams) -> i64 {
+    i64::from(params.min_score).max(4)
+}
+
+/// The lead of offset `b` over offset `d`: their difference of scores over
+/// the forward positions both pair at which either disagrees.
+fn lead(built: &Built, b: i64, d: i64, params: &RegistrationParams) -> i64 {
+    let [f, r] = &built.seqs;
+    let [fq, rq] = &built.quals;
+    let good = |q: u8| q == NO_QUAL || q >= params.min_base_quality.as_byte();
+    // Forward `j`'s score at offset `d` (`+1`, `-3`, or 0 when not compared),
+    // `None` when `d` does not pair it.
+    let at = |j: usize, d: i64| -> Option<i64> {
+        let k = usize::try_from(j as i64 - d).ok().filter(|&k| k < r.len())?;
+        let compared = ACGT.contains(&f[j]) && ACGT.contains(&r[k]) && good(fq[j]) && good(rq[k]);
+        Some(match (compared, f[j] == r[k]) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => -3,
+        })
+    };
+    (0..f.len())
+        .filter_map(|j| Some((at(j, b)?, at(j, d)?)))
+        .filter(|&(sb, sd)| sb < 0 || sd < 0)
+        .map(|(sb, sd)| sb - sd)
+        .sum()
+}
+
+fn refutes(built: &Built, b: i64, d: i64, params: &RegistrationParams) -> bool {
+    lead(built, b, d, params) >= bar(params)
+}
+
+/// At most how many base errors a case's reads carry: its substitutions, and
+/// two per pair of coincident errors.
+fn base_errors(case: &Case) -> i64 {
+    let substitutions =
+        case.edits.iter().filter(|e| matches!(e.kind, EditKind::Substitute(_))).count();
+    (substitutions + 2 * case.coincident.len()) as i64
+}
+
 fn is_aligned(op: CigarOpType) -> bool {
     matches!(op, CigarOpType::Match | CigarOpType::SeqMatch | CigarOpType::SeqMismatch)
 }
@@ -1181,14 +1222,15 @@ fn draw_unique_case(tc: &TestCase, params: &RegistrationParams) -> Case {
 // ---------------------------------------------------------------------------
 // Properties.
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 /// Soundness: a registration at a wrong offset only happens in one of the
-/// two stated limits — the true offset was never weighed (farther than
-/// `max_shift` from every implied offset, or no overlap), or it scores below
+/// stated limits — the true offset was never weighed (farther than
+/// `max_shift` from every implied offset, or no overlap); it scores below
 /// `rival_score` and is not implied, or is contradicted, or another implied
-/// offset is registered.
+/// offset is registered; or the registered offset refutes it, which takes
+/// base errors at `bar / 4` positions.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
     let params = draw_params(&tc);
@@ -1204,19 +1246,42 @@ fn a_wrong_registration_lies_in_a_stated_limit(tc: TestCase) {
         let unwitnessed = !implied.contains(&truth)
             || score.is_some_and(|s| s < 0)
             || implied.contains(&reg.offset());
+        let lead = lead(&built, reg.offset(), truth, &params);
         assert!(
-            !weighed || (score.is_some_and(|s| s < i64::from(params.rival_score)) && unwitnessed),
-            "registered {} instead of {truth} (weighed, score {score:?}, implied {implied:?})",
+            !weighed
+                || (score.is_some_and(|s| s < i64::from(params.rival_score)) && unwitnessed)
+                || lead >= bar(&params),
+            "registered {} instead of {truth} (weighed, score {score:?}, lead {lead}, implied \
+             {implied:?})",
             reg.offset()
         );
     }
 }
 
-// r[verify mate_registration.ambiguity+4]
-/// A registered offset has no rival: every other considered offset scores
-/// below `rival_score` and below the registered score.
+// r[verify mate_registration.limits+5]
+/// Over reads without an insertion or deletion error, no offset refutes the
+/// true one but through base errors at `bar / 4` or more positions: each
+/// position the lead counts for it is one at which the truth disagrees.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
-fn a_registered_offset_has_no_rival(tc: TestCase) {
+fn refuting_the_truth_takes_base_errors(tc: TestCase) {
+    let params = draw_params(&tc);
+    let case = draw_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let (f, r) = (built.seqs[0].len() as i64, built.seqs[1].len() as i64);
+    for d in (1 - r..f).filter(|&d| d != truth) {
+        let lead = lead(&built, d, truth, &params);
+        assert!(lead <= 4 * base_errors(&case), "offset {d} leads the truth by {lead}");
+    }
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// A registered offset has no rival it does not refute: every other
+/// considered offset scores below the registered score, and below
+/// `rival_score` unless the registered offset refutes it.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_registered_offset_has_no_unrefuted_rival(tc: TestCase) {
     let params = draw_params(&tc);
     let case = draw_case(&tc, &params);
     let built = build(&case, draw_layout(&tc), &[]);
@@ -1226,7 +1291,12 @@ fn a_registered_offset_has_no_rival(tc: TestCase) {
     let threshold = i64::from(params.rival_score).min(reg.score());
     for d in (1 - r..f).filter(|&d| d != reg.offset() && considered(&built, d, &params)) {
         let score = evidence(&built, d, &params).unwrap().score();
-        assert!(score < threshold, "offset {d} scores {score}, registered {}", reg.offset());
+        let lead = lead(&built, reg.offset(), d, &params);
+        assert!(
+            score < reg.score() && (score < threshold || lead >= bar(&params)),
+            "offset {d} scores {score} with a lead of {lead}, registered {}",
+            reg.offset()
+        );
     }
 }
 
@@ -1245,12 +1315,16 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
         return expected_no_fit(built, params);
     };
     let best = considered.iter().find(|&&(_, s)| s == best_score).unwrap().0;
-    let rival = i64::from(params.rival_score).min(best_score);
-    if considered.iter().any(|&(d, s)| d != best && s >= rival) {
+    if considered.iter().any(|&(d, s)| d != best && s == best_score) {
         return MateRegistration::Ambiguous;
     }
-    let uncontradicted = |d: i64| evidence(built, d, params).map_or(0, Evidence::score) >= 0;
-    if !implied.contains(&best) && implied.iter().any(|&d| uncontradicted(d)) {
+    let rival = i64::from(params.rival_score).min(best_score);
+    let refuted = |d: i64| lead(built, best, d, params) >= bar(params);
+    if considered.iter().any(|&(d, s)| d != best && s >= rival && !refuted(d)) {
+        return MateRegistration::Ambiguous;
+    }
+    let contradicted = |d: i64| evidence(built, d, params).is_some_and(|e| e.score() < 0);
+    if !implied.contains(&best) && implied.iter().any(|&d| !contradicted(d) && !refuted(d)) {
         return MateRegistration::Ambiguous;
     }
     // The template's base sets, forward coordinates `start..end`.
@@ -1274,23 +1348,25 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
     let (s, e) = (best.max(0), f.min(best + r));
     let len = e - s;
     for p in 1..=max_shift.min(end - start) {
-        // Prefix sums of (score, known) over comparisons `i` against `i + p`.
-        let mut prefix = vec![(0i64, 0i64)];
+        // Prefix sums of (score, known, disagreements) over comparisons `i`
+        // against `i + p`.
+        let mut prefix = vec![(0i64, 0i64, 0i64)];
         for i in start..end - p {
             let (a, b) = (set(i), set(i + p));
-            let (score, known) = match (a, b) {
-                (0, _) | (_, 0) => (0, 0),
-                _ if a & b != 0 => (1, 1),
-                _ => (-3, 1),
+            let (score, known, disagreement) = match (a, b) {
+                (0, _) | (_, 0) => (0, 0, 0),
+                _ if a & b != 0 => (1, 1, 0),
+                _ => (-3, 1, 1),
             };
-            let &(ps, pk) = prefix.last().unwrap();
-            prefix.push((ps + score, pk + known));
+            let &(ps, pk, pd) = prefix.last().unwrap();
+            prefix.push((ps + score, pk + known, pd + disagreement));
         }
         let n = (len - p).max(p);
         for a in (e - p - n).max(start)..=s.min(end - p - n) {
             let (hi, lo) = (prefix[(a + n - start) as usize], prefix[(a - start) as usize]);
-            let (score, known) = (hi.0 - lo.0, hi.1 - lo.1);
-            if score >= i64::from(params.rival_score).min(known) {
+            let (score, known, disagreements) = (hi.0 - lo.0, hi.1 - lo.1, hi.2 - lo.2);
+            if score >= i64::from(params.rival_score).min(known) && 4 * disagreements < bar(params)
+            {
                 return MateRegistration::Ambiguous;
             }
         }
@@ -1315,8 +1391,8 @@ fn spec_model(built: &Built, params: &RegistrationParams) -> MateRegistration {
 // r[verify mate_registration.candidates+2]
 // r[verify mate_registration.scoring+2]
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+4]
-// r[verify mate_registration.periodic+4]
+// r[verify mate_registration.ambiguity+5]
+// r[verify mate_registration.periodic+5]
 // r[verify mate_registration.outward+2]
 // r[verify mate_registration.registered]
 // r[verify mate_registration.no_fit+2]
@@ -1422,7 +1498,7 @@ fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
 }
 
 // r[verify mate_registration.best+2]
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 // r[verify mate_registration.registered]
 // r[verify mate_registration.outward+2]
 // r[verify mate_registration.candidates+2]
@@ -1430,7 +1506,7 @@ fn the_counts_are_those_of_the_registered_offset(tc: TestCase) {
 /// universe with clean reads, the pair is registered at the true offset
 /// exactly when that offset is weighed and reaches `min_score`, unless the
 /// alignments imply other offsets only and the bases leave one of them
-/// uncontradicted (ambiguous), or it makes `min_score` aligned bases
+/// standing, neither contradicted nor refuted (ambiguous), or it makes `min_score` aligned bases
 /// read-through (outward). Otherwise nothing reaches `min_score` and the
 /// geometry decides. However the alignments are spelled: hidden indels,
 /// clips, `=`/`X`, `N`, `P`, trims.
@@ -1445,10 +1521,13 @@ fn on_unique_sequence_the_truth_is_registered_exactly_when_it_can_be(tc: TestCas
     let reachable = considered(&built, truth, &params)
         && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score);
     let implied = implied_offsets(&built);
-    let uncontradicted = |d: i64| evidence(&built, d, &params).map_or(0, Evidence::score) >= 0;
+    let standing = |d: i64| {
+        evidence(&built, d, &params).map_or(0, Evidence::score) >= 0
+            && !refutes(&built, truth, d, &params)
+    };
     if !reachable {
         assert_eq!(result, expected_no_fit(&built, &params));
-    } else if !implied.contains(&truth) && implied.iter().any(|&d| uncontradicted(d)) {
+    } else if !implied.contains(&truth) && implied.iter().any(|&d| standing(d)) {
         assert_eq!(result, MateRegistration::Ambiguous);
     } else if aligned_read_through(&built, truth) >= i64::from(params.min_score.max(1)) {
         assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
@@ -1572,12 +1651,13 @@ fn draw_copy_case(tc: &TestCase, params: &RegistrationParams) -> Case {
     case
 }
 
-// r[verify mate_registration.periodic+4]
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.periodic+5]
+// r[verify mate_registration.ambiguity+5]
 /// A tandem copy around the overlap: once the true offset is weighed and
 /// reaches `rival_score`, the pair is never registered (another copy count
 /// explains the reads as well), and it is ambiguous once the true offset also
-/// reaches `min_score`.
+/// reaches `min_score` — unless the reads carry enough substitutions for a
+/// lead to reach the bar, which inside a tract only errors can give.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn a_tandem_copy_around_the_overlap_is_never_registered(tc: TestCase) {
     let params = draw_params(&tc);
@@ -1586,7 +1666,7 @@ fn a_tandem_copy_around_the_overlap_is_never_registered(tc: TestCase) {
     let built = build(&case, draw_layout(&tc), &[]);
     note_built(&tc, &built);
     let truth = case.true_offset();
-    if !considered(&built, truth, &params) {
+    if !considered(&built, truth, &params) || 4 * base_errors(&case) >= bar(&params) {
         return;
     }
     let score = evidence(&built, truth, &params).unwrap().score();
@@ -1634,7 +1714,7 @@ fn tract_variant(
     case
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 1 is where it is stated: BWA-aligned tract-length variants (one
 /// unit) of clean reads whose true offset reaches `rival_score`, with units
 /// on both sides of `max_shift`. A wrong registration only happens once the
@@ -1661,12 +1741,12 @@ fn a_tract_variant_is_misregistered_only_beyond_max_shift(tc: TestCase) {
     assert!(reg.offset() == truth || !reaches || unit_len > max_shift, "{reg:?}");
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 2 is where it is stated: BWA-aligned tract-length variants whose
 /// shift is within `max_shift`, the true offset weakened by a short overlap,
 /// sequencing errors and errors that coincide under the implied offset. A
 /// wrong registration only happens while the truth scores below
-/// `rival_score`.
+/// `rival_score`, or once those errors let the registered offset refute it.
 #[hegel::test(test_cases = crate::pinned::cases(CASES))]
 fn a_tract_variant_is_misregistered_only_below_rival_score(tc: TestCase) {
     let params = draw_params(&tc);
@@ -1704,9 +1784,126 @@ fn a_tract_variant_is_misregistered_only_below_rival_score(tc: TestCase) {
     tc.note(&format!("truth scores {score:?}"));
     let MateRegistration::Registered(reg) = built.register(&params) else { return };
     assert!(
-        reg.offset() == truth || score.is_none_or(|s| s < i64::from(params.rival_score)),
+        reg.offset() == truth
+            || score.is_none_or(|s| s < i64::from(params.rival_score))
+            || refutes(&built, reg.offset(), truth, &params),
         "{reg:?}"
     );
+}
+
+/// Clean reads (A/C/G/T at passing qualities, no errors) of pseudo-random
+/// sequence holding a tandem repeat that meets the overlap: a unit of at
+/// most `max_shift` bases (at least 1), two to eight copies, maybe diverged
+/// copies, mostly a tract-length difference of one or two units, any aligner
+/// but mostly one that hides it. The template is at least as long as each
+/// mate, so nothing reads through, and the mates share a base.
+fn draw_repeat_case(tc: &TestCase, params: &RegistrationParams) -> Case {
+    let forward_len = tc.draw(gs::integers::<u32>().min_value(2).max_value(150));
+    let reverse_len = tc.draw(gs::integers::<u32>().min_value(2).max_value(150));
+    let template_len = tc.draw(
+        gs::integers::<u32>()
+            .min_value(forward_len.max(reverse_len))
+            .max_value(forward_len + reverse_len - 1),
+    );
+    let total = reverse_len + template_len + forward_len;
+    let mut universe = xorshift_bases(tc.draw(gs::integers::<u64>()), total as usize);
+    let unit_len =
+        tc.draw(gs::integers::<u32>().min_value(1).max_value(params.max_shift.clamp(1, 40)));
+    // The overlap is universe `template_len..reverse_len + forward_len`.
+    let start = tc.draw(
+        gs::integers::<u32>().min_value(reverse_len).max_value(reverse_len + forward_len - 1),
+    );
+    let room = reverse_len + template_len - start;
+    let copies = tc.draw(gs::integers::<u32>().min_value(2).max_value(8));
+    let tract = Tract {
+        start,
+        len: (copies * unit_len).min(room),
+        unit: xorshift_bases(tc.draw(gs::integers::<u64>()), unit_len as usize),
+        diverged: (0..tc.draw(gs::integers::<usize>().max_value(3)))
+            .map(|_| {
+                (
+                    tc.draw(gs::integers::<u32>().max_value(copies * unit_len)),
+                    tc.draw(gs::integers::<u8>().min_value(1).max_value(3)),
+                )
+            })
+            .collect(),
+    };
+    tract.lay(&mut universe);
+    let in_template = tract.start - reverse_len;
+    let indel = if tc.draw(gs::weighted_booleans(0.75)) && in_template + 1 < template_len {
+        let at = tc
+            .draw(gs::integers::<u32>().min_value(in_template.max(1)).max_value(template_len - 1));
+        let len = unit_len * tc.draw(gs::integers::<u32>().min_value(1).max_value(2));
+        Some(if at + len < template_len && tc.draw(gs::booleans()) {
+            Indel::Insertion { at, len }
+        } else {
+            Indel::Deletion { at, len }
+        })
+    } else {
+        draw_indel(tc, template_len, reverse_len, Some(&tract))
+    };
+    let aligners = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => [PLAIN, PLAIN],
+        1 => BWA,
+        _ => [draw_aligner(tc, forward_len), draw_aligner(tc, reverse_len)],
+    };
+    let case = Case {
+        indel,
+        aligners,
+        quals: draw_passing_quals(tc, params),
+        ..Case::clean(forward_len, reverse_len, template_len, universe)
+    };
+    note_case(tc, &case, params);
+    case
+}
+
+// r[verify mate_registration.ambiguity+5]
+// r[verify mate_registration.periodic+5]
+// r[verify mate_registration.registered]
+/// Completeness in repeats: over clean reads holding a tandem repeat, the
+/// pair is registered at the true offset once the bases pin it — the overlap
+/// at the truth differs from itself shifted by `q` at `bar / 4` or more
+/// positions, for every `q` up to `max_shift` and up to the farthest
+/// considered offset — unless the alignments imply offsets at which the mates
+/// share no base and not the truth. Every other considered offset is then
+/// refuted or scores below the truth, and every tandem-copy window holds
+/// those positions as disagreements; a flank or a diverged copy in the
+/// overlap is enough, however many copies surround it and however the aligner
+/// hid a tract-length difference.
+#[hegel::test(test_cases = crate::pinned::cases(CASES))]
+fn a_truth_the_bases_pin_in_a_repeat_is_registered(tc: TestCase) {
+    let params = draw_params(&tc);
+    let max_shift = params.max_shift.min(tc.draw(gs::integers::<u32>().max_value(64)));
+    let params = RegistrationParams { max_shift, ..params };
+    let case = draw_repeat_case(&tc, &params);
+    let built = build(&case, draw_layout(&tc), &[]);
+    note_built(&tc, &built);
+    let truth = case.true_offset();
+    let (f, r) = (built.seqs[0].len() as i64, built.seqs[1].len() as i64);
+    let (s, e) = (truth.max(0), f.min(truth + r));
+    let seq = &built.seqs[0];
+    let k = (bar(&params) + 3) / 4;
+    let pinned_against = |q: i64| {
+        (s..e - q).filter(|&i| seq[i as usize] != seq[(i + q) as usize]).count() as i64 >= k
+    };
+    let farthest = (1 - r..f)
+        .filter(|&d| considered(&built, d, &params))
+        .map(|d| (d - truth).abs())
+        .max()
+        .unwrap_or(0);
+    let implied = implied_offsets(&built);
+    let decided = considered(&built, truth, &params)
+        && evidence(&built, truth, &params).unwrap().score() >= i64::from(params.min_score)
+        && (1..=farthest.max(i64::from(params.max_shift))).all(pinned_against)
+        && (implied.contains(&truth)
+            || implied.iter().all(|&d| evidence(&built, d, &params).is_some()))
+        && aligned_read_through(&built, truth) < i64::from(params.min_score.max(1));
+    tc.note(&format!("decided {decided}, farthest {farthest}"));
+    if decided {
+        let result = built.register(&params);
+        let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+        assert_eq!(reg.offset(), truth);
+    }
 }
 
 // r[verify mate_registration.unpaired]
@@ -1861,7 +2058,7 @@ fn aligned_read_through_is_outward() {
     assert_eq!(result, MateRegistration::Unpaired(UnpairedReason::Outward));
 }
 
-// r[verify mate_registration.periodic+4]
+// r[verify mate_registration.periodic+5]
 /// Two gapless mates overlapping inside a CA repeat with unique flanks: the
 /// offset and the offset ± 2 fit equally.
 #[test]
@@ -1979,7 +2176,7 @@ fn a_deletion_aligned_through_is_registered_at_the_true_offset() {
 }
 
 // r[verify mate_registration.candidates+2]
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 /// A 12-base true overlap reaches `min_score` however far from it the
 /// implied offset is within `max_shift`: here it pairs 17 bases, or 7.
 #[test]
@@ -1994,7 +2191,7 @@ fn a_short_overlap_aligned_through_is_registered_at_the_true_offset() {
     }
 }
 
-// r[verify mate_registration.periodic+4]
+// r[verify mate_registration.periodic+5]
 /// A 5-base fragment read by a 20 bp and a 72 bp mate, both running on into a
 /// `TTAAG` repeat in the adapter sequence. The true overlap is too short to
 /// register; an offset 15 off fits the repeat, and the template it implies
@@ -2016,7 +2213,36 @@ fn an_offset_inside_an_adapter_repeat_is_not_registered() {
 fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2]) -> Built {
     let seqs = [IupacBase::from_ascii_slice(forward), IupacBase::from_ascii_slice(reverse)];
     let cigars = seqs.clone().map(|s| vec![CigarOp::new(CigarOpType::Match, s.len() as u32)]);
-    let starts = [1000, 1000 + implied];
+    linked_pair(seqs, cigars, [1000, 1000 + implied], qual.map(<[u8]>::to_vec))
+}
+
+/// A linked pair from SAM fields `[POS, CIGAR, SEQ, QUAL]` (1-based, Phred+33),
+/// forward mate first.
+fn sam_pair(forward: [&str; 4], reverse: [&str; 4]) -> Built {
+    let read = |[pos, cigar, seq, qual]: [&str; 4]| {
+        let mut ops = Vec::new();
+        let mut len = 0u32;
+        for c in cigar.bytes() {
+            if c.is_ascii_digit() {
+                len = 10 * len + u32::from(c - b'0');
+            } else {
+                ops.push(CigarOp::new(CigarOpType::from_sam_char(c).unwrap(), len));
+                len = 0;
+            }
+        }
+        let qual: Vec<u8> = qual.bytes().map(|q| q - 33).collect();
+        (pos.parse::<i64>().unwrap() - 1, ops, IupacBase::from_ascii_slice(seq.as_bytes()), qual)
+    };
+    let ((fpos, fcigar, fseq, fqual), (rpos, rcigar, rseq, rqual)) = (read(forward), read(reverse));
+    linked_pair([fseq, rseq], [fcigar, rcigar], [fpos, rpos], [fqual, rqual])
+}
+
+fn linked_pair(
+    seqs: [Vec<IupacBase>; 2],
+    cigars: [Vec<CigarOp>; 2],
+    starts: [i64; 2],
+    quals: [Vec<u8>; 2],
+) -> Built {
     let pos = starts.map(|s| Pos0::new(s as u32).unwrap());
     let mut store = RecordStore::new();
     let mut push = |i: usize, flags: u16| {
@@ -2032,7 +2258,7 @@ fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2])
                 b"frag",
                 &cigars[i],
                 &seqs[i],
-                qual[i],
+                &quals[i],
                 &[],
                 Some(tid(0)),
                 MateFields { tid: Some(tid(0)), pos: Some(pos[1 - i]), template_len: None },
@@ -2044,11 +2270,11 @@ fn explicit_pair(forward: &[u8], reverse: &[u8], implied: i64, qual: [&[u8]; 2])
     let forward = push(0, 0x1 | 0x40);
     let reverse = push(1, 0x1 | 0x10 | 0x80);
     assert_eq!(store.link_mates().pairs, 1);
-    Built { store, forward, reverse, seqs, quals: qual.map(<[u8]>::to_vec), cigars, starts }
+    Built { store, forward, reverse, seqs, quals, cigars, starts }
 }
 
-// r[verify mate_registration.periodic+4]
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.periodic+5]
+// r[verify mate_registration.limits+5]
 /// A molecule with seven copies of a 20-base unit between unique flanks,
 /// aligned the way BWA aligns a tract-length variant: each mate gapless and
 /// anchored on its own flank, so the implied offset (130) is a unit off the
@@ -2063,7 +2289,7 @@ fn a_tract_length_variant_of_a_twenty_base_unit_is_ambiguous() {
     assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.periodic+4]
+// r[verify mate_registration.periodic+5]
 /// A `CT` repeat of 50 copies; the reference holds 48, so the implied offset
 /// (66) is two units short of the true one (70). One sequencing error in each
 /// mate introduces the same base, and the two pair up under offset 66, which
@@ -2081,7 +2307,7 @@ fn a_tract_length_variant_with_coincident_errors_is_ambiguous() {
     assert_eq!(built.register(&RegistrationParams::default()), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 /// A 12-base overlap of two 150 bp mates in pseudo-random sequence, plain
 /// alignments, no errors: its 12 agreements reach `min_score`, and the shifted
 /// offsets that pair only a few positions of it are no rivals.
@@ -2095,7 +2321,7 @@ fn a_twelve_base_overlap_in_unique_sequence_is_registered() {
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches()), (138, 12, 0));
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 1 happens: a 70-base unit, three copies in the molecule and two in
 /// the reference. The true offset is a unit beyond `max_shift` of the one the
 /// alignments imply, which pairs agreeing copies and is registered.
@@ -2108,7 +2334,7 @@ fn a_tract_variant_of_a_unit_beyond_max_shift_registers_the_implied_offset() {
     assert_eq!(reg.offset(), case.true_offset() - 70);
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 2 happens: a 66-base tract of a 30-base unit, the mates' true
 /// overlap 6 bases in it, the reference one copy short. The truth scores 6,
 /// below `rival_score`; the implied offset pairs a whole unit more, all
@@ -2147,7 +2373,7 @@ fn long_reads_register() {
     assert_eq!(pinned(&repeat).1, MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 2 does not always register an implied offset. Inside a tract of a
 /// 7-base unit the true offset is 7 (5 shared bases, below `rival_score`) and
 /// the alignments imply -3, where the bases disagree; the two 12-base reads
@@ -2188,7 +2414,7 @@ fn short_overlaps_in_random_sequence_are_rarely_ambiguous() {
     assert!(ambiguous <= 20, "{ambiguous} of 20000 ambiguous");
 }
 
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 /// Two 30-base mates of random sequence whose best offsets, 23 and 27, both
 /// score 3, and whose template shows no copy. With `min_score` 3 the tie is
 /// below `rival_score`, and it is still ambiguous.
@@ -2216,11 +2442,12 @@ fn min_score_zero_is_not_outward_without_read_through() {
     assert_eq!(reg.offset(), 100);
 }
 
-// r[verify mate_registration.ambiguity+4]
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.ambiguity+5]
+// r[verify mate_registration.limits+5]
 /// The alignments are a witness: when the true offset is an implied one and
 /// the bases do not contradict it (it scores at least 0, or pairs nothing),
-/// no offset the alignments do not imply is registered. Another implied
+/// no offset the alignments do not imply is registered unless it refutes the
+/// truth (limit 2, through base errors). Another implied
 /// offset can be (limit 2): a forward mate spelled `1M23D2M22S` against a
 /// 2-base reverse mate implies 1 (the truth, pairing only Q0 bases) and 24,
 /// which pairs one agreeing base and is registered at a `min_score` of 1.
@@ -2237,7 +2464,9 @@ fn an_implied_truth_the_bases_do_not_contradict_is_never_overruled(tc: TestCase)
     }
     if let MateRegistration::Registered(reg) = built.register(&params) {
         assert!(
-            reg.offset() == truth || implied_offsets(&built).contains(&reg.offset()),
+            reg.offset() == truth
+                || implied_offsets(&built).contains(&reg.offset())
+                || refutes(&built, reg.offset(), truth, &params),
             "registered {} instead of {truth}",
             reg.offset()
         );
@@ -2248,7 +2477,7 @@ fn an_implied_truth_the_bases_do_not_contradict_is_never_overruled(tc: TestCase)
 /// each end and aligned plainly at the truth (offset 144, a 6-base overlap).
 /// Offset 112 pairs 38 agreeing bases, a unit more than the truth, but the
 /// truth is implied and its 6 bases agree.
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 #[test]
 fn a_unit_off_offset_does_not_overrule_an_uncontradicted_implied_one() {
     let t = b"AGCATGGCCCAGCGTACCACTGCGAATGAACGCGCGGGAGTGCACAAATTCGGCGATAAGCATGGCCCAGCGTACCACTGCGAATGAACGCGCGGGAGTGCACAAATTCGGTGAGGGTGGAAGTTCCTATCTAGCCAATGAAGTGAGGGTGGAAGTTCCTATCTAGCCAATGAAGTGAGGGTGGAAGTTCCTTCCTTGCAAAGTGGAAGCGAGCTACCATGACAGAGACGCGGTCCTGTTATAGACGTAGGAATCCACAGTTCTCCTAGTAAACTGATACGTTGTAACATCAAA";
@@ -2262,7 +2491,7 @@ fn a_unit_off_offset_does_not_overrule_an_uncontradicted_implied_one() {
 /// Mates 9 bases apart in a repeat of a 54-base unit, aligned plainly at the
 /// truth (offset 159, no shared base). Offset 105 pairs 45 agreeing bases,
 /// but the implied offset pairs nothing and so is not contradicted.
-// r[verify mate_registration.ambiguity+4]
+// r[verify mate_registration.ambiguity+5]
 #[test]
 fn a_unit_off_offset_does_not_overrule_mates_that_do_not_meet() {
     let t = b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATTAACTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGGTTGGAATCTTTGCTTAATTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGGTTGGAATCTTTGCTTAATTCGTTATGAAAGTGCAGGTTCGGAAATGGGGGGTGTCCAAATAAAATTACATCGCGATACCTACGACCACAGTCGTTGGCTCCATTAAAGGGACAATTGAAGTAATGATAGATCATCAATCCTTTTCGAGATTTTC";
@@ -2273,7 +2502,7 @@ fn a_unit_off_offset_does_not_overrule_mates_that_do_not_meet() {
     assert_eq!(built.register(&params), MateRegistration::Ambiguous);
 }
 
-// r[verify mate_registration.limits+4]
+// r[verify mate_registration.limits+5]
 /// Limit 3 happens: a one-base insertion error in the reverse mate, 25 bases
 /// before the end of a 100-base overlap in random sequence. The offset of the
 /// 75 bases before it is registered: the inserted base and the 24 after it
@@ -2294,4 +2523,237 @@ fn an_insertion_error_near_the_overlap_end_is_registered_with_its_mismatches() {
     let misplaced = reg.pairs().filter(|&(f, r)| r.get() >= 75 && f.get() != r.get() + 49).count();
     assert_eq!((reg.offset(), reg.compared(), reg.mismatches(), reg.score()), (50, 100, 21, 16));
     assert_eq!(misplaced, 25);
+}
+
+// r[verify mate_registration.ambiguity+5]
+// r[verify mate_registration.periodic+5]
+/// Real reads at chr12:100191106, an `(AC)×22` tract carrying an insertion of
+/// one or more units. The reverse mate (`87S64M`) reads the tract whole, the
+/// insertion and its left flank soft-clipped; the forward mate (`150M`) ends
+/// in the tract. Offsets a unit or two off pair 50 or more tract bases for
+/// free and score 8 or more, one of them the implied offset, but each
+/// disagrees at Q20 flank bases where offset 34 agrees: offset 34 refutes
+/// them, and the copy windows hold as many disagreements.
+#[test]
+fn a_soft_clipped_insertion_in_an_ac_tract_is_registered() {
+    let built = sam_pair(
+        [
+            "100190987",
+            "150M",
+            "GCAGGCCTGGGGTGTGTAGCCATCATTTACAGAGCACTTACAATCAGTCAGGCAGTGTGCTAGGCATTTCTTATTTGTAACCTTAACAACACTCTCACTGATCCAGAGAGGGAGAGGTTTACACACACACACACACACACACACACACAC",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIII9III",
+        ],
+        [
+            "100191106",
+            "87S64M",
+            "AGCGTGCAAGAACTCACGTAGAGTGTGAGATATGTTTTGTGTGTGACCTCCAAAACACGCTCCCGGATACAGAGAGAGAGAGGGGTATACACACACACACACACACACACACACACACACACACACACACACTCCAAGAGGATATGAGGGC",
+            "9-9--9-I------9--------99--99-I-9-9-9I-9-I999---9----9--99-I99-I---9-9I-IIII-I9III--9I-IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [32]);
+    assert!(evidence(&built, 32, &params).unwrap().score() >= 8);
+    assert!(refutes(&built, 34, 32, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 34);
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// Real reads at chr12:113616044, an insertion of one `A` in an `A×10` tract
+/// that both alignments hide (`111M40S` and `32S117M`), so the implied offset
+/// is the other allele's, one off. It scores above `rival_score` on its free
+/// tract agreements, and disagrees at seven Q20 flank bases where offset 68
+/// agrees.
+#[test]
+fn a_rival_that_is_the_implied_offset_is_refuted_by_the_flank() {
+    let built = sam_pair(
+        [
+            "113615944",
+            "111M40S",
+            "ATACCGCTCGGGTGATGGGTGCACCAAAATCTCACAAATCACCACTAAAGAACTTATTCCTGTTACCAAATACCACCTGTTTCCCAAAAACCTATGGAGAGAAAAAAAAAAAGAAAAAAAAAACAAGTCCTGGGCTACCCCAGTCTTTCTT",
+            "9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIII-IIIIIIIIIII9IIIIIII--I-II9-III----I-9--999--9--9-9---999--I",
+        ],
+        [
+            "113616043",
+            "32S117M",
+            "AAGCCCCCCTTTTTTCCAAAAACCCGGGGGAAAGAAAAAAAAAAGAAAAAGAAAATCAGGCCTGGGATGATCCAGTCTTTGCTTCACAGTGATAGAGGAGAAACTGTGGCTCAGAGAGCAGCACTAATACCTGGATGTCTGGCTCCTGG",
+            "99---9-9I-II9I--I9IIIIII--9-II-9--IIIIIIIIIIIIII9IIIIIIIIIIIIII9I-II-IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [67]);
+    assert!(evidence(&built, 67, &params).unwrap().score() >= 8);
+    assert!(refutes(&built, 68, 67, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 68);
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// Real reads at chr12:947886, a 2-base deletion in an `A×16` tract that the
+/// alignments (`132M16S`, `36S115M`) hide: they imply offset 70, which scores
+/// 2, not below 0, though it disagrees at 11 Q20 bases. Offset 68 refutes it,
+/// so the alignment witness stands aside.
+#[test]
+fn an_implied_offset_the_best_refutes_is_no_witness() {
+    let built = sam_pair(
+        [
+            "947780",
+            "132M16S",
+            "GAGGAGGCTGAGATAGGAGAAGCACTTGAACCCAGGAGGTGAGGTTGCAGTGAGCCCAGATACACCATTGCACTCCACCCTGGGCAACAAGAGTGAAACTTCATCTCAAAAAAAAAAAAAAAAAAAAAAAAACACCCCCACAAACCCC",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9-IIIIIIIIIIIIIIIIIIIIII9IIIIIIIIII---IIII-I--II-9I",
+        ],
+        [
+            "947886",
+            "36S115M",
+            "TGCCCCCCACCTTGGGAAAAAAGGGGAAAACTTCCCCAAAAAAAAAAAAAAAAAAAAAAAAAAACTGCCCTAAACGATACCAGACCTGAGGCCACTGAATTACCTGACCCAACCCAAGAGTTAAATGCTAGTTTCCAAAAACTTAAGTTTT",
+            "9---9--I-I---9I--9I-9-9-99-99----9--9--IIIIIIIIIIIIII-IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    assert_eq!(implied_offsets(&built), [70]);
+    assert!((0..8).contains(&evidence(&built, 70, &params).unwrap().score()));
+    assert!(refutes(&built, 68, 70, &params));
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 68);
+}
+
+// r[verify mate_registration.periodic+5]
+/// Real reads at chr12:102640649, a 59-base reverse mate starting in an
+/// `A×18` tract. The template at the best offset holds a window of period 3
+/// that scores 8 over 52 comparisons with 11 disagreements: no tandem copy.
+#[test]
+fn a_copy_window_with_many_disagreements_is_no_copy() {
+    let built = sam_pair(
+        [
+            "102640557",
+            "111M1D17M20S",
+            "GGAAAACTACTTGAATACAGGAGGTGGAGGTTGCAGTGAGCCAAGATTGTACCACTGCACTCCAGCCTGGATGACAGAGTAAGCCTCTGTCTCAAAAAAAAAAAAAAAGGAAAAAAAAAGAAAAAAAACCCCCAAACAAAAAATGACA",
+            "III9IIIII-IIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIII9IIIII-III-IIIIIIIIIIIIIIII-I-IIIIIIIIIIII-IIIIII9I--I-IIIII99--9-99-9999999--99--999-99999-9I",
+        ],
+        [
+            "102640652",
+            "59M",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATCAACAAGCAAAAAATGACAGCCC",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIII-III",
+        ],
+    );
+    let params = RegistrationParams::default();
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 93);
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// Real reads at chr12:99332689, an `A×12` tract whose bases in the forward
+/// mate are mostly below Q20. Offset 81 scores 8 and trails the best one by 3
+/// disagreements, a lead of 8: below the bar, so it stays a rival.
+#[test]
+fn a_rival_trailing_by_less_than_the_bar_stands() {
+    let built = sam_pair(
+        [
+            "99332606",
+            "115M36S",
+            "AACAAGTATTGGAGACATATAAGGAAGGTGGTGATCCAGGTTTTTAGCACTGGAACAGTTTTTCTAAAGGTGAGCTGAGCTTTCAAAAAAAAAAAAGATTTTTTTCCTTTTTCCAAGGGGAACCCTGGGGCTTTTGGGAAAGACGGAAGAA",
+            "-IIII-9IIIIII-III999I99IIIIIIII9I-II----IIIII-------999---99999-9--99-99-999--999-9-9-99I-99-99-9--999999--999--999---9--99----9---9-----------9--9-99I",
+        ],
+        [
+            "99332686",
+            "114M",
+            "TTCCAAAAAAAAAAAAGCTTTTTGGCGTTTTTCCAGGTGGACCATGGGGCAGTGGGGGCAGGATGAAGGAAAGGGGAGAAAGAAAGGTGGACAAGGGAGAGGAAACAATCTTAA",
+            "99--IIIII99III99-999-9---9--9--99-999-I9I--999I9-9--99-II9III99-I--I-I--II--II9II9II-I9I9-I99I-I9II-IIII9III9IIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.ambiguity+5]
+/// Real reads at chr12:130167403 in a `(CT)×13` tract whose true overlap is 4
+/// to 10 bases. Offset 125, 16 from every implied one, scores 12; implied
+/// offset 141 scores 2 and the best leads it by 8, so it stays a witness.
+#[test]
+fn an_implied_offset_the_best_does_not_refute_stays_a_witness() {
+    let built = sam_pair(
+        [
+            "130167249",
+            "151M",
+            "AAATGACTGATCTTGTTTACGAATGTGAAGGGATTGTGACATGTGGCTGGGTTGGGCGCAGCTGGGTGAGTTTAACAGTGAGCAGTGCAAGGAGCAGCTGTAGAGCTTCCAAGCAAAATGCTCCAAGGTCTTCCTCTCCCTCTCTCTCTCT",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIII9III-IIIIIIIIIIIII9III",
+        ],
+        [
+            "130167396",
+            "8M2I121M4I12M",
+            "CTCTCTTCCTCTCTCTCTCTCTCTCTCTCTCTCTCTACTAAGCTGAAATCTGACCCTCCCTCACATACAGACAGTGAGTTTTAGGAGAAGCATCAAGGCCTTAAGTCAGAAAGCTGGGAAAAAAAAGAAAGAAAAGAAAGAAGGGAG",
+            "IIIIII9II9III-III9III9IIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    assert_eq!(built.register(&params), MateRegistration::Ambiguous);
+}
+
+// r[verify mate_registration.limits+5]
+/// Limit 3 happens, on real reads at chr12:118462926: an `A×16` tract that
+/// the forward mate reads as `A15` (`36M1D32M`) and the reverse mate, behind
+/// a junk 10-base clip, as `A16`. The two readings are a base apart, and the
+/// flank after the tract refutes the offset of the reading before it.
+#[test]
+fn a_mate_that_slipped_in_a_homopolymer_is_registered_with_its_mismatches() {
+    let built = sam_pair(
+        [
+            "118462891",
+            "36M1D32M",
+            "ACTCCAGCCTGGGTGACAAGAGTGAAACTCCATCTCAAAAAAAAAAAAAAAGAACTGGGGCTTTCCCC",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII-9I---III9-II9I-I",
+        ],
+        [
+            "118462926",
+            "10S106M",
+            "AACCCCCACCCAAAAAAAAAAAAAAAAGAACTGGGGCTTTCCTCAGGATTGGATACTGATAAGAAGTGGGAGGAATTCTACGATTGGGCTTCTTAATAAATCTTATCTAAAGGGAG",
+            "I9-9-I-----9IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ],
+    );
+    let params = RegistrationParams::default();
+    let result = built.register(&params);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!((reg.offset(), reg.mismatches()), (24, 1));
+}
+
+// r[verify mate_registration.ambiguity+5]
+// r[verify mate_registration.periodic+5]
+/// The shape of chr12:100191106, built with its truth: a molecule with `(AC)×23`
+/// between pseudo-random flanks, the reference one copy short. The reverse
+/// mate reads the whole tract with both flanks and soft-clips the insertion
+/// and the left flank (`14S136M`); the forward mate ends in the tract. The
+/// implied offset, 46, is the other allele's and pairs the 44 tract bases of
+/// the overlap for free, but disagrees across the 12 flank bases where the
+/// truth, 48, agrees.
+#[test]
+fn an_insertion_a_spanning_mate_soft_clips_is_registered_at_the_truth() {
+    let (forward_len, reverse_len, template_len) = (104, 150, 198);
+    let mut case = Case::clean(
+        forward_len,
+        reverse_len,
+        template_len,
+        xorshift_bases(0xac, (forward_len + reverse_len + template_len) as usize),
+    );
+    let unit = IupacBase::from_ascii_slice(b"AC");
+    Tract { start: reverse_len + 60, len: 46, unit, diverged: vec![] }.lay(&mut case.universe);
+    case.indel = Some(Indel::Insertion { at: 60, len: 2 });
+    case.aligners = [
+        Aligner { spelling: Spelling::Ungapped, anchor: Anchor::Start, ..PLAIN },
+        Aligner { spelling: Spelling::ClipBeyond, anchor: Anchor::End, ..PLAIN },
+    ];
+    let (built, result) = pinned(&case);
+    let params = RegistrationParams::default();
+    assert_eq!(
+        (cigar_text(&built.cigars[0]), cigar_text(&built.cigars[1])),
+        ("104M".into(), "14S136M".into())
+    );
+    assert_eq!((case.true_offset(), implied_offsets(&built)), (48, vec![46]));
+    assert!(evidence(&built, 46, &params).unwrap().score() >= 8);
+    let MateRegistration::Registered(reg) = &result else { panic!("{result:?}") };
+    assert_eq!(reg.offset(), 48);
 }
