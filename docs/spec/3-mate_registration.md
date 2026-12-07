@@ -71,16 +71,18 @@ when it has at most `max(at_least, compared * percent / 100)` mismatches
 (`MismatchAllowance`), and is *acceptable* when it fits with at least
 `min_overlap` compared positions.
 
-r[mate_registration.search]
-If no candidate is acceptable and either mate has a soft clip or an indel, the
-offsets within `max_shift` of each candidate MUST be scored too: a hidden
-indel, or an indel in one CIGAR that the other mate soft-clips, moves the true
-offset away from every block pair's. The search MUST NOT run when a candidate
-is acceptable, nor for two unclipped, gapless alignments. Trying many offsets
-invites a chance fit (a random base matches with probability 1/4), so an offset
-the search finds MUST have `min_overlap + ceil(log4(offsets tried))` compared
-positions to be acceptable — about four more for one candidate at the default
-`max_shift`.
+r[mate_registration.search+2]
+If no candidate is acceptable, and either mate has a soft clip or an indel or
+some candidate has at least `min_overlap` compared positions, the offsets
+within `max_shift` of each candidate MUST be scored too: a hidden indel — in a
+CIGAR that the other mate soft-clips, or aligned through with mismatches in two
+gapless mates — moves the true offset away from every block pair's. The search
+MUST NOT run when a candidate is acceptable, nor for two unclipped, gapless
+alignments whose candidates have fewer than `min_overlap` compared positions.
+Trying many offsets invites a chance fit (a random base matches with
+probability 1/4), so an offset the search finds MUST have
+`min_overlap + ceil(log4(offsets tried))` compared positions to be acceptable —
+about four more for one candidate at the default `max_shift`.
 
 r[mate_registration.best]
 The registered offset MUST be the one acceptable offset.
