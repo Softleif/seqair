@@ -1,6 +1,6 @@
 //! The model scores a read and a haplotype as it scores their reverse
 //! complements, wherever the read's gap qualities are the same at every
-//! base: the property GATK's conventions lack and compair restores (the crate
+//! base, its insertion and deletion continuations each its own: the property GATK's conventions lack and compair restores (the crate
 //! docs, *Where compair differs from GATK*). With the tandem-repeat gap model
 //! neither deletions nor insertions keep it; both are pinned at the end.
 //!
@@ -24,7 +24,9 @@ use hegel::generators::{self as gs, Generator, PrintableGenerator};
 use support::{Case, any_base, any_conversion, any_probability, any_strand, length, mirror};
 
 /// A read cut out of a haplotype, up to its ends, with its first and last
-/// bases substituted at random, and one gap quality set for every base: the
+/// bases substituted at random, and each gap quality set for every base
+/// (the two continuations apart half the time, the deletion's then above
+/// Q0, where a deletion never ends and the free start falls short): the
 /// reads whose ends GATK scores differently.
 #[hegel::composite]
 fn end_case_inner(tc: &TestCase) -> Case {
@@ -45,9 +47,23 @@ fn end_case_inner(tc: &TestCase) -> Case {
         .collect();
     let [insertion, deletion, gap] =
         [0; 3].map(|_| BaseQuality::from_byte(tc.draw(gs::integers::<u8>().max_value(60))));
+    let deletion_gap = if tc.draw(gs::booleans()) {
+        BaseQuality::from_byte(tc.draw(gs::integers::<u8>().min_value(1).max_value(60)))
+    } else {
+        gap
+    };
     let strand = tc.draw_silent(any_strand());
-    let read = Read::uniform(bases, &quals, insertion, deletion, gap, strand)
-        .expect("tracks as long as the read");
+    let n = bases.len();
+    let read = Read::with_split_gaps(
+        bases,
+        &quals,
+        &vec![insertion; n],
+        &vec![deletion; n],
+        &vec![gap; n],
+        &vec![deletion_gap; n],
+        strand,
+    )
+    .expect("tracks as long as the read");
     let betas = (0..len).map(|_| tc.draw_silent(any_probability())).collect();
     let offset = i32::try_from(start).expect("a short haplotype");
     Case { haplotype: Haplotype::new(hap), read, offset, betas }

@@ -414,7 +414,7 @@ fn the_dp_is_not_reverse_complement_symmetric() {
             &mirrored_quals,
             &reversed(read.insertion_quals()),
             &reversed(read.deletion_quals()),
-            &reversed(read.gap_quals()),
+            &reversed(read.insertion_gap_quals()),
             Strand::OB,
         ) else {
             continue;
@@ -548,10 +548,13 @@ fn align_masked<E: compair::Emission>(
         let Some(observation) = read.observation(i - 1) else { return f64::NEG_INFINITY };
         let p_ins = gap_open(read.insertion_quals(), i - 1);
         let p_del = gap_open(read.deletion_quals(), i - 1);
-        let gap = quality(read.gap_quals(), i - 1);
-        let m2m = Wide::of(1.0 - (p_ins + p_del).min(1.0));
-        let i2m = Wide::of(1.0 - gap);
-        let (p_ins, p_del, gap) = (Wide::of(p_ins), Wide::of(p_del), Wide::of(gap));
+        let gap_i = quality(read.insertion_gap_quals(), i - 1);
+        let gap_d = quality(read.deletion_gap_quals(), i - 1);
+        let m2m = 1.0 - (p_ins + p_del).min(1.0);
+        let start = Wide::of(support::start_match(m2m, p_ins, gap_i, 1.0 - gap_d));
+        let (m2m, i2m, d2m) = (Wide::of(m2m), Wide::of(1.0 - gap_i), Wide::of(1.0 - gap_d));
+        let (p_ins, p_del) = (Wide::of(p_ins), Wide::of(p_del));
+        let (gap_i, gap_d) = (Wide::of(gap_i), Wide::of(gap_d));
         cur_m[0] = Wide::ZERO;
         cur_i[0] = Wide::ZERO;
         cur_d[0] = Wide::ZERO;
@@ -566,17 +569,17 @@ fn align_masked<E: compair::Emission>(
             let prior = Wide::of(emission.match_probability(site, observation));
             if i == 1 {
                 // The begin state: a free start at any live column, into a
-                // match (paid for with `indel_to_match`) or an insertion.
-                cur_m[j] = if live(0, j - 1) { prior.mul(init).mul(i2m) } else { Wide::ZERO };
+                // match (paid for with `insertion_to_match`) or an insertion.
+                cur_m[j] = if live(0, j - 1) { prior.mul(init).mul(start) } else { Wide::ZERO };
                 cur_i[j] = if live(0, j) { init.mul(p_ins) } else { Wide::ZERO };
-                cur_d[j] = cur_m[j - 1].mul(p_del).add(cur_d[j - 1].mul(gap));
+                cur_d[j] = cur_m[j - 1].mul(p_del).add(cur_d[j - 1].mul(gap_d));
                 continue;
             }
             let into_match =
-                prev_m[j - 1].mul(m2m).add(prev_i[j - 1].mul(i2m)).add(prev_d[j - 1].mul(i2m));
+                prev_m[j - 1].mul(m2m).add(prev_i[j - 1].mul(i2m)).add(prev_d[j - 1].mul(d2m));
             cur_m[j] = prior.mul(into_match);
-            cur_i[j] = prev_m[j].mul(p_ins).add(prev_i[j].mul(gap));
-            cur_d[j] = cur_m[j - 1].mul(p_del).add(cur_d[j - 1].mul(gap));
+            cur_i[j] = prev_m[j].mul(p_ins).add(prev_i[j].mul(gap_i));
+            cur_d[j] = cur_m[j - 1].mul(p_del).add(cur_d[j - 1].mul(gap_d));
         }
         core::mem::swap(&mut prev_m, &mut cur_m);
         core::mem::swap(&mut prev_i, &mut cur_i);
@@ -1068,11 +1071,16 @@ fn a_band_is_monotone_in_its_width_and_never_beats_the_reference(tc: TestCase) {
 
 /// The kernel, with the band held fixed: the `f32` band is the `f64`
 /// recurrence over that same band, under **any** conversion model however
-/// implausible. Separating this from the gate above is what says a
-/// disagreement there is the band missing a path and not the arithmetic.
+/// implausible, and with the insertions and deletions continuing at
+/// qualities of their own. Separating this from the gate above is what says
+/// a disagreement there is the band missing a path and not the arithmetic.
 #[hegel::test(test_cases = pinned::cases(1024))]
 fn the_f32_band_is_the_f64_recurrence_over_the_same_band(tc: TestCase) {
-    let case = tc.draw(derived_case(3));
+    let case = if tc.draw(gs::booleans()) {
+        tc.draw(support::split_gap_case())
+    } else {
+        tc.draw(derived_case(3))
+    };
     let conversion = tc.draw(any_conversion());
     let band = case.band();
     let taps = TapsEmission::new(conversion, Betas::PerSite(&case.betas));

@@ -36,7 +36,7 @@ use hegel::TestCase;
 use hegel::generators::{self as gs, Generator, PrintableGenerator};
 use support::{
     Case, any_base, any_conversion, any_probability, any_strand, arbitrary_case, derived_case,
-    length,
+    length, split_gap_case,
 };
 
 /// `|Δ log10|` the GPU may differ from the strip kernel by: the GATK vectors'
@@ -352,6 +352,35 @@ fn the_gpu_is_the_strip_kernel_within_tolerance(tc: TestCase) {
                 g,
                 s
             );
+            assert!((g - s).abs() <= TOLERANCE, "{}: pair {}: gpu {} strips {}", name, index, g, s);
+        }
+    });
+}
+
+/// Reads whose insertions and deletions continue at qualities of their own,
+/// as a tandem-repeat model gives them, scored well above the trust floor:
+/// the transcription is the strip kernel bit for bit, and the GPU is within
+/// [`TOLERANCE`] of it.
+#[hegel::test(test_cases = pinned::cases(64))]
+fn split_gap_reads_score_on_the_gpu_as_on_the_cpu(tc: TestCase) {
+    let count = tc.draw(length(1, 47));
+    let cases: Vec<_> = (0..count)
+        .map(|_| {
+            let case = tc.draw(split_gap_case());
+            let band = case.band();
+            (case, band)
+        })
+        .collect();
+    let conversion = tc.draw(any_conversion());
+    let uniform = tc.draw(any_probability());
+    let context = context();
+    let mut aligner = context.map(GpuAligner::new);
+    for_each_emission(&cases, conversion, uniform, |name, pairs, strips, rescue| {
+        assert_eq!(bits(&rescue(&pairs.emulate(Subnormals::Kept))), bits(&strips), "{}", name);
+        let Some(aligner) = aligner.as_mut() else { return };
+        let gpu = rescue(&aligner.align(pairs).expect("the launch runs"));
+        for (index, (g, s)) in gpu.iter().zip(&strips).enumerate() {
+            let (g, s) = (g.get(), s.get());
             assert!((g - s).abs() <= TOLERANCE, "{}: pair {}: gpu {} strips {}", name, index, g, s);
         }
     });

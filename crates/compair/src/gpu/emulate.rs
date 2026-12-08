@@ -11,8 +11,8 @@ use super::{
     GpuScore,
     device::finish,
     plan::{
-        GAP_CONTINUATION, GpuPairs, INDEL_TO_MATCH, MATCH_TO_DELETION, MATCH_TO_INSERTION,
-        PairRecord, RowRecord, TRANSITIONS,
+        EXIT_SHARE, GAP_CONTINUATION, GpuPairs, INDEL_TO_MATCH, MATCH_TO_DELETION,
+        MATCH_TO_INSERTION, PairRecord, RowRecord, TRANSITIONS,
     },
 };
 use crate::types::Log10Likelihood;
@@ -112,14 +112,18 @@ fn run(
         };
         let (spread, mismatched) = (record.spread, record.mismatched);
         let base = record.packed & 0xff;
-        let [insertion, deletion, gap] =
+        let [insertion, deletion, insertion_gap] =
             [8, 16, 24].map(|shift| ((record.packed >> shift) & 0xff) as usize);
+        let deletion_gap = record.deletion_gap as usize;
         let lookup = |index: usize| TRANSITIONS.get(index).copied().unwrap_or(0.0);
         let mm = lookup(insertion * 256 + deletion);
         let mti = lookup(MATCH_TO_INSERTION + insertion);
         let mtd = lookup(MATCH_TO_DELETION + deletion);
-        let itm = lookup(INDEL_TO_MATCH + gap);
-        let gc = lookup(GAP_CONTINUATION + gap);
+        let gi = lookup(GAP_CONTINUATION + insertion_gap);
+        let gd = lookup(GAP_CONTINUATION + deletion_gap);
+        let itm = lookup(INDEL_TO_MATCH + insertion_gap.max(deletion_gap));
+        let insertion_share = lookup(EXIT_SHARE + insertion_gap * 256 + deletion_gap);
+        let deletion_share = lookup(EXIT_SHARE + deletion_gap * 256 + insertion_gap);
         let unknown = base >= 4;
         let first = origin + row as i32;
         let track = (pair.weights + base.min(3) * pair.hap_len) as i32 + first - 1;
@@ -130,7 +134,7 @@ fn run(
         let (mut left_m, mut left_d, mut running) = (0.0f32, 0.0f32, 0.0f32);
         for p in 0..span {
             let at = |track: &[f32], index: usize| track.get(index).copied().unwrap_or(0.0);
-            let (diag_m, diag_indel) = (at(&m, p), add(at(&ins, p), at(&del, p)));
+            let (diag_m, diag_i, diag_d) = (at(&m, p), at(&ins, p), at(&del, p));
             let (up_m, up_i) = (at(&m, p + 1), at(&ins, p + 1));
             let keep = p as i32 >= lo && p as i32 <= hi;
             let weight = if unknown {
@@ -141,9 +145,10 @@ fn run(
                 0.0
             };
             let prior = add(mismatched, mul(weight, spread));
-            let new_m = mul(prior, add(mul(diag_m, mm), mul(diag_indel, itm)));
-            let new_i = add(mul(up_m, mti), mul(up_i, gc));
-            let new_d = add(mul(left_m, mtd), mul(left_d, gc));
+            let indels = add(mul(diag_i, insertion_share), mul(diag_d, deletion_share));
+            let new_m = mul(prior, add(mul(diag_m, mm), mul(indels, itm)));
+            let new_i = add(mul(up_m, mti), mul(up_i, gi));
+            let new_d = add(mul(left_m, mtd), mul(left_d, gd));
             let (new_m, new_i, new_d) =
                 if keep { (flush(new_m), flush(new_i), flush(new_d)) } else { (0.0, 0.0, 0.0) };
             for (track, value) in [(&mut m, new_m), (&mut ins, new_i), (&mut del, new_d)] {

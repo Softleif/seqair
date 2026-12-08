@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **Separate gap continuations for insertions and deletions.** `Read::with_split_gaps` takes an
+  insertion-continuation and a deletion-continuation track. An insertion's further bases are
+  charged their own insertion continuation and it returns to a match at one minus that of the
+  base after it; a deletion's further bases are charged the deletion continuation of the base
+  before the gap, and it returns at one minus that of the base after it. A caller with a
+  tandem-repeat model can now price longer insertion and deletion slips as measured for each,
+  where one track priced the one as the other. `Read::new`, `Read::uniform` and
+  `Read::with_pcr_indel_model` fill both from one track, and with the two equal every kernel
+  computes what it did with one, bit for bit. The free start matches at the insertion exit, which
+  keeps a read with steady split tracks mirror-symmetric (`tests/symmetry.rs`).
+- The strip, batch and pairs kernels weigh a match's diagonal insertion and deletion cells by
+  their exit shares, two multiplies more per cell: on aarch64 `align_strips_simd` is 7–8 % and
+  `Candidates::align` 6.5 % slower for reads with one track, `align_reads` 2.5 %.
+
+### Changed
+
+- **`Read::gap_quals` is gone**: `Read::insertion_gap_quals` and `Read::deletion_gap_quals` replace
+  it. A breaking change.
+- The GPU row record is 16 bytes (was 12), for the second continuation byte, and the transition
+  table grows by a 256×256 table of exit shares (256 KiB).
+
 ## v0.4.0 (2026-12-07)
 
 ### Changed

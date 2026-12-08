@@ -2,7 +2,10 @@
 
 #![allow(clippy::arithmetic_side_effects, reason = "test code")]
 
-use compair::{Base, BaseQuality, Error, Haplotype, Read, Strand};
+use compair::{
+    Band, Base, BaseQuality, Error, Haplotype, Read, StandardEmission, Strand, align_banded,
+    align_banded_f64, align_full, align_strips_simd,
+};
 use hegel::TestCase;
 use hegel::generators as gs;
 
@@ -25,6 +28,25 @@ fn a_quality_track_of_the_wrong_length_names_itself() {
         ("gap_quals", &three[..], &three[..], &three[..], &[][..], 0),
     ] {
         let got = Read::new(bases.clone(), base_quals, insertion, deletion, gap, Strand::OT);
+        assert_eq!(
+            got.map(|_| ()),
+            Err(Error::ReadLengthMismatch { field, expected: 3, actual }),
+            "{field}"
+        );
+    }
+    for (field, insertion_gap, deletion_gap, actual) in [
+        ("insertion_gap_quals", &two[..], &three[..], 2),
+        ("deletion_gap_quals", &three[..], &four[..], 4),
+    ] {
+        let got = Read::with_split_gaps(
+            bases.clone(),
+            &three,
+            &three,
+            &three,
+            insertion_gap,
+            deletion_gap,
+            Strand::OT,
+        );
         assert_eq!(
             got.map(|_| ()),
             Err(Error::ReadLengthMismatch { field, expected: 3, actual }),
@@ -137,6 +159,52 @@ fn a_read_precomputes_what_its_qualities_say(tc: TestCase) {
         assert_eq!(observation.error_probability.to_bits(), want.to_bits());
     }
     assert!(read.observation(n).is_none());
+}
+
+/// A read whose insertions and deletions continue at the same qualities is
+/// the read with one shared continuation, so every kernel scores the two
+/// alike, bit for bit, at every quality a read accepts.
+#[hegel::test]
+fn equal_gap_tracks_are_the_shared_track(tc: TestCase) {
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(60));
+    let h = tc.draw(gs::integers::<usize>().min_value(1).max_value(80));
+    let draw_bases = |len: usize| -> Vec<Base> {
+        let codes: Vec<u8> =
+            tc.draw(gs::vecs(gs::integers::<u8>().max_value(4)).min_size(len).max_size(len));
+        codes
+            .iter()
+            .map(|code| *Base::KNOWN.get(usize::from(*code)).unwrap_or(&Base::Unknown))
+            .collect()
+    };
+    let (bases, haplotype) = (draw_bases(n), Haplotype::new(draw_bases(h)));
+    let [base_quals, insertion, deletion, gap] = [0; 4].map(|_| {
+        let bytes: Vec<u8> =
+            tc.draw(gs::vecs(gs::integers::<u8>().max_value(254)).min_size(n).max_size(n));
+        bytes.into_iter().map(q).collect::<Vec<_>>()
+    });
+    let offset = tc.draw(gs::integers::<i32>().min_value(-20).max_value(60));
+    let shared = Read::new(bases.clone(), &base_quals, &insertion, &deletion, &gap, Strand::OT)
+        .expect("valid by construction");
+    let split =
+        Read::with_split_gaps(bases, &base_quals, &insertion, &deletion, &gap, &gap, Strand::OT)
+            .expect("valid by construction");
+    assert_eq!(shared, split);
+    let emission = StandardEmission::default();
+    let band = Band::anchored(offset);
+    for read in [&shared, &split] {
+        assert_eq!(read.insertion_gap_quals(), gap.as_slice());
+        assert_eq!(read.deletion_gap_quals(), gap.as_slice());
+    }
+    let score = |read: &Read| {
+        [
+            align_full(&haplotype, read, &emission),
+            align_banded_f64(&haplotype, read, &emission, band),
+            align_banded(&haplotype, read, &emission, band),
+            align_strips_simd(&haplotype, read, &emission, band),
+        ]
+        .map(|score| score.get().to_bits())
+    };
+    assert_eq!(score(&shared), score(&split));
 }
 
 /// An allele applied after the anchor base, with the `CpGs` of the new sequence:
