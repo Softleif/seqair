@@ -351,11 +351,7 @@ fn banded_row(
 /// - *A drop.* A stored cell below `2^-126`, so below `2^(-126 - e)` in the
 ///   recurrence's units. A GPU that flushes subnormal intermediates also
 ///   drops the two products a cell sums, each below `2^-126`: at most three
-///   drops per cell and matrix, in `r` rows of at most `columns` cells. A
-///   match cell of the strip-family kernels has two more intermediates, its
-///   diagonal's insertion and deletion cells weighed by their exit shares
-///   (`Narrowed`), whose drops the floor's six-decade margin covers
-///   (`log10(5 / 3)`, a fifth of a decade).
+///   drops per cell and matrix, in `r` rows of at most `columns` cells.
 /// - *Where it goes.* The paths from a match or insertion cell to the total
 ///   sum to at most `total`, from a deletion cell to at most `carry * total`.
 ///   A diagonal's scale can come from a later row than the cell it drops, so
@@ -363,11 +359,20 @@ fn banded_row(
 ///   floor takes `total^2`, which costs nothing where qualities are steady.
 /// - *Rounding.* A value the kernel computes is at most `(1 + 2^-24)^n`
 ///   times the exact recurrence, `n` the roundings on the longest chain of
-///   operations behind it: at most nine per path step, the `f32` transition
+///   operations behind it: at most seven per path step, the `f32` transition
 ///   and prior among them, over at most `2r + columns` steps inside the band,
 ///   and `columns + 40` more for the total's sum and the `f64` arithmetic of
 ///   these bounds. That enters twice, in the row maximum a scale is taken
 ///   from and in what a drop hands on.
+/// - *Split gap tracks.* Where a read's insertion and deletion continuations
+///   differ, a strip-family match cell weighs its diagonal's insertion and
+///   deletion cells by their exit shares (`Narrowed`): two more roundings a
+///   step and two more intermediates a flushing GPU can drop. The floor
+///   counts what one gap track costs, so that reads with one keep their
+///   rescue decisions, and its six-decade margin covers the rest: at most
+///   `log10(5 / 3)` decades for the drops and under `1e-4` for the
+///   roundings. With equal continuations both shares are exactly one, and
+///   the two products round and drop nothing.
 ///
 /// So the total the kernel returns is short of the recurrence's by less than
 /// `3 * r * columns * (2 + carry) * total^2 * (1 + 2^-24)^(2n) *

@@ -157,10 +157,10 @@ impl Start {
     /// and `I = m * match_to_insertion + i * insertion_continuation`. Where an insertion opens no more easily than
     /// it continues, the usual case, `m = 0` and `i * insertion_continuation
     /// = match_to_insertion`; elsewhere `m = 1` gives the insertion. Either
-    /// way the match falls short of `insertion_to_match`, and `d` makes up
-    /// the rest. Neither leaves a cell negative. A deletion that never ends
+    /// way the match is at most `insertion_to_match`, and `d` makes up the
+    /// rest. Neither leaves a cell negative. A deletion that never ends
     /// (deletion continuation Q0 under a higher insertion continuation) hands
-    /// nothing on, so there `d = 0` and the match falls short.
+    /// nothing on, so there `d = 0` and the match can fall short.
     pub(crate) fn of(first: Option<&Transition>) -> Self {
         first.map_or(Self::DELETION_ONLY, |t| Self::solve(t).0)
     }
@@ -414,7 +414,7 @@ mod tests {
         if t.deletion_to_match > 0.0 || t.insertion_to_match == 0.0 {
             assert!((matched - t.insertion_to_match).abs() <= 1e-12, "{matched}: {start:?}");
         } else {
-            assert!(matched < t.insertion_to_match && start.deleted == 0.0, "{start:?}");
+            assert!(matched <= t.insertion_to_match && start.deleted == 0.0, "{start:?}");
         }
         assert!(
             Start::growth(&t) >= (matched + t.match_to_insertion) * (1.0 - 1e-12),
