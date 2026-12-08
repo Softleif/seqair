@@ -113,6 +113,7 @@ impl<L: Lane> Rows<L> for SharedRows<'_> {
             indel_to_match,
             insertion_share,
             deletion_share,
+            ..
         } = self.0;
         let zero = L::splat(token, 0.0);
         Some([

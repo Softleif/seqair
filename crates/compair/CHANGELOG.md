@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tandem-repeat model can now price longer insertion and deletion slips as measured for each,
   where one track priced the one as the other. `Read::new`, `Read::uniform` and
   `Read::with_pcr_indel_model` fill both from one track, and with the two equal every kernel
-  computes what it did with one, bit for bit, except `align_banded`, whose insertion and deletion
-  diagonal terms are now summed before the exit is applied, as the strip kernel's are (a change
-  in the last bit). The free start matches at the insertion exit, which keeps a read with
-  steady split tracks mirror-symmetric (`tests/symmetry.rs`).
+  computes what it did with one, bit for bit. The free start matches at the insertion exit, which
+  keeps a read with steady split tracks mirror-symmetric (`tests/symmetry.rs`).
+- The strip, batch and pairs kernels weigh a match's diagonal insertion and deletion cells by
+  their exit shares, two multiplies more per cell: on aarch64 `align_strips_simd` is 7–8 % and
+  `Candidates::align` 6.5 % slower for reads with one track, `align_reads` 2.5 %.
 
 ### Changed
 

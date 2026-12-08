@@ -16,8 +16,9 @@ use crate::{
 /// This is the crate's oracle. Its recurrence is GATK's `PairHMM`, and so are
 /// two conventions that are easy to get wrong: the read may begin anywhere on
 /// the haplotype, a `1 / haplotype_len` start in every column that is paid for
-/// with one `insertion_to_match` factor, and the deletion matrix is left out of
-/// the total, so a read may not end inside a gap.
+/// with one `insertion_to_match` factor (`deletion_to_match` in
+/// [`align_full_gatk`], whose start is a deletion), and the deletion matrix is
+/// left out of the total, so a read may not end inside a gap.
 ///
 /// It differs from GATK at the two ends of the read, so that they are scored
 /// alike: a read may begin with an insertion, and an insertion after the
@@ -350,7 +351,11 @@ fn banded_row(
 /// - *A drop.* A stored cell below `2^-126`, so below `2^(-126 - e)` in the
 ///   recurrence's units. A GPU that flushes subnormal intermediates also
 ///   drops the two products a cell sums, each below `2^-126`: at most three
-///   drops per cell and matrix, in `r` rows of at most `columns` cells.
+///   drops per cell and matrix, in `r` rows of at most `columns` cells. A
+///   match cell of the strip-family kernels has two more intermediates, its
+///   diagonal's insertion and deletion cells weighed by their exit shares
+///   (`Narrowed`), whose drops the floor's six-decade margin covers
+///   (`log10(5 / 3)`, a fifth of a decade).
 /// - *Where it goes.* The paths from a match or insertion cell to the total
 ///   sum to at most `total`, from a deletion cell to at most `carry * total`.
 ///   A diagonal's scale can come from a later row than the cell it drops, so
@@ -358,7 +363,7 @@ fn banded_row(
 ///   floor takes `total^2`, which costs nothing where qualities are steady.
 /// - *Rounding.* A value the kernel computes is at most `(1 + 2^-24)^n`
 ///   times the exact recurrence, `n` the roundings on the longest chain of
-///   operations behind it: at most seven per path step, the `f32` transition
+///   operations behind it: at most nine per path step, the `f32` transition
 ///   and prior among them, over at most `2r + columns` steps inside the band,
 ///   and `columns + 40` more for the total's sum and the `f64` arithmetic of
 ///   these bounds. That enters twice, in the row maximum a scale is taken

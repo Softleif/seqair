@@ -89,6 +89,8 @@ impl Transition {
             match_to_deletion: self.match_to_deletion as f32,
             insertion_continuation: self.insertion_continuation as f32,
             deletion_continuation: self.deletion_continuation as f32,
+            insertion_to_match: self.insertion_to_match as f32,
+            deletion_to_match: self.deletion_to_match as f32,
             indel_to_match: exit as f32,
             insertion_share: share(self.insertion_to_match),
             deletion_share: share(self.deletion_to_match),
@@ -96,10 +98,11 @@ impl Transition {
     }
 }
 
-/// A row's transitions as the `f32` kernels that carry the insertion and
-/// deletion cells of a match's diagonal as one sum take them.
+/// A row's transitions as the `f32` kernels take them.
 ///
-/// Those kernels compute a match's diagonal term as
+/// The diagonal kernel computes a match's diagonal term as
+/// `i * insertion_to_match + d * deletion_to_match`. The strip, batch, pairs
+/// and GPU kernels compute it as
 /// `(i * insertion_share + d * deletion_share) * indel_to_match`, where
 /// `indel_to_match` is the larger of the two exits and each share an exit
 /// over it: at most one, and exactly one for the larger, so with equal
@@ -112,6 +115,8 @@ pub(crate) struct Narrowed {
     pub(crate) match_to_deletion: f32,
     pub(crate) insertion_continuation: f32,
     pub(crate) deletion_continuation: f32,
+    pub(crate) insertion_to_match: f32,
+    pub(crate) deletion_to_match: f32,
     pub(crate) indel_to_match: f32,
     pub(crate) insertion_share: f32,
     pub(crate) deletion_share: f32,

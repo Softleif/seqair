@@ -294,8 +294,9 @@ pub fn derived_case(max_edits: usize) -> impl PrintableGenerator<Case> {
 }
 
 /// [`derived_case`] with gap qualities a tandem-repeat model gives: each
-/// base's insertion and deletion open (Q10-Q45) and continuation (Q1-Q10)
-/// drawn on its own, so the two continuations differ at most bases.
+/// base's insertion and deletion open (Q6-Q45) and continuation (Q1-Q20)
+/// drawn on its own, so the two continuations differ at most bases, and an
+/// insertion sometimes opens more easily than it continues.
 pub fn split_gap_case() -> impl PrintableGenerator<Case> {
     split_gap_case_inner().print_as_debug()
 }
@@ -304,8 +305,8 @@ pub fn split_gap_case() -> impl PrintableGenerator<Case> {
 fn split_gap_case_inner(tc: &TestCase) -> Case {
     let case = tc.draw_silent(derived_case(4));
     let n = case.read.len();
-    let [insertions, deletions] = [0; 2].map(|_| draw_quals(tc, 10, 45, n));
-    let [insertion_gaps, deletion_gaps] = [0; 2].map(|_| draw_quals(tc, 1, 10, n));
+    let [insertions, deletions] = [0; 2].map(|_| draw_quals(tc, 6, 45, n));
+    let [insertion_gaps, deletion_gaps] = [0; 2].map(|_| draw_quals(tc, 1, 20, n));
     let Ok(read) = Read::with_split_gaps(
         case.read.bases().to_vec(),
         case.read.base_quals(),
@@ -318,6 +319,18 @@ fn split_gap_case_inner(tc: &TestCase) -> Case {
         tc.reject()
     };
     Case { read, ..case }
+}
+
+/// For the kernels' bit-parity checks: [`arbitrary_case`] or, as often,
+/// [`split_gap_case`], whose scores the kernels compute themselves rather
+/// than leave to the rescue.
+#[hegel::composite]
+pub fn parity_case(tc: &TestCase) -> Case {
+    if tc.draw_silent(gs::booleans()) {
+        tc.draw_silent(split_gap_case())
+    } else {
+        tc.draw_silent(arbitrary_case())
+    }
 }
 
 /// An unconstrained pair, for the bit-parity check: the band is allowed to miss
@@ -377,16 +390,17 @@ fn arbitrary_case_inner(tc: &TestCase, lowest: u8, highest: u8) -> Case {
     let bases = exactly(tc, any_base_or_n(), len);
     let quals = draw_quals(tc, lowest, highest, bases.len());
     let gaps = draw_quals(tc, lowest, highest, bases.len());
-    // Half the reads continue their deletions at qualities of their own.
-    let deletion_gaps = if tc.draw_silent(gs::booleans()) {
-        draw_quals(tc, lowest, highest, bases.len())
+    // Half the reads continue their insertions and deletions at qualities
+    // of their own.
+    let [insertion_gaps, deletion_gaps] = if tc.draw_silent(gs::booleans()) {
+        [0; 2].map(|_| draw_quals(tc, lowest, highest, bases.len()))
     } else {
-        gaps.clone()
+        [gaps.clone(), gaps.clone()]
     };
     let strand = tc.draw_silent(any_strand());
     let offset = tc.draw_silent(gs::integers::<i32>().min_value(-20).max_value(39));
     let Ok(read) =
-        Read::with_split_gaps(bases, &quals, &gaps, &gaps, &gaps, &deletion_gaps, strand)
+        Read::with_split_gaps(bases, &quals, &gaps, &gaps, &insertion_gaps, &deletion_gaps, strand)
     else {
         tc.reject()
     };

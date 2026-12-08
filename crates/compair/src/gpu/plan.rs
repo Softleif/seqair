@@ -472,8 +472,37 @@ fn index_u32(value: usize, what: &'static str) -> Result<u32, GpuError> {
 
 #[cfg(test)]
 mod tests {
-    use super::GpuPairs;
+    use super::{EXIT_SHARE, GAP_CONTINUATION, GpuPairs, INDEL_TO_MATCH, TRANSITIONS};
+    use crate::transitions::Transition;
+    use crate::types::ErrorTable;
     use crate::{Band, Base, BaseQuality, Haplotype, Read, StandardEmission, Strand};
+
+    /// What the shader looks up for a row's gap exit, at every pair of
+    /// continuation qualities, is `Narrowed`'s, bit for bit; with equal
+    /// qualities both shares are exactly one (zero where the exit is), so a
+    /// shared continuation scores as one track would.
+    #[test]
+    fn the_exit_table_is_the_narrowed_transition() {
+        let errors = ErrorTable::get();
+        let q = BaseQuality::from_byte;
+        let at = |offset: usize| TRANSITIONS.get(offset).copied().map(f32::to_bits);
+        for insertion in 0..=255u8 {
+            for deletion in 0..=255u8 {
+                let t = Transition::from_qualities(errors, q(30), q(30), q(insertion), q(deletion))
+                    .narrowed();
+                let (i, d) = (usize::from(insertion), usize::from(deletion));
+                assert_eq!(at(EXIT_SHARE + i * 256 + d), Some(t.insertion_share.to_bits()));
+                assert_eq!(at(EXIT_SHARE + d * 256 + i), Some(t.deletion_share.to_bits()));
+                assert_eq!(at(INDEL_TO_MATCH + i.max(d)), Some(t.indel_to_match.to_bits()));
+                assert_eq!(at(GAP_CONTINUATION + i), Some(t.insertion_continuation.to_bits()));
+                assert_eq!(at(GAP_CONTINUATION + d), Some(t.deletion_continuation.to_bits()));
+                if insertion == deletion {
+                    let one = if t.indel_to_match > 0.0 { 1.0 } else { 0.0 };
+                    assert_eq!((t.insertion_share, t.deletion_share), (one, one));
+                }
+            }
+        }
+    }
 
     /// `push_reads` is the loop every caller wrote by hand: each haplotype
     /// pushed once per strand, then each read and its pairs, read-major.
