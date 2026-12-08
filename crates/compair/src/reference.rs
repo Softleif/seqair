@@ -16,7 +16,7 @@ use crate::{
 /// This is the crate's oracle. Its recurrence is GATK's `PairHMM`, and so are
 /// two conventions that are easy to get wrong: the read may begin anywhere on
 /// the haplotype, a `1 / haplotype_len` start in every column that is paid for
-/// with one `indel_to_match` factor, and the deletion matrix is left out of
+/// with one `insertion_to_match` factor, and the deletion matrix is left out of
 /// the total, so a read may not end inside a gap.
 ///
 /// It differs from GATK at the two ends of the read, so that they are scored
@@ -106,10 +106,11 @@ fn full<E: Emission>(
             {
                 cur_m[j] = prior
                     * (prev_m[j - 1] * t.match_to_match
-                        + prev_i[j - 1] * t.indel_to_match
-                        + prev_d[j - 1] * t.indel_to_match);
-                cur_i[j] = prev_m[j] * t.match_to_insertion + prev_i[j] * t.gap_continuation;
-                cur_d[j] = cur_m[j - 1] * t.match_to_deletion + cur_d[j - 1] * t.gap_continuation;
+                        + prev_i[j - 1] * t.insertion_to_match
+                        + prev_d[j - 1] * t.deletion_to_match);
+                cur_i[j] = prev_m[j] * t.match_to_insertion + prev_i[j] * t.insertion_continuation;
+                cur_d[j] =
+                    cur_m[j - 1] * t.match_to_deletion + cur_d[j - 1] * t.deletion_continuation;
             }
         }
         rescale_row(&mut cur_m, &mut cur_i, &mut cur_d, &mut exponent);
@@ -311,10 +312,10 @@ fn banded_row(
         let prior = weight * (1.0 - eps) + (1.0 - weight) * (eps / 3.0);
         let m = prior
             * (m_diagonal * t.match_to_match
-                + i_diagonal * t.indel_to_match
-                + d_diagonal * t.indel_to_match);
-        let i = m_up * t.match_to_insertion + i_up * t.gap_continuation;
-        let d = left_m * t.match_to_deletion + left_d * t.gap_continuation;
+                + i_diagonal * t.insertion_to_match
+                + d_diagonal * t.deletion_to_match);
+        let i = m_up * t.match_to_insertion + i_up * t.insertion_continuation;
+        let d = left_m * t.match_to_deletion + left_d * t.deletion_continuation;
         (*m_cell, *i_cell, *d_cell) = (m, i, d);
         for (max, cell) in max.iter_mut().zip([m, i, d]) {
             if cell > *max {
@@ -337,7 +338,7 @@ fn banded_row(
 /// there. What the flushes can lose, with `spill` and `carry` the read's
 /// `Growth` and `total = 10^log10_total`:
 ///
-/// - *The scale.* The free start puts at most `max(1, indel_to_match +
+/// - *The scale.* The free start puts at most `max(1, insertion_to_match +
 ///   match_to_insertion) / h` into row 1 per row-0 column that feeds it
 ///   (`Start`), the first factor of `Growth::total`, and `rho` is `1 / h`
 ///   times the count of those columns. So a match or insertion cell of the
@@ -520,13 +521,15 @@ mod tests {
                 .map(|_| BaseQuality::from_byte(tc.draw_silent(gs::sampled_from(&pair))))
                 .collect()
         };
-        let (insertion, deletion, gap) = (quals(r), quals(r), quals(r));
-        let read = Read::new(
+        let (insertion, deletion) = (quals(r), quals(r));
+        let (insertion_gap, deletion_gap) = (quals(r), quals(r));
+        let read = Read::with_split_gaps(
             bases,
             &vec![BaseQuality::from_byte(60); r],
             &insertion,
             &deletion,
-            &gap,
+            &insertion_gap,
+            &deletion_gap,
             Strand::OT,
         )
         .expect("a valid read");
@@ -541,7 +544,7 @@ mod tests {
     }
 
     /// Steady qualities hand on exactly what they receive: every factor is
-    /// one but `spill`, the deletion run's `match_to_deletion / indel_to_match`,
+    /// one but `spill`, the deletion run's `match_to_deletion / deletion_to_match`,
     /// and the scan's bound says so too.
     #[test]
     fn steady_qualities_do_not_grow() {
@@ -554,9 +557,10 @@ mod tests {
         }
     }
 
-    /// Where the gap-continuation quality holds still, the bound from the
-    /// quality scans is at least the exact factors, every one of them: the
-    /// entry points skip the exact pass whenever the bound vouches.
+    /// Where the deletion continuation holds still, the bound from the
+    /// quality scans is at least the exact factors, every one of them,
+    /// whatever the insertion continuation does: the entry points skip the
+    /// exact pass whenever the bound vouches.
     #[hegel::test(test_cases = crate::pinned::cases(2048))]
     fn the_steady_bound_is_at_least_the_growth(tc: TestCase) {
         let r = tc.draw(gs::integers::<usize>().min_value(1).max_value(200));
@@ -567,13 +571,14 @@ mod tests {
                 .map(|_| BaseQuality::from_byte(tc.draw_silent(gs::sampled_from(&pair))))
                 .collect()
         };
-        let (insertion, deletion) = (quals(r), quals(r));
+        let (insertion, deletion, insertion_gap) = (quals(r), quals(r), quals(r));
         let gap = BaseQuality::from_byte(tc.draw(gs::sampled_from(&steps)));
-        let read = Read::new(
+        let read = Read::with_split_gaps(
             vec![Base::A; r],
             &vec![BaseQuality::from_byte(30); r],
             &insertion,
             &deletion,
+            &insertion_gap,
             &vec![gap; r],
             Strand::OT,
         )
@@ -586,21 +591,28 @@ mod tests {
         assert!(at_least(bound.carry, exact.carry), "{bound:?} against {exact:?}");
     }
 
-    /// A read with a gap-continuation quality that changes has no bound
-    /// from the scans; the entry points take the exact factors.
+    /// A read with a deletion continuation that changes has no bound from
+    /// the scans; the entry points take the exact factors. An insertion
+    /// continuation that changes keeps it.
     #[test]
     fn a_changing_gap_quality_has_no_scan_bound() {
         let q = BaseQuality::from_byte;
-        let read = Read::new(
-            vec![Base::A; 3],
-            &[q(30); 3],
-            &[q(20); 3],
-            &[q(20); 3],
-            &[q(10), q(10), q(2)],
-            Strand::OT,
-        )
-        .expect("a valid read");
-        assert!(read.growth_bound().is_none());
+        let read = |insertion_gap: &[BaseQuality], deletion_gap: &[BaseQuality]| {
+            Read::with_split_gaps(
+                vec![Base::A; 3],
+                &[q(30); 3],
+                &[q(20); 3],
+                &[q(20); 3],
+                insertion_gap,
+                deletion_gap,
+                Strand::OT,
+            )
+            .expect("a valid read")
+        };
+        let changing = [q(10), q(10), q(2)];
+        assert!(read(&changing, &changing).growth_bound().is_none());
+        assert!(read(&[q(10); 3], &changing).growth_bound().is_none());
+        assert!(read(&changing, &[q(10); 3]).growth_bound().is_some());
     }
 
     /// The floor a GPU score carries keeps exactly the scores `trusted`
@@ -617,9 +629,18 @@ mod tests {
                 .map(|_| BaseQuality::from_byte(tc.draw_silent(gs::sampled_from(&pair))))
                 .collect()
         };
-        let (insertion, deletion, gap) = (quals(r), quals(r), quals(r));
-        let read = Read::new(vec![Base::A; r], &quals(r), &insertion, &deletion, &gap, Strand::OT)
-            .expect("a valid read");
+        let (insertion, deletion) = (quals(r), quals(r));
+        let (insertion_gap, deletion_gap) = (quals(r), quals(r));
+        let read = Read::with_split_gaps(
+            vec![Base::A; r],
+            &quals(r),
+            &insertion,
+            &deletion,
+            &insertion_gap,
+            &deletion_gap,
+            Strand::OT,
+        )
+        .expect("a valid read");
         let width = tc.draw(gs::integers::<u32>().min_value(2).max_value(1024));
         let offset = tc.draw(gs::integers::<i32>().min_value(-600).max_value(600));
         let band = Band::new(width, offset).expect("a legal width");

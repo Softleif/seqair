@@ -31,6 +31,7 @@ pub fn mirror_strand(strand: Strand) -> Strand {
 /// match_to_insertion(k) * S_(k + 1)`, so `S_k = C_k + (gap_continuation(k) -
 /// match_to_insertion(k)) * S_(k + 1)`, summed from the read's end. The sums
 /// are kept relative to the whole read's likelihood, so nothing underflows.
+/// GATK has one gap continuation, so the read's two are taken to be equal.
 ///
 /// It is exact but for the haplotype's two ends, which make it an
 /// approximation for a read whose paths reach them: an inserted start cannot
@@ -51,11 +52,12 @@ pub fn without_leading_insertions(haplotype: &Haplotype, read: &Read) -> f64 {
             &read.base_quals()[k..],
             &read.insertion_quals()[k..],
             &read.deletion_quals()[k..],
-            &read.gap_quals()[k..],
+            &read.insertion_gap_quals()[k..],
             read.strand(),
         )
         .expect("a suffix of a valid read");
-        let continues = probability(read.gap_quals()[k]) - opens(read.insertion_quals()[k]);
+        let continues =
+            probability(read.insertion_gap_quals()[k]) - opens(read.insertion_quals()[k]);
         suffixes = 10f64.powf(score(&suffix) - whole) + continues * suffixes;
     }
     whole + (1.0 - opens(read.insertion_quals()[0]) * suffixes).log10()
@@ -291,6 +293,33 @@ pub fn derived_case(max_edits: usize) -> impl PrintableGenerator<Case> {
     derived_case_inner(max_edits).print_as_debug()
 }
 
+/// [`derived_case`] with gap qualities a tandem-repeat model gives: each
+/// base's insertion and deletion open (Q10-Q45) and continuation (Q1-Q10)
+/// drawn on its own, so the two continuations differ at most bases.
+pub fn split_gap_case() -> impl PrintableGenerator<Case> {
+    split_gap_case_inner().print_as_debug()
+}
+
+#[hegel::composite]
+fn split_gap_case_inner(tc: &TestCase) -> Case {
+    let case = tc.draw_silent(derived_case(4));
+    let n = case.read.len();
+    let [insertions, deletions] = [0; 2].map(|_| draw_quals(tc, 10, 45, n));
+    let [insertion_gaps, deletion_gaps] = [0; 2].map(|_| draw_quals(tc, 1, 10, n));
+    let Ok(read) = Read::with_split_gaps(
+        case.read.bases().to_vec(),
+        case.read.base_quals(),
+        &insertions,
+        &deletions,
+        &insertion_gaps,
+        &deletion_gaps,
+        case.read.strand(),
+    ) else {
+        tc.reject()
+    };
+    Case { read, ..case }
+}
+
 /// An unconstrained pair, for the bit-parity check: the band is allowed to miss
 /// the alignment entirely, because parity must hold there too.
 ///
@@ -303,9 +332,9 @@ pub fn arbitrary_case() -> impl PrintableGenerator<Case> {
 }
 
 /// A read cut from its haplotype whose deletions open easily (Q0-Q6) and
-/// run on (gap continuation Q0-Q2) while its insertions and mismatches are
-/// rare: a row's deletions outgrow its matches, which is what sets a row's
-/// scale by its deletions alone.
+/// run on (deletion continuation Q0-Q2) while its insertions and mismatches
+/// are rare: a row's deletions outgrow its matches, which is what sets a
+/// row's scale by its deletions alone. Its insertions continue at Q0-Q10.
 pub fn deletion_heavy_case() -> impl PrintableGenerator<Case> {
     deletion_heavy_case_inner().print_as_debug()
 }
@@ -322,9 +351,18 @@ fn deletion_heavy_case_inner(tc: &TestCase) -> Case {
     let quals = draw_quals(tc, 20, 60, n);
     let insertions = draw_quals(tc, 30, 60, n);
     let deletions = draw_quals(tc, 0, 6, n);
-    let gaps = draw_quals(tc, 0, 2, n);
+    let deletion_gaps = draw_quals(tc, 0, 2, n);
+    let insertion_gaps = draw_quals(tc, 0, 10, n);
     let strand = tc.draw_silent(any_strand());
-    let Ok(read) = Read::new(bases, &quals, &insertions, &deletions, &gaps, strand) else {
+    let Ok(read) = Read::with_split_gaps(
+        bases,
+        &quals,
+        &insertions,
+        &deletions,
+        &insertion_gaps,
+        &deletion_gaps,
+        strand,
+    ) else {
         tc.reject()
     };
     let betas = exactly(tc, any_probability(), hap.len());
@@ -339,14 +377,24 @@ fn arbitrary_case_inner(tc: &TestCase, lowest: u8, highest: u8) -> Case {
     let bases = exactly(tc, any_base_or_n(), len);
     let quals = draw_quals(tc, lowest, highest, bases.len());
     let gaps = draw_quals(tc, lowest, highest, bases.len());
+    // Half the reads continue their deletions at qualities of their own.
+    let deletion_gaps = if tc.draw_silent(gs::booleans()) {
+        draw_quals(tc, lowest, highest, bases.len())
+    } else {
+        gaps.clone()
+    };
     let strand = tc.draw_silent(any_strand());
     let offset = tc.draw_silent(gs::integers::<i32>().min_value(-20).max_value(39));
-    let Ok(read) = Read::new(bases, &quals, &gaps, &gaps, &gaps, strand) else { tc.reject() };
+    let Ok(read) =
+        Read::with_split_gaps(bases, &quals, &gaps, &gaps, &gaps, &deletion_gaps, strand)
+    else {
+        tc.reject()
+    };
     let betas = exactly(tc, any_probability(), hap.len());
     Case { haplotype: Haplotype::new(hap), read, offset, betas }
 }
 
-/// [`arbitrary_case`] with the insertion, deletion and gap-continuation
+/// [`arbitrary_case`] with the insertion, deletion and both gap-continuation
 /// qualities each the same at every base, as a caller with no per-base gap
 /// model has: the reads whose cells stay probabilities, so the trust floor is
 /// at its lowest and a flush it misses would show.
@@ -361,11 +409,20 @@ fn steady_case_inner(tc: &TestCase) -> Case {
     let len = tc.draw_silent(length(1, 69));
     let bases = exactly(tc, any_base_or_n(), len);
     let quals = draw_quals(tc, 0, 254, bases.len());
-    let [insertion, deletion, gap] =
-        [0; 3].map(|_| BaseQuality::from_byte(tc.draw_silent(gs::integers::<u8>().max_value(254))));
+    let [insertion, deletion, insertion_gap, deletion_gap] =
+        [0; 4].map(|_| BaseQuality::from_byte(tc.draw_silent(gs::integers::<u8>().max_value(254))));
     let strand = tc.draw_silent(any_strand());
     let offset = tc.draw_silent(gs::integers::<i32>().min_value(-20).max_value(39));
-    let Ok(read) = Read::uniform(bases, &quals, insertion, deletion, gap, strand) else {
+    let n = bases.len();
+    let Ok(read) = Read::with_split_gaps(
+        bases,
+        &quals,
+        &vec![insertion; n],
+        &vec![deletion; n],
+        &vec![insertion_gap; n],
+        &vec![deletion_gap; n],
+        strand,
+    ) else {
         tc.reject()
     };
     let betas = exactly(tc, any_probability(), hap.len());
@@ -378,12 +435,13 @@ pub fn mirror(case: &Case) -> Option<Case> {
     let bases: Vec<Base> = case.read.bases().iter().rev().map(|base| base.inverse()).collect();
     Some(Case {
         haplotype: case.haplotype.reverse_complement(),
-        read: Read::new(
+        read: Read::with_split_gaps(
             bases,
             &reversed(case.read.base_quals()),
             &reversed(case.read.insertion_quals()),
             &reversed(case.read.deletion_quals()),
-            &reversed(case.read.gap_quals()),
+            &reversed(case.read.insertion_gap_quals()),
+            &reversed(case.read.deletion_gap_quals()),
             mirror_strand(case.read.strand()),
         )
         .ok()?,
@@ -394,6 +452,24 @@ pub fn mirror(case: &Case) -> Option<Case> {
 
 fn reversed(quals: &[BaseQuality]) -> Vec<BaseQuality> {
     quals.iter().rev().copied().collect()
+}
+
+/// What compair's free start puts into a row-1 match cell per column, over
+/// `prior / h`: `insertion_to_match`, so that a read that begins with an
+/// insertion and its mirror, which ends with it, score alike. Row 0 makes it
+/// up with its deletion cell, which hands on nothing where a deletion never
+/// ends (`deletion_to_match = 0`); there it is what row 0's match or
+/// insertion cell hands on alone, the match cell where an insertion opens
+/// more easily than it continues.
+pub fn start_match(match_to_match: f64, match_to_insertion: f64, gap_i: f64, d2m: f64) -> f64 {
+    let i2m = 1.0 - gap_i;
+    if d2m > 0.0 || i2m == 0.0 {
+        i2m
+    } else if match_to_insertion <= gap_i {
+        match_to_insertion / gap_i * i2m
+    } else {
+        match_to_match
+    }
 }
 
 /// GATK's forward recurrence in `f64` over the whole matrix, with the prior
@@ -430,9 +506,10 @@ pub fn forward_with(
         let observation = read.observation(i - 1)?;
         let p_ins = quality(read.insertion_quals(), i - 1);
         let p_del = quality(read.deletion_quals(), i - 1);
-        let gap = quality(read.gap_quals(), i - 1);
+        let (gap_i, gap_d) =
+            (quality(read.insertion_gap_quals(), i - 1), quality(read.deletion_gap_quals(), i - 1));
         let m2m = 1.0 - (p_ins + p_del).min(1.0);
-        let i2m = 1.0 - gap;
+        let (i2m, d2m) = (1.0 - gap_i, 1.0 - gap_d);
         cur_m[0] = 0.0;
         cur_i[0] = 0.0;
         cur_d[0] = 0.0;
@@ -441,15 +518,15 @@ pub fn forward_with(
             let p = prior(site, observation);
             if i == 1 {
                 // The begin state: a free start at any column, into a match
-                // (paid for with `indel_to_match`) or an insertion.
-                cur_m[j] = p * init * i2m;
+                // (paid for with `insertion_to_match`) or an insertion.
+                cur_m[j] = p * init * start_match(m2m, p_ins, gap_i, d2m);
                 cur_i[j] = init * p_ins;
-                cur_d[j] = cur_m[j - 1] * p_del + cur_d[j - 1] * gap;
+                cur_d[j] = cur_m[j - 1] * p_del + cur_d[j - 1] * gap_d;
                 continue;
             }
-            cur_m[j] = p * (prev_m[j - 1] * m2m + prev_i[j - 1] * i2m + prev_d[j - 1] * i2m);
-            cur_i[j] = prev_m[j] * p_ins + prev_i[j] * gap;
-            cur_d[j] = cur_m[j - 1] * p_del + cur_d[j - 1] * gap;
+            cur_m[j] = p * (prev_m[j - 1] * m2m + prev_i[j - 1] * i2m + prev_d[j - 1] * d2m);
+            cur_i[j] = prev_m[j] * p_ins + prev_i[j] * gap_i;
+            cur_d[j] = cur_m[j - 1] * p_del + cur_d[j - 1] * gap_d;
         }
         core::mem::swap(&mut prev_m, &mut cur_m);
         core::mem::swap(&mut prev_i, &mut cur_i);

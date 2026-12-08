@@ -48,10 +48,10 @@ pub(crate) struct PairRecord {
     pub(crate) start: [f32; 3],
 }
 
-/// One read row as the shader reads it, twelve bytes.
+/// One read row as the shader reads it, sixteen bytes.
 ///
-/// The five transitions are not here: each is a function of the row's
-/// insertion, deletion and gap qualities, so the row carries those three
+/// The transitions are not here: each is a function of the row's insertion,
+/// deletion and two gap-continuation qualities, so the row carries those four
 /// bytes and the shader looks the transitions up in [`TRANSITIONS`]. Only the
 /// emission's two terms, which an `Emission` may derive from anything, are
 /// carried as values.
@@ -59,67 +59,65 @@ pub(crate) struct PairRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct RowRecord {
     /// The base selector (`0..4` for a known base, `4` for `N`) in the low
-    /// byte, then the insertion, deletion and gap-continuation quality bytes.
+    /// byte, then the insertion, deletion and insertion-continuation quality
+    /// bytes.
     pub(crate) packed: u32,
+    /// The deletion-continuation quality byte.
+    pub(crate) deletion_gap: u32,
     /// `(1 - eps) - eps / 3`, as in `banded::RowTracks`.
     pub(crate) spread: f32,
     pub(crate) mismatched: f32,
 }
 
 /// Offsets into [`TRANSITIONS`]: `match_to_match` by insertion and deletion
-/// quality, then the four one-quality transitions.
+/// quality, then the three one-quality transitions, then a gap exit's share
+/// (`Narrowed::insertion_share`) by its own and the other continuation's
+/// quality. `INDEL_TO_MATCH` at the higher of the two continuation qualities
+/// is `Narrowed::indel_to_match`, since the exit grows with the quality.
 pub(crate) const MATCH_TO_INSERTION: usize = 256 * 256;
 pub(crate) const MATCH_TO_DELETION: usize = MATCH_TO_INSERTION + 256;
 pub(crate) const INDEL_TO_MATCH: usize = MATCH_TO_DELETION + 256;
 pub(crate) const GAP_CONTINUATION: usize = INDEL_TO_MATCH + 256;
-const TRANSITION_TABLE: usize = GAP_CONTINUATION + 256;
+pub(crate) const EXIT_SHARE: usize = GAP_CONTINUATION + 256;
+const TRANSITION_TABLE: usize = EXIT_SHARE + 256 * 256;
 
 /// Every transition a read row can carry, narrowed to `f32` exactly as the
-/// CPU plans narrow `Read`'s: the same `Transition::from_qualities`, so a
-/// lookup is the value the CPU kernels use, bit for bit.
+/// CPU plans narrow `Read`'s: the same `Transition::narrowed`, so a lookup is
+/// the value the CPU kernels use, bit for bit.
 pub(crate) static TRANSITIONS: std::sync::LazyLock<Box<[f32]>> = std::sync::LazyLock::new(|| {
     let mut table = vec![0.0f32; TRANSITION_TABLE];
     let errors = ErrorTable::get();
-    for insertion in 0..=255u8 {
-        for deletion in 0..=255u8 {
-            let t = Transition::from_qualities(
-                errors,
-                BaseQuality::from_byte(insertion),
-                BaseQuality::from_byte(deletion),
-                BaseQuality::from_byte(0),
-            );
-            if let Some(slot) = table.get_mut(usize::from(insertion) * 256 + usize::from(deletion))
-            {
-                *slot = narrow(t.match_to_match);
+    let q = BaseQuality::from_byte;
+    for first in 0..=255u8 {
+        for second in 0..=255u8 {
+            let pair = usize::from(first) * 256 + usize::from(second);
+            let opens = Transition::from_qualities(errors, q(first), q(second), q(0), q(0));
+            if let Some(slot) = table.get_mut(pair) {
+                *slot = opens.narrowed().match_to_match;
+            }
+            let gaps = Transition::from_qualities(errors, q(0), q(0), q(first), q(second));
+            if let Some(slot) = table.get_mut(EXIT_SHARE + pair) {
+                *slot = gaps.narrowed().insertion_share;
             }
         }
     }
     for quality in 0..=255u8 {
-        let t = Transition::from_qualities(
-            errors,
-            BaseQuality::from_byte(quality),
-            BaseQuality::from_byte(quality),
-            BaseQuality::from_byte(quality),
-        );
+        let t = Transition::from_qualities(errors, q(quality), q(quality), q(quality), q(quality))
+            .narrowed();
         let at = usize::from(quality);
         for (offset, value) in [
             (MATCH_TO_INSERTION, t.match_to_insertion),
             (MATCH_TO_DELETION, t.match_to_deletion),
             (INDEL_TO_MATCH, t.indel_to_match),
-            (GAP_CONTINUATION, t.gap_continuation),
+            (GAP_CONTINUATION, t.insertion_continuation),
         ] {
             if let Some(slot) = table.get_mut(offset + at) {
-                *slot = narrow(value);
+                *slot = value;
             }
         }
     }
     table.into_boxed_slice()
 });
-
-#[allow(clippy::cast_possible_truncation, reason = "the f32 narrowing is the point of this kernel")]
-fn narrow(value: f64) -> f32 {
-    value as f32
-}
 
 /// Read bases have this many weight tracks per haplotype, one per known base.
 const TRACKS: usize = 4;
@@ -323,9 +321,13 @@ impl GpuPairs {
         let len = index_u32(read.len(), "read length")?;
         index_u32(self.rows.len() + read.len(), "read rows")?;
         self.rows.reserve(read.len());
-        let qualities =
-            read.insertion_quals().iter().zip(read.deletion_quals()).zip(read.gap_quals());
-        for (index, ((insertion, deletion), gap)) in qualities.enumerate() {
+        let qualities = read
+            .insertion_quals()
+            .iter()
+            .zip(read.deletion_quals())
+            .zip(read.insertion_gap_quals().iter().zip(read.deletion_gap_quals()));
+        for (index, ((insertion, deletion), (insertion_gap, deletion_gap))) in qualities.enumerate()
+        {
             let Some(observation) = read.observation(index) else {
                 return Err(GpuError::TooLarge { what: "read length" });
             };
@@ -338,9 +340,10 @@ impl GpuPairs {
             let packed = select
                 | u32::from(insertion.as_byte()) << 8
                 | u32::from(deletion.as_byte()) << 16
-                | u32::from(gap.as_byte()) << 24;
+                | u32::from(insertion_gap.as_byte()) << 24;
             self.rows.push(RowRecord {
                 packed,
+                deletion_gap: u32::from(deletion_gap.as_byte()),
                 spread: ((1.0 - eps) - eps / 3.0) as f32,
                 mismatched: (eps / 3.0) as f32,
             });

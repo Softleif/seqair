@@ -181,16 +181,19 @@ pub(crate) struct PairsBuffer {
 fn row_entry<E: Emission>(read: &Read, emission: &E, index: usize) -> Option<RowEntry> {
     let observation = read.observation(index)?;
     let eps = crate::emission::epsilon(emission, observation);
-    let t = read.transition(index)?;
+    let t = read.transition(index)?.narrowed();
     Some([
-        code(observation.base),
-        ((1.0 - eps) - eps / 3.0) as f32,
-        (eps / 3.0) as f32,
-        t.match_to_match as f32,
-        t.match_to_insertion as f32,
-        t.match_to_deletion as f32,
-        t.indel_to_match as f32,
-        t.gap_continuation as f32,
+        [
+            code(observation.base),
+            ((1.0 - eps) - eps / 3.0) as f32,
+            (eps / 3.0) as f32,
+            t.match_to_match,
+            t.match_to_insertion,
+            t.match_to_deletion,
+            t.insertion_continuation,
+            t.deletion_continuation,
+        ],
+        [t.indel_to_match, t.insertion_share, t.deletion_share, 0.0, 0.0, 0.0, 0.0, 0.0],
     ])
 }
 
@@ -378,7 +381,7 @@ pub(crate) struct PairsPlan {
     offset: i64,
     half_width: i64,
     /// Each read's rows, per call.
-    read_rows: Recent<usize, Window, RECENT_READS>,
+    read_rows: Recent<usize, RowEntry, RECENT_READS>,
     /// Each haplotype's columns, per strand, per call.
     haplotype_columns: Recent<(usize, Strand), Window, RECENT_HAPLOTYPES>,
     /// The band's columns of a lane whose haplotype is too long to derive
@@ -394,7 +397,7 @@ impl PairsPlan {
     }
 
     /// Lane `lane`'s row table: its read's rows `1..=r` at `0..r`.
-    fn rows(&self, lane: usize) -> &[Window] {
+    fn rows(&self, lane: usize) -> &[RowEntry] {
         match self.rows_from.get(lane).copied().flatten() {
             Some(slot) => self.read_rows.table(slot),
             None => &[],

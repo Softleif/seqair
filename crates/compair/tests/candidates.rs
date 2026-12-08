@@ -23,12 +23,13 @@ fn bits(scores: &[Log10Likelihood]) -> Vec<u64> {
 /// The same read on the other strand: the same bases and qualities, so only
 /// the column tracks a strand selects can tell the two apart.
 fn on_other_strand(read: &Read) -> Option<Read> {
-    Read::new(
+    Read::with_split_gaps(
         read.bases().to_vec(),
         read.base_quals(),
         read.insertion_quals(),
         read.deletion_quals(),
-        read.gap_quals(),
+        read.insertion_gap_quals(),
+        read.deletion_gap_quals(),
         mirror_strand(read.strand()),
     )
     .ok()
