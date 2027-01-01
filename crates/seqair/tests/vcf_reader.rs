@@ -327,7 +327,9 @@ fn check_against_noodles(name: &str) {
         assert_eq!(ids, their_ids, "{at}");
         assert_eq!(site.alleles().reference(), t.reference_bases().as_bytes(), "{at}");
         let alts: Vec<String> = site.alleles().alts().map(render_alt).collect();
-        assert_eq!(alts, t.alternate_bases().as_ref(), "{at}");
+        let their_alts: Vec<&str> =
+            t.alternate_bases().as_ref().iter().map(|a| a.as_deref().unwrap_or(".")).collect();
+        assert_eq!(alts, their_alts, "{at}");
         match (site.qual(), t.quality_score()) {
             (None, None) => {}
             (Some(a), Some(b)) => assert!(close(a, b), "{at}: QUAL {a} vs {b}"),

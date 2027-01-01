@@ -267,7 +267,8 @@ fn bcf_write_record_roundtrip(tc: TestCase) {
     assert_eq!(rec.reference_sequence_name(), "chr1");
     assert_eq!(rec.variant_start().map(|p| p.get()), Some(pos.as_u32() as usize), "POS");
     assert_eq!(rec.reference_bases(), alleles.ref_text().as_str(), "REF");
-    let alts: Vec<&str> = rec.alternate_bases().as_ref().iter().map(String::as_str).collect();
+    let alts: Vec<&str> =
+        rec.alternate_bases().as_ref().iter().map(|a| a.as_deref().unwrap_or(".")).collect();
     let alt_texts = alleles.alt_texts();
     let expected_alts: Vec<&str> = alt_texts.iter().map(|s| s.as_str()).collect();
     assert_eq!(alts, expected_alts, "ALT");
@@ -315,7 +316,8 @@ fn vcf_text_roundtrip_through_noodles(tc: TestCase) {
     assert_eq!(rec.reference_sequence_name(), "chr1");
     assert_eq!(rec.variant_start().map(|p| p.get()), Some(pos.as_u32() as usize), "POS");
     assert_eq!(rec.reference_bases(), alleles.ref_text().as_str(), "REF");
-    let alts: Vec<&str> = rec.alternate_bases().as_ref().iter().map(String::as_str).collect();
+    let alts: Vec<&str> =
+        rec.alternate_bases().as_ref().iter().map(|a| a.as_deref().unwrap_or(".")).collect();
     let alt_texts = alleles.alt_texts();
     let expected_alts: Vec<&str> = alt_texts.iter().map(|s| s.as_str()).collect();
     assert_eq!(alts, expected_alts, "ALT");

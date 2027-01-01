@@ -233,8 +233,12 @@ fn extract_fields(rec: &noodles::vcf::variant::RecordBuf) -> ParsedRecord {
         f.to_bits()
     });
     let ref_allele = rec.reference_bases().to_string();
-    let alt_alleles: Vec<String> =
-        rec.alternate_bases().as_ref().iter().map(|a| a.to_string()).collect();
+    let alt_alleles: Vec<String> = rec
+        .alternate_bases()
+        .as_ref()
+        .iter()
+        .map(|a| a.as_deref().unwrap_or(".").to_owned())
+        .collect();
 
     let filters = rec.filters();
     let is_pass = filters.as_ref().iter().any(|f| f == "PASS") && filters.as_ref().len() == 1;
