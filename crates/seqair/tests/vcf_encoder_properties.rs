@@ -100,7 +100,12 @@ fn parse_bcf_with_noodles(bcf_bytes: &[u8]) -> Vec<ParsedRecord> {
             f.to_bits()
         });
         let ref_allele = rec.reference_bases().to_string();
-        let alt_alleles: Vec<String> = rec.alternate_bases().as_ref().to_vec();
+        let alt_alleles: Vec<String> = rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.as_deref().unwrap_or(".").to_owned())
+            .collect();
         records.push(ParsedRecord { pos, ref_allele, alt_alleles, qual_bits: qual });
     }
     records

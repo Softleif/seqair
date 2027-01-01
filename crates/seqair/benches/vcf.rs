@@ -407,7 +407,9 @@ fn noodles_build_record(an: i32, i: u32, minimal: bool) -> noodles::vcf::variant
         .set_reference_sequence_name("chr1")
         .set_variant_start(pos)
         .set_reference_bases(std::str::from_utf8(ref_bytes).unwrap())
-        .set_alternate_bases(vcf::variant::record_buf::AlternateBases::from(alt_bases))
+        .set_alternate_bases(vcf::variant::record_buf::AlternateBases::from_iter(
+            alt_bases.into_iter().map(Some),
+        ))
         .set_quality_score(10.0 + (i % 50) as f32 * 2.0)
         .set_filters(filters)
         .set_info(info)

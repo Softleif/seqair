@@ -395,7 +395,12 @@ fn load_bcf(path: &Path) -> (Vec<(String, u64)>, Vec<Rec>) {
         let rec = result.unwrap();
         let contig = contig_index[rec.reference_sequence_name()];
         let pos = Pos1::new(rec.variant_start().unwrap().get() as u32).unwrap();
-        let alts: Vec<String> = rec.alternate_bases().as_ref().to_vec();
+        let alts: Vec<String> = rec
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.as_deref().unwrap_or(".").to_owned())
+            .collect();
         let alleles = alleles_of(rec.reference_bases(), &alts);
         let filters = rec
             .filters()
