@@ -677,6 +677,50 @@ pub(crate) fn find_bsize(extra: &[u8]) -> Option<u16> {
 #[allow(clippy::cast_possible_truncation, reason = "tests")]
 mod tests {
     use super::*;
+    use hegel::generators as gs;
+    use hegel::prelude::*;
+
+    /// A damaged stream leaves nothing behind in a decoder: over a run of
+    /// whole, bit-flipped and truncated streams, a reused decoder gives what
+    /// a fresh one gives for each, and the data of every whole one.
+    #[hegel::test]
+    fn a_reused_decoder_agrees_with_a_fresh_one(tc: TestCase) {
+        let mut reused = new_decoder();
+        for _ in 0..tc.draw(gs::integers::<usize>().min_value(2).max_value(8)) {
+            // A few symbols repeated make matches and dynamic blocks.
+            let seed = tc.draw(gs::binary().min_size(1).max_size(200));
+            let len = tc.draw(gs::integers::<usize>().max_value(MAX_BLOCK_SIZE));
+            let data: Vec<u8> =
+                (0..len).map(|i| seed.get((i ^ (i >> 5)) % seed.len()).copied().unwrap()).collect();
+            let level = tc.draw(gs::integers::<i32>().max_value(12).min_value(0));
+            let mut compressor =
+                libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level).unwrap());
+            let mut stream = vec![0; compressor.deflate_compress_bound(data.len())];
+            let n = compressor.deflate_compress(&data, &mut stream).unwrap();
+            stream.truncate(n);
+
+            let at = tc.draw(gs::integers::<usize>().max_value(n - 1));
+            let damage = tc.draw(gs::integers::<u8>().max_value(2));
+            match damage {
+                0 => {}
+                1 => {
+                    *stream.get_mut(at).unwrap() ^= 1 << tc.draw(gs::integers::<u8>().max_value(7))
+                }
+                _ => stream.truncate(at),
+            }
+
+            let (mut a, mut b) = (vec![0; len], vec![0; len]);
+            let got = inflate_whole(&mut reused, &stream, &mut a);
+            assert_eq!(got, inflate_whole(&mut new_decoder(), &stream, &mut b));
+            if let Ok(n) = got {
+                assert_eq!(a.get(..n), b.get(..n));
+            }
+            if damage == 0 {
+                assert_eq!(got, Ok(len));
+                assert_eq!(a, data);
+            }
+        }
+    }
 
     /// A stream that does not fit is an error and leaves nothing behind for
     /// the next one.
