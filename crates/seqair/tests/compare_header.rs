@@ -33,7 +33,7 @@ fn test_bam_path() -> &'static Path {
 // r[verify bgzf.bsize]
 // r[verify bgzf.decompression+2]
 // r[verify bgzf.read_exact]
-// r[verify bgzf.libdeflate]
+// r[verify bgzf.sirocco]
 #[test]
 fn header_matches_htslib() {
     let bam_path = test_bam_path();

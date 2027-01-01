@@ -10,6 +10,8 @@
 )]
 
 use super::{codec_scratch::CodecScratch, reader::CramError, varint};
+use crate::bam::bgzf;
+use sirocco::{Format, inflate::Decoder};
 
 /// Block content types as defined in the CRAM spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,13 +182,12 @@ fn parse_raw(buf: &[u8]) -> Result<(RawBlock<'_>, usize), CramError> {
     let crc_data = buf
         .get(crc_start..compressed_end)
         .ok_or_else(|| CramError::Truncated { context: "block CRC32 range" })?;
-    let mut crc = libdeflater::Crc::new();
-    crc.update(crc_data);
-    if crc.sum() != expected_crc {
+    let crc = crc32fast::hash(crc_data);
+    if crc != expected_crc {
         return Err(CramError::ChecksumMismatch {
             context: "block",
             expected: expected_crc,
-            found: crc.sum(),
+            found: crc,
         });
     }
 
@@ -221,10 +222,9 @@ fn decompress_block(
         0 => Ok(compressed.to_vec()),
         // r[impl cram.codec.gzip]
         1 => {
-            let mut decompressor = libdeflater::Decompressor::new();
+            let decoder = scratch.gzip.get_or_insert_with(|| Box::new(Decoder::new(Format::Gzip)));
             let mut output = vec![0u8; uncompressed_size];
-            let len = decompressor
-                .gzip_decompress(compressed, &mut output)
+            let len = bgzf::inflate_whole(decoder, compressed, &mut output)
                 .map_err(|source| CramError::GzipDecompressionFailed { source })?;
             output.truncate(len);
             Ok(output)

@@ -240,7 +240,7 @@ impl Corruption {
 
     /// The `BgzfError` variant name this corruption must produce.
     ///
-    /// A payload flip is the one that can land either way: libdeflate usually
+    /// A payload flip is the one that can land either way: sirocco usually
     /// rejects the stream outright (`DecompressionFailed`), but a flip that
     /// still decodes leaves the CRC to catch it.
     fn expected(self) -> &'static [&'static str] {

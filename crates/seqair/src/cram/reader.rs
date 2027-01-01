@@ -109,7 +109,7 @@ pub enum CramError {
     UnknownBlockContentType { content_type: u8 },
 
     #[error("gzip decompression failed in block")]
-    GzipDecompressionFailed { source: libdeflater::DecompressionError },
+    GzipDecompressionFailed { source: sirocco::inflate::Error },
 
     #[error("bzip2 decompression failed in block")]
     Bzip2DecompressionFailed { source: bz2ngrs::Error },

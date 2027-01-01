@@ -1,7 +1,7 @@
 //! Criterion benchmarks for BAM/BGZF reading, decoding, writing, and pileup.
 //!
 //! Compares seqair against htslib, noodles, and the bgzf crate.
-//! All libraries use libdeflate for BGZF decompression (fair comparison).
+//! The other libraries inflate with libdeflate, seqair with sirocco.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "benches")]
 #![allow(clippy::arithmetic_side_effects, reason = "benches")]
 #![allow(clippy::cast_possible_truncation, reason = "benches")]
@@ -30,7 +30,7 @@ const SPAN: RangeInclusive<Pos0> = RangeInclusive { start: START, last: END };
 
 // ---------------------------------------------------------------------------
 // Group 1: BGZF decompression throughput
-// Raw decompression comparison — all using libdeflate.
+// Raw decompression comparison.
 // ---------------------------------------------------------------------------
 
 fn bgzf_decompress(c: &mut Criterion) {

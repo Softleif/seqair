@@ -95,7 +95,7 @@ pub(crate) struct BlockCache {
     /// `seek(End)` per reader instead of per query), a decompressor, and the
     /// compressed window's allocation.
     file_size: Option<u64>,
-    decompressor: Option<libdeflater::Decompressor>,
+    decompressor: Option<Box<sirocco::inflate::Decoder>>,
     window: Vec<u8>,
 }
 
@@ -255,7 +255,7 @@ pub struct RegionBuf<'r, R: Read + Seek> {
     eof: bool,
     /// Created on the first block that needs inflating; a query served from
     /// the cache never pays for one.
-    decompressor: Option<libdeflater::Decompressor>,
+    decompressor: Option<Box<sirocco::inflate::Decoder>>,
     blocks_decompressed: u32,
     decompressed_bytes: u64,
     /// Blocks shared with the reader's other queries, when it lent one or
@@ -658,7 +658,7 @@ impl<'r, R: Read + Seek> RegionBuf<'r, R> {
 
             #[allow(clippy::indexing_slicing, reason = "footer_start ≤ remaining.len()")]
             let deflate_data = &remaining[..footer_start];
-            let decompressor = self.decompressor.get_or_insert_with(libdeflater::Decompressor::new);
+            let decompressor = self.decompressor.get_or_insert_with(bgzf::new_decoder);
 
             // r[impl region_buf.empty_block]
             // An empty block (the EOF marker, or one mid-file) holds no data:

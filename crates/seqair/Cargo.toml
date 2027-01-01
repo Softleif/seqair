@@ -41,7 +41,8 @@ seqair-types = { version = "0.4.2", path = "../seqair-types", default-features =
 indexmap = "2"
 itoa = "1"
 # used for non-streaming gzip
-libdeflater = "1.26.1"
+sirocco = "0.4.3"
+crc32fast = "1.5"
 # `BgzfStream` inflates on a rayon pool, its own or one shared with the caller.
 rayon-core = "1.13"
 rustc-hash = "2.1.3"
@@ -64,6 +65,8 @@ hegeltest = { workspace = true }
 # Makes bzip2 test inputs and is the oracle for the reference decoder.
 bzip2 = "0.6.1"
 tempfile = "3.27.0"
+# Compresses and checksums test inputs, independently of sirocco.
+libdeflater = "1.26.1"
 libc = "0.2"
 criterion = { version = "0.8", features = ["html_reports"] }
 

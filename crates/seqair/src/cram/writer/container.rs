@@ -11,6 +11,10 @@ use crate::cram::varint::{decode_itf8, write_itf8, write_ltf8};
 use crate::io::CompressionLevel;
 use crate::reader::Tid;
 use rustc_hash::FxHashMap;
+use sirocco::{
+    Format,
+    deflate::{Encoder, Flush, compress_bound},
+};
 use std::sync::Arc;
 
 /// Every entry of [`arith::PROFILE`].
@@ -909,9 +913,8 @@ pub(super) struct Assembled {
 }
 
 fn push_crc(out: &mut Vec<u8>, from: usize) {
-    let mut crc = libdeflater::Crc::new();
-    crc.update(out.get(from..).unwrap_or_default());
-    out.extend_from_slice(&crc.sum().to_le_bytes());
+    let crc = crc32fast::hash(out.get(from..).unwrap_or_default());
+    out.extend_from_slice(&crc.to_le_bytes());
 }
 
 /// What a block holds, for the codecs it is tried with.
@@ -931,7 +934,7 @@ pub(super) enum Content<'a> {
 pub(super) struct Codecs {
     level: CompressionLevel,
     version: CramVersion,
-    gzip: libdeflater::Compressor,
+    gzip: Box<Encoder>,
     scratch: Vec<u8>,
     metrics: Arc<Metrics>,
 }
@@ -977,15 +980,7 @@ impl Codecs {
         version: CramVersion,
         metrics: Arc<Metrics>,
     ) -> Self {
-        let gzip_level = libdeflater::CompressionLvl::new(i32::from(level.get()))
-            .unwrap_or_else(|_| libdeflater::CompressionLvl::default());
-        Self {
-            level,
-            version,
-            gzip: libdeflater::Compressor::new(gzip_level),
-            scratch: Vec::new(),
-            metrics,
-        }
+        Self { level, version, gzip: level.encoder(Format::Gzip), scratch: Vec::new(), metrics }
     }
 
     // r[impl cram_writer.profile]
@@ -1027,9 +1022,15 @@ impl Codecs {
         match method {
             Method::Raw => None,
             Method::Gzip => {
-                self.scratch.resize(self.gzip.gzip_compress_bound(data.len()), 0);
-                let n = self.gzip.gzip_compress(data, &mut self.scratch).ok()?;
-                Some((1, self.scratch.get(..n)?.to_vec()))
+                self.scratch.resize(compress_bound(Format::Gzip, data.len()), 0);
+                let gzip = self.gzip.compress(data, &mut self.scratch, Flush::Finish);
+                let (done, bytes) = (gzip.done, gzip.output.to_vec());
+                if !done {
+                    // Never so: `compress_bound` holds any stream.
+                    self.gzip.reset();
+                    return None;
+                }
+                Some((1, bytes))
             }
             Method::Rans4x8Order0 => Some((4, rans::encode(data, rans::Order::Zero)?)),
             Method::Rans4x8Order1 => Some((4, rans::encode(data, rans::Order::One)?)),

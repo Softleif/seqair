@@ -125,7 +125,7 @@ The within-block offset MUST fit in `u16` (0–65535), matching the BGZF specifi
 ### Decompression
 
 r[fasta.bgzf.decompress]
-The reader MUST decompress BGZF blocks using the same libdeflater-based decompression as the BAM reader, including CRC32 verification.
+The reader MUST decompress BGZF blocks using the same sirocco-based decompression as the BAM reader, including CRC32 verification.
 
 r[fasta.bgzf.sequential_read]
 For a fetch spanning multiple BGZF blocks, the reader MUST read and decompress blocks sequentially from the starting block until all requested bytes are obtained. Since FASTA fetches are contiguous byte ranges (unlike BAM which has disjoint index chunks), a simple sequential scan suffices.

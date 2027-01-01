@@ -1,8 +1,12 @@
 //! Front-to-back BGZF decoding from any [`Read`], with optional read-ahead
 //! inflation on worker threads. See `r[bgzf.stream]`.
 
-use super::{BgzfError, DataBlock, Frame, VirtualOffset, inflate_into, read_frame, resize_uninit};
+use super::{
+    BgzfError, DataBlock, Frame, VirtualOffset, inflate_into, new_decoder, read_frame,
+    resize_uninit,
+};
 use rayon_core::ThreadPool;
+use sirocco::inflate::Decoder;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -282,7 +286,7 @@ const BATCHES_PER_THREAD: usize = 2;
 
 thread_local! {
     /// Each pool thread's decompressor, kept between batches.
-    static DECOMPRESSOR: RefCell<Option<libdeflater::Decompressor>> = const { RefCell::new(None) };
+    static DECOMPRESSOR: RefCell<Option<Box<Decoder>>> = const { RefCell::new(None) };
 }
 
 /// Inflate a batch on a pool thread and send it back. A panic (there should
@@ -301,7 +305,7 @@ fn inflate_job(
     }
     let inflated = panic::catch_unwind(AssertUnwindSafe(|| {
         DECOMPRESSOR.with_borrow_mut(|d| {
-            let d = d.get_or_insert_with(libdeflater::Decompressor::new);
+            let d = d.get_or_insert_with(new_decoder);
             inflate_batch(d, &compressed, &blocks, out)
         })
     }));
@@ -315,7 +319,7 @@ fn inflate_job(
 /// Inflate `blocks`, in order, into `out` (replacing its contents). A block
 /// that fails ends the batch: the blocks before it are kept.
 fn inflate_batch(
-    decompressor: &mut libdeflater::Decompressor,
+    decompressor: &mut Decoder,
     compressed: &[u8],
     blocks: &[DataBlock],
     mut out: Vec<u8>,
@@ -383,7 +387,7 @@ pub struct BgzfStream<R> {
     /// Set by the first error; every later read is [`BgzfError::Poisoned`].
     failed: bool,
     eof_marker: EofMarker,
-    decompressor: libdeflater::Decompressor,
+    decompressor: Box<Decoder>,
     /// Batches read so far.
     batches: u64,
     /// Buffers to reuse for compressed batches.
@@ -433,7 +437,7 @@ impl<R: Read> BgzfStream<R> {
             deferred: None,
             failed: false,
             eof_marker,
-            decompressor: libdeflater::Decompressor::new(),
+            decompressor: new_decoder(),
             batches: 0,
             spare: Vec::new(),
             pool,

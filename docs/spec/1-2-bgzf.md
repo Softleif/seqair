@@ -17,7 +17,7 @@ r[bgzf.bsize]
 The extra field MUST contain a `BC` subfield (SI1=0x42, SI2=0x43) with SLEN=2 whose value is the total block size minus one (BSIZE). The total compressed block size is `BSIZE + 1`.
 
 r[bgzf.decompression+2]
-Each block's DEFLATE payload MUST be decompressed independently. The last 8 bytes of the block are the gzip footer: a CRC32 checksum (4 bytes) followed by the uncompressed size ISIZE (4 bytes), both little-endian. Decompression MUST produce exactly ISIZE bytes; a payload that inflates to fewer MUST fail with `BgzfError::SizeMismatch` (one that would inflate to more already fails in libdeflate, whose output buffer is ISIZE bytes).
+Each block's DEFLATE payload MUST be decompressed independently. The last 8 bytes of the block are the gzip footer: a CRC32 checksum (4 bytes) followed by the uncompressed size ISIZE (4 bytes), both little-endian. Decompression MUST produce exactly ISIZE bytes; a payload that inflates to fewer MUST fail with `BgzfError::SizeMismatch` (one that would inflate to more already fails in the decoder, whose output buffer is ISIZE bytes).
 
 r[bgzf.max_block_size]
 BGZF blocks MUST NOT exceed 65536 bytes uncompressed. If the ISIZE footer field claims a larger value, the reader MUST return an error rather than allocating an unbounded buffer.
@@ -58,8 +58,8 @@ The reader MUST support reading an exact number of bytes, transparently crossing
 r[bgzf.read_partial]
 The reader MUST support partial reads (up to N bytes) returning the actual count, returning 0 at EOF.
 
-r[bgzf.libdeflate]
-Decompression SHOULD use the `libdeflater` crate (Rust bindings to the libdeflate C library) for performance parity with htslib's libdeflate usage. libdeflate provides hardware-accelerated DEFLATE decompression and CRC32 computation.
+r[bgzf.sirocco]
+Decompression SHOULD use the `sirocco` crate, a pure-Rust DEFLATE codec at least as fast on BAM, BCF and VCF blocks as the libdeflate that htslib uses, and the `crc32fast` crate for CRC32.
 
 ## Streaming (no index, no seeking)
 
@@ -123,10 +123,10 @@ r[bgzf.writer.block_size]
 A block MUST hold at most 65280 (`0xff00`) uncompressed bytes — htslib's `BGZF_BLOCK_SIZE`. The whole block, gzip header and footer included, must fit in 65536 bytes (BSIZE is a u16 of size − 1), and data that does not compress is *stored*: 65536 bytes would need 65546 bytes of DEFLATE plus 26 of framing, which does not fit, so every level-0 file and every block of random bytes would fail to write. 65280 leaves room for the worst case; it is the limit htslib writes with. Should a block still not fit, the writer MUST fail with `BgzfError::BlockTooLarge` carrying the block's size — a writer-side error, never a reader-side one such as `CorruptHeader`.
 
 r[bgzf.writer.compression]
-Compression MUST use the `libdeflater` crate (matching the reader's decompression backend) with configurable compression level. The default compression level SHOULD be 6 (matching htslib's default).
+Compression MUST use the `sirocco` crate (matching the reader's decompression backend) with configurable compression level. The default compression level SHOULD be 6 (matching htslib's default).
 
-r[bgzf.writer.compression_level]
-A compression level MUST be a `CompressionLevel`, one variant per level libdeflate accepts (0, stored, through 12), so a writer cannot be handed a level it would quietly replace with another. `CompressionLevel::try_from(i32)` MUST accept exactly 0..=12 and fail with `BgzfError::InvalidCompressionLevel { level }` otherwise; `get()` MUST give the number back. The default MUST be level 6.
+r[bgzf.writer.compression_level+2]
+A compression level MUST be a `CompressionLevel`, one variant per level sirocco accepts (zlib's: 0, stored, through 9), so a writer cannot be handed a level it would quietly replace with another. `CompressionLevel::try_from(i32)` MUST accept exactly 0..=9 and fail with `BgzfError::InvalidCompressionLevel { level }` otherwise; `get()` MUST give the number back. The default MUST be level 6.
 
 r[bgzf.writer.single_write]
 Each block SHOULD be assembled contiguously — header, DEFLATE payload, footer — in one buffer that is allocated once, at the largest size a block can compress to, and never zero-filled again, and it SHOULD reach the inner stream as a single `write_all`. The payload is compressed straight into its place after the header. An unbuffered sink (rastair hands the VCF writer a `Box<dyn Write>` over a file) otherwise pays four `write` calls per block, and a per-block zero fill of the compressed buffer is 64 KiB of memset that the compressor overwrites anyway.
@@ -135,7 +135,7 @@ r[bgzf.writer.parallel+3]
 The BAM and VCF/BCF writers MAY compress BGZF blocks as jobs on a rayon pool: with `compression_threads(n)` on a pool of `n` threads of the writer's own, which it starts with its stream (`seqair-bgzf-N`) and which runs nothing else, so the writer uses at most `n` threads besides the calling one and no other job can hold a block back; with `compression_threads_in(n, pool)` on `pool`, shared with the caller's work; with `n = 0` (the default) on the calling thread. A pool that fails to start MUST fail the writer's construction with `BgzfError::CompressionPool`. On a shared pool a block waits behind the pool's other jobs, and a job that blocks until the writer has written (a producer on a bounded channel to the writing thread) can stop the writer for good: the caller shares a pool only with work that does not wait for the writer. The calling thread keeps producing uncompressed data, hands each full block to a job, and writes finished blocks to the inner stream strictly in block order. At most a small multiple of `n` blocks MAY be outstanding, so memory stays bounded when the sink is slower than the pool. Writing from one of the shared pool's own threads MUST NOT deadlock, even on a pool of one thread: while it waits for a block, the writing thread runs the pool's queued jobs, as `r[bgzf.stream.shared_pool]` says for reading. A block that fails to compress or write poisons the stream: every later write, flush or finish MUST return an error rather than wait for that block, and dropping the writer MUST NOT block on it. Otherwise `finish` and drop MUST write every block before they return.
 
 r[bgzf.writer.parallel.identical_output]
-Parallel compression MUST produce the same bytes as the single-threaded writer at the same level. Block boundaries depend only on the uncompressed data and the `flush_if_needed` calls, never on compressed sizes or timing, and every worker compresses at the writer's level with the same libdeflate settings.
+Parallel compression MUST produce the same bytes as the single-threaded writer at the same level. Block boundaries depend only on the uncompressed data and the `flush_if_needed` calls, never on compressed sizes or timing, and every worker compresses at the writer's level with the same sirocco settings.
 
 r[bgzf.writer.parallel.index_offsets]
 A block's file offset is only known once every earlier block is compressed, so index co-production MUST NOT wait for it per record. The parallel writer hands out *index offsets* instead — the current block's sequence number where a virtual offset has the block's file offset, `(block_number << 16) | within_block` — which order exactly as the virtual offsets do. The writer MUST record every written block's file offset, and `finish` MUST, once all blocks are written, translate every offset the index builder holds to its virtual offset (the pseudo-bin's mapped/unmapped counts are not offsets and MUST be left alone). The resulting index MUST be byte-identical to the one the single-threaded writer co-produces. Before translation an index offset carries order and block identity only, not distance: the index builder MUST NOT derive anything from how far apart two offsets are — htslib's merging of chunks that lie within `HTS_MIN_MARKER_DIST` compressed bytes of each other is the obvious example — until after `finish` has translated them, or the parallel writer's index silently differs from the serial one's.

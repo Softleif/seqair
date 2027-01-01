@@ -39,6 +39,7 @@ use seqair::vcf::{
     Ready, VcfHeader, Writer,
 };
 use seqair_types::{Base, Pos0, Pos1, SmallVec, SmolStr};
+use sirocco::deflate::{Encoder, Flush, Level};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -724,22 +725,24 @@ fn bam_htslib(args: &[String]) {
     });
 }
 
-// ── libdeflate level sweep ──────────────────────────────────────────────
+// ── DEFLATE level sweep ─────────────────────────────────────────────────
 
-/// Compress an uncompressed stream in BGZF-sized blocks at every libdeflate
+/// Compress an uncompressed stream in BGZF-sized blocks at every sirocco
 /// level; print compressed size and single-thread CPU time.
 fn levels(args: &[String]) {
     let data = std::fs::read(&args[2]).unwrap();
     let block: usize = args.get(3).map_or(65536, |s| s.parse().unwrap());
     let mut out = vec![0u8; 2 * block];
     println!("{} bytes, {block}-byte blocks", data.len());
-    let max: i32 = args.get(4).map_or(9, |s| s.parse().unwrap());
+    let max: u8 = args.get(4).map_or(9, |s| s.parse().unwrap());
     for level in 0..=max {
-        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level).unwrap());
+        let mut c = Encoder::new(sirocco::Format::Deflate, Level::new(level));
         let mut total = 0usize;
         let c0 = cpu_seconds();
         for chunk in data.chunks(block) {
-            total += c.deflate_compress(chunk, &mut out).unwrap() + 26;
+            let p = c.compress(chunk, &mut out, Flush::Finish);
+            assert!(p.done);
+            total += p.output.len() + 26;
         }
         let cpu = cpu_seconds() - c0;
         println!(
