@@ -89,7 +89,10 @@ fn l_text_dictionaries(bcf: &Path) -> (Dictionary, Dictionary) {
         let idx = &line[line.rfind(",IDX=").unwrap() + 5..];
         let idx = &idx[..idx.find(|c: char| !c.is_ascii_digit()).unwrap()];
         let previous = dict.insert(id.to_owned(), idx.parse().unwrap());
-        assert!(previous.is_none_or(|p| p == idx.parse().unwrap()), "{id} twice in {line}");
+        assert!(
+            previous.is_none_or(|p| p == idx.parse::<usize>().unwrap()),
+            "{id} twice in {line}"
+        );
     }
     (fields, contigs)
 }
