@@ -1792,7 +1792,7 @@ checksum = "9b571e3012fe68056d6ee5be31408c81fc293745b23a3d1cfe4a99763fe053f9"
 dependencies = [
  "noodles-bam",
  "noodles-bcf",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-cram",
  "noodles-fasta",
@@ -1810,7 +1810,7 @@ dependencies = [
  "bstr",
  "indexmap",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-csi",
  "noodles-sam",
@@ -1824,7 +1824,7 @@ checksum = "ac7bced31a04cf521fa820c0260626d804ecd28258bea852b9b2f43c7a3680aa"
 dependencies = [
  "indexmap",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-csi",
  "noodles-vcf",
@@ -1838,8 +1838,20 @@ checksum = "49afecf3d87ea6d470322baba6023f3304aaa63f399cf9cc19f27e68e6f6a4e0"
 dependencies = [
  "bytes",
  "crossbeam-channel",
- "libdeflater",
  "rayon",
+ "zlib-rs",
+]
+
+[[package]]
+name = "noodles-bgzf"
+version = "0.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10805729505b2f6d378b045a47ef1bd4c2f52e343e263447a7b0e7901a60eba6"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "crossbeam-channel",
+ "libdeflater",
  "zlib-rs",
 ]
 
@@ -1881,7 +1893,7 @@ dependencies = [
  "bit-vec 0.10.2",
  "bstr",
  "indexmap",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
 ]
 
@@ -1893,7 +1905,7 @@ checksum = "618a72cc0b3a8ebfce6bc45f84bd9d903ce4d5fd7eb3c9fb756e34a9c4e5773d"
 dependencies = [
  "bstr",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
 ]
 
@@ -1918,7 +1930,7 @@ dependencies = [
  "indexmap",
  "lexical-core",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-csi",
 ]
@@ -1931,7 +1943,7 @@ checksum = "1989354cd7a0992541adb8bb75d4fdf61a3c22a00db788896a83398238ebd3d4"
 dependencies = [
  "bstr",
  "indexmap",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-csi",
 ]
@@ -1945,7 +1957,7 @@ dependencies = [
  "bstr",
  "flate2",
  "noodles-bam",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-cram",
  "noodles-csi",
@@ -1961,7 +1973,7 @@ checksum = "e5c7f3f07c58280d3e79514ce76dec560fa09e62dd285a3ede4f34ef0fd6672c"
 dependencies = [
  "indexmap",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.53.0",
  "noodles-core",
  "noodles-csi",
  "noodles-tabix",
@@ -2631,7 +2643,7 @@ dependencies = [
  "md5",
  "needletail",
  "noodles",
- "noodles-bgzf",
+ "noodles-bgzf 0.55.0",
  "noodles-util",
  "rayon-core",
  "rust-htslib",
