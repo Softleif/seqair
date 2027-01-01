@@ -60,9 +60,9 @@ enum Content {
     Mixed,
 }
 
-/// A libdeflate level, 0 (store only) through 12.
+/// A level, 0 (store only) through 9.
 fn arb_level() -> impl PrintableGenerator<i32> {
-    gs::integers::<i32>().min_value(0).max_value(12)
+    gs::integers::<i32>().min_value(0).max_value(9)
 }
 
 /// A run of writes, each one a record as far as the writer is concerned.
@@ -133,7 +133,7 @@ fn noise_bytes(seed: u64, len: usize) -> Vec<u8> {
 /// the block has room first, then record where the write will land.
 fn write_all(writes: &[Vec<u8>], level: i32, flush_first: bool) -> (Vec<u8>, Vec<u64>) {
     let mut out = Vec::new();
-    let level = CompressionLevel::try_from(level).expect("arb_level draws 0..=12");
+    let level = CompressionLevel::try_from(level).expect("arb_level draws 0..=9");
     let mut writer = BgzfWriter::with_compression_level(&mut out, level);
     let mut offsets = Vec::with_capacity(writes.len());
 

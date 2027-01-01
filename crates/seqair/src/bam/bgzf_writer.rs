@@ -1,5 +1,5 @@
 //! BGZF block writer. [`BgzfWriter`] compresses data into independent BGZF blocks
-//! via libdeflate, tracking virtual offsets for index co-production.
+//! via sirocco, tracking virtual offsets for index co-production.
 //!
 //! ```
 //! use seqair::io::{BgzfWriter, VirtualOffset};
@@ -22,6 +22,10 @@
 use super::bgzf::{BgzfError, Pool, SharedPool, VirtualOffset};
 use crate::io::IndexBuilder;
 use rayon_core::{ThreadPool, ThreadPoolBuilder};
+use sirocco::{
+    Format,
+    deflate::{Encoder, Flush, Level, compress_bound},
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -30,9 +34,9 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, mpsc};
 use tracing::warn;
 
-// r[impl bgzf.writer.compression_level]
-/// A BGZF compression level: libdeflate's 0 (stored, no compression) through
-/// 12 (smallest output, slowest). The default is 6, as in htslib; 1 is the
+// r[impl bgzf.writer.compression_level+2]
+/// A BGZF compression level: zlib's 0 (stored, no compression) through
+/// 9 (smallest output, slowest). The default is 6, as in htslib; 1 is the
 /// usual choice for intermediate files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -49,20 +53,18 @@ pub enum CompressionLevel {
     Level7 = 7,
     Level8 = 8,
     Level9 = 9,
-    Level10 = 10,
-    Level11 = 11,
-    Level12 = 12,
 }
 
 impl CompressionLevel {
-    /// The level as a number, 0 through 12.
+    /// The level as a number, 0 through 9.
     pub const fn get(self) -> u8 {
         self as u8
     }
 
-    fn libdeflate(self) -> libdeflater::CompressionLvl {
-        // Every level is one libdeflate accepts, so the fallback is never taken.
-        libdeflater::CompressionLvl::new(i32::from(self.get())).unwrap_or_default()
+    /// An encoder of `format` at this level. Boxed: it is 6 KB besides its
+    /// tables.
+    pub(crate) fn encoder(self, format: Format) -> Box<Encoder> {
+        Box::new(Encoder::new(format, Level::new(self.get())))
     }
 }
 
@@ -70,7 +72,7 @@ impl TryFrom<i32> for CompressionLevel {
     type Error = BgzfError;
 
     /// # Errors
-    /// [`BgzfError::InvalidCompressionLevel`] outside 0..=12.
+    /// [`BgzfError::InvalidCompressionLevel`] outside 0..=9.
     fn try_from(level: i32) -> Result<Self, Self::Error> {
         Ok(match level {
             0 => Self::Level0,
@@ -83,9 +85,6 @@ impl TryFrom<i32> for CompressionLevel {
             7 => Self::Level7,
             8 => Self::Level8,
             9 => Self::Level9,
-            10 => Self::Level10,
-            11 => Self::Level11,
-            12 => Self::Level12,
             _ => return Err(BgzfError::InvalidCompressionLevel { level }),
         })
     }
@@ -107,21 +106,15 @@ const FOOTER_LEN: usize = 8;
 /// Largest whole block, framing included: BSIZE is a u16 holding size − 1.
 const MAX_BLOCK_LEN: usize = 1 << 16;
 
-/// libdeflate's worst case for `n` input bytes, as
-/// `libdeflate_deflate_compress_bound` computes it: all stored blocks, each of
-/// at least 5000 bytes and with 5 bytes of framing.
+/// Length of a buffer that holds any block a full buffer can compress to, at
+/// any level: header, worst-case payload, footer.
 #[allow(clippy::arithmetic_side_effects, reason = "const-evaluated; overflow fails the build")]
-const fn deflate_bound(n: usize) -> usize {
-    let blocks = n.div_ceil(5000);
-    n + 5 * if blocks == 0 { 1 } else { blocks }
-}
+const WORST_BLOCK_LEN: usize =
+    HEADER_LEN + compress_bound(Format::Deflate, MAX_UNCOMPRESSED_SIZE) + FOOTER_LEN;
 
 // r[impl bgzf.writer.block_size]
-// Whatever the data and level, a full buffer compresses into a block that fits.
-const _: () = assert!(
-    HEADER_LEN + deflate_bound(MAX_UNCOMPRESSED_SIZE) + FOOTER_LEN <= MAX_BLOCK_LEN,
-    "a full block's worst case must fit in 64 KiB"
-);
+const _: () =
+    assert!(WORST_BLOCK_LEN <= MAX_BLOCK_LEN, "a full block's worst case must fit in 64 KiB");
 
 /// BGZF header template: gzip magic + DEFLATE + FEXTRA, then BC subfield.
 /// Bytes 16-17 (BSIZE) are filled per block.
@@ -147,31 +140,27 @@ const EOF_BLOCK: [u8; 28] = [
     0x00, 0x00, 0x00, 0x00, // ISIZE = 0
 ];
 
-/// Length of a buffer that holds any block `compressor` can produce from a
-/// full buffer: header, worst-case payload, footer.
-fn max_block_len(compressor: &mut libdeflater::Compressor) -> usize {
-    HEADER_LEN
-        .saturating_add(compressor.deflate_compress_bound(MAX_UNCOMPRESSED_SIZE))
-        .saturating_add(FOOTER_LEN)
-}
-
 // r[impl bgzf.writer.single_write]
 /// Compress `data` into one complete BGZF block at the front of `block` —
 /// the payload straight after the header, then the footer — and return the
-/// block's length. `block` must be at least [`max_block_len`] long.
+/// block's length. `block` must be at least [`WORST_BLOCK_LEN`] long.
 fn compress_block(
-    compressor: &mut libdeflater::Compressor,
+    encoder: &mut Encoder,
     data: &[u8],
     block: &mut [u8],
 ) -> Result<usize, BgzfError> {
     let payload_end = block.len().saturating_sub(FOOTER_LEN);
     let payload = block.get_mut(HEADER_LEN..payload_end).ok_or(BgzfError::CorruptHeader)?;
-    let compressed_len = compressor
-        .deflate_compress(data, payload)
-        .map_err(|source| BgzfError::CompressionFailed { source })?;
+    let progress = encoder.compress(data, payload, Flush::Finish);
+    let (done, compressed_len) = (progress.done, progress.output.len());
+    if !done {
+        // `block` was too short. The stream is still open; the next call must
+        // not continue it.
+        encoder.reset();
+        return Err(BgzfError::CompressionFailed);
+    }
 
-    let mut crc = libdeflater::Crc::new();
-    crc.update(data);
+    let crc = crc32fast::hash(data);
     let isize_val = u32::try_from(data.len()).map_err(|_| BgzfError::CorruptHeader)?;
 
     // total = header(18) + compressed_len + footer(8); BSIZE = total - 1
@@ -193,7 +182,7 @@ fn compress_block(
     }
     let footer = block.get_mut(footer_start..total_block_size).ok_or(BgzfError::CorruptHeader)?;
     let (crc_bytes, isize_bytes) = footer.split_at_mut(4);
-    crc_bytes.copy_from_slice(&crc.sum().to_le_bytes());
+    crc_bytes.copy_from_slice(&crc.to_le_bytes());
     isize_bytes.copy_from_slice(&isize_val.to_le_bytes());
     Ok(total_block_size)
 }
@@ -215,7 +204,7 @@ pub struct BgzfWriter<W: Write> {
     /// Sized once for the largest payload a full buffer can compress to and
     /// never shrunk, so no block pays for zero-filling it.
     block: Vec<u8>,
-    compressor: libdeflater::Compressor,
+    encoder: Box<Encoder>,
     /// Compressed file offset of the current (not yet flushed) block.
     block_offset: u64,
 }
@@ -228,13 +217,11 @@ impl<W: Write> BgzfWriter<W> {
 
     /// Create a new BGZF writer at `level`.
     pub fn with_compression_level(inner: W, level: CompressionLevel) -> Self {
-        let mut compressor = libdeflater::Compressor::new(level.libdeflate());
-        let block_len = max_block_len(&mut compressor);
         Self {
             inner: Some(inner),
             buf: Vec::with_capacity(MAX_UNCOMPRESSED_SIZE),
-            block: vec![0; block_len],
-            compressor,
+            block: vec![0; WORST_BLOCK_LEN],
+            encoder: level.encoder(Format::Deflate),
             block_offset: 0,
         }
     }
@@ -309,7 +296,7 @@ impl<W: Write> BgzfWriter<W> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let total_block_size = compress_block(&mut self.compressor, &self.buf, &mut self.block)?;
+        let total_block_size = compress_block(&mut self.encoder, &self.buf, &mut self.block)?;
         let block = self.block.get(..total_block_size).ok_or(BgzfError::CorruptHeader)?;
         let w = self.inner.as_mut().ok_or(BgzfError::AlreadyFinished)?;
         w.write_all(block).map_err(|source| BgzfError::WriteFailed { source })?;
@@ -368,23 +355,22 @@ struct Done {
 }
 
 thread_local! {
-    /// Each pool thread's compressor and its level, kept between blocks.
-    static COMPRESSOR: RefCell<Option<(CompressionLevel, libdeflater::Compressor)>> =
-        const { RefCell::new(None) };
+    /// Each pool thread's encoder and its level, kept between blocks.
+    static ENCODER: RefCell<Option<(CompressionLevel, Box<Encoder>)>> = const { RefCell::new(None) };
 }
 
-/// Compress `data` into `block` with this thread's compressor at `level`.
+/// Compress `data` into `block` with this thread's encoder at `level`.
 fn compress_on_pool_thread(
     level: CompressionLevel,
     data: &[u8],
     block: &mut [u8],
 ) -> Result<usize, BgzfError> {
-    COMPRESSOR.with_borrow_mut(|kept| {
-        let compressor = match kept {
-            Some((at, compressor)) if *at == level => compressor,
-            _ => &mut kept.insert((level, libdeflater::Compressor::new(level.libdeflate()))).1,
+    ENCODER.with_borrow_mut(|kept| {
+        let encoder = match kept {
+            Some((at, encoder)) if *at == level => encoder,
+            _ => &mut kept.insert((level, level.encoder(Format::Deflate))).1,
         };
-        compress_block(compressor, data, block)
+        compress_block(encoder, data, block)
     })
 }
 
@@ -425,7 +411,6 @@ pub(crate) struct ParallelBgzfWriter<W: Write> {
     max_in_flight: u64,
     spare_data: Vec<Vec<u8>>,
     spare_blocks: Vec<Vec<u8>>,
-    block_len: usize,
     /// File offset after the last block written.
     written: u64,
     // r[impl bgzf.writer.parallel.index_offsets]
@@ -441,7 +426,6 @@ impl<W: Write> ParallelBgzfWriter<W> {
     /// `threads` (≥ 1) blocks in flight. Starts nothing: the pool's threads
     /// are its own.
     pub(crate) fn new(inner: W, level: CompressionLevel, pool: Pool, threads: usize) -> Self {
-        let block_len = max_block_len(&mut libdeflater::Compressor::new(level.libdeflate()));
         // Enough blocks queued that no job waits while the writer thread is
         // busy writing, without holding more than a few MiB.
         let max_in_flight = u64::try_from(threads.max(1).saturating_mul(4)).unwrap_or(u64::MAX);
@@ -459,7 +443,6 @@ impl<W: Write> ParallelBgzfWriter<W> {
             max_in_flight,
             spare_data: Vec::new(),
             spare_blocks: Vec::new(),
-            block_len,
             written: 0,
             block_starts: Vec::new(),
             failed: false,
@@ -517,7 +500,7 @@ impl<W: Write> ParallelBgzfWriter<W> {
         let fresh =
             self.spare_data.pop().unwrap_or_else(|| Vec::with_capacity(MAX_UNCOMPRESSED_SIZE));
         let data = std::mem::replace(&mut self.buf, fresh);
-        let mut block = self.spare_blocks.pop().unwrap_or_else(|| vec![0; self.block_len]);
+        let mut block = self.spare_blocks.pop().unwrap_or_else(|| vec![0; WORST_BLOCK_LEN]);
         let (index, level, reply) = (self.next_submit, self.level, self.reply.clone());
         self.pool.spawn(move || {
             // A panic here must not leave the writer waiting for this block forever.
@@ -1031,31 +1014,16 @@ mod tests {
     }
 
     // r[verify bgzf.writer.block_size]
-    /// The compile-time bound models libdeflate's own: at no level can the
-    /// library's worst case for a full buffer exceed it, or overflow a block.
-    #[test]
-    fn libdeflates_bound_for_a_full_block_fits_at_every_level() {
-        let modelled = HEADER_LEN + deflate_bound(MAX_UNCOMPRESSED_SIZE) + FOOTER_LEN;
-        for level in 0..=12 {
-            let lvl = libdeflater::CompressionLvl::new(level).unwrap();
-            let actual = max_block_len(&mut libdeflater::Compressor::new(lvl));
-            assert!(actual <= modelled, "level {level}: libdeflate bound {actual} > {modelled}");
-            assert!(actual <= MAX_BLOCK_LEN, "level {level}: {actual}");
-        }
-    }
-
-    // r[verify bgzf.writer.block_size]
     /// A block that cannot fit says so. 64 KiB stored at level 0 is two stored
     /// DEFLATE blocks (65535 + 1 bytes, 5 bytes of framing each): 65546 bytes
     /// of payload, 65572 with the gzip header and footer.
     #[test]
     fn a_block_that_cannot_fit_is_block_too_large() {
-        let mut compressor =
-            libdeflater::Compressor::new(libdeflater::CompressionLvl::new(0).unwrap());
+        let mut encoder = CompressionLevel::Level0.encoder(Format::Deflate);
         let data = vec![0u8; 65536];
-        let mut block =
-            vec![0; HEADER_LEN + compressor.deflate_compress_bound(data.len()) + FOOTER_LEN];
-        let err = compress_block(&mut compressor, &data, &mut block).unwrap_err();
+        let bound = compress_bound(Format::Deflate, data.len());
+        let mut block = vec![0; HEADER_LEN + bound + FOOTER_LEN];
+        let err = compress_block(&mut encoder, &data, &mut block).unwrap_err();
         assert!(matches!(err, BgzfError::BlockTooLarge { size: 65572 }), "{err:?}");
     }
 
@@ -1128,19 +1096,19 @@ mod tests {
             .collect()
     }
 
-    // r[verify bgzf.writer.compression_level]
-    /// `try_from` takes exactly libdeflate's 0..=12 and `get` gives it back.
+    // r[verify bgzf.writer.compression_level+2]
+    /// `try_from` takes exactly 0..=9 and `get` gives it back.
     #[hegel::test]
-    fn compression_level_is_exactly_zero_to_twelve(tc: TestCase) {
+    fn compression_level_is_exactly_zero_to_nine(tc: TestCase) {
         let level = tc.draw(gs::one_of(vec![
-            gs::integers::<i32>().min_value(-2).max_value(14).boxed(),
+            gs::integers::<i32>().min_value(-2).max_value(12).boxed(),
             gs::integers::<i32>().boxed(),
         ]));
         match CompressionLevel::try_from(level) {
             Ok(parsed) => assert_eq!(i32::from(parsed.get()), level),
             Err(BgzfError::InvalidCompressionLevel { level: bad }) => {
                 assert_eq!(bad, level);
-                assert!(!(0..=12).contains(&level));
+                assert!(!(0..=9).contains(&level));
             }
             Err(other) => panic!("unexpected error {other:?}"),
         }

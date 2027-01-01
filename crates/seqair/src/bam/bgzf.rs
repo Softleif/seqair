@@ -1,6 +1,7 @@
-//! Read and seek BGZF files block-by-block. [`BgzfReader`] decompresses blocks via libdeflate
+//! Read and seek BGZF files block-by-block. [`BgzfReader`] decompresses blocks via sirocco
 //! with CRC32 verification; [`VirtualOffset`] encodes block + intra-block positions.
 
+use sirocco::{Format, inflate::Decoder};
 use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -56,14 +57,14 @@ pub enum BgzfError {
     #[error("BGZF block data is truncated")]
     TruncatedBlock,
 
-    #[error("BGZF compression level {level} is outside 0..=12")]
+    #[error("BGZF compression level {level} is outside 0..=9")]
     InvalidCompressionLevel { level: i32 },
 
     #[error("BGZF header arithmetic overflow (corrupt data)")]
     CorruptHeader,
 
     #[error("BGZF decompression failed")]
-    DecompressionFailed { source: libdeflater::DecompressionError },
+    DecompressionFailed { source: sirocco::inflate::Error },
 
     #[error("BGZF CRC32 mismatch: expected {expected:#010x}, got {found:#010x}")]
     ChecksumMismatch { expected: u32, found: u32 },
@@ -87,7 +88,7 @@ pub enum BgzfError {
 
     // r[impl bgzf.writer]
     #[error("BGZF compression failed")]
-    CompressionFailed { source: libdeflater::CompressionError },
+    CompressionFailed,
 
     #[error("BGZF write failed")]
     WriteFailed { source: std::io::Error },
@@ -139,10 +140,10 @@ pub enum BgzfError {
     CompressionPool { source: rayon_core::ThreadPoolBuildError },
 }
 
-// r[impl bgzf.libdeflate]
+// r[impl bgzf.sirocco]
 /// BGZF block reader that decompresses gzip blocks from a BAM file.
 ///
-/// Tracks virtual file offsets for index-based seeking. Uses `libdeflater`
+/// Tracks virtual file offsets for index-based seeking. Uses `sirocco`
 /// for decompression.
 pub struct BgzfReader<R: Read + Seek> {
     inner: BufReader<R>,
@@ -154,7 +155,7 @@ pub struct BgzfReader<R: Read + Seek> {
     eof: bool,
     // Reusable buffers to avoid per-block allocations
     compressed_buf: Vec<u8>,
-    decompressor: libdeflater::Decompressor,
+    decompressor: Box<Decoder>,
 }
 
 impl<R: Read + Seek> std::fmt::Debug for BgzfReader<R> {
@@ -203,7 +204,7 @@ impl BgzfReader<std::fs::File> {
             block_offset: 0,
             eof: false,
             compressed_buf: Vec::with_capacity(MAX_BLOCK_SIZE),
-            decompressor: libdeflater::Decompressor::new(),
+            decompressor: new_decoder(),
         })
     }
 }
@@ -218,7 +219,7 @@ impl<R: Read + Seek> BgzfReader<R> {
             block_offset: 0,
             eof: false,
             compressed_buf: Vec::with_capacity(MAX_BLOCK_SIZE),
-            decompressor: libdeflater::Decompressor::new(),
+            decompressor: new_decoder(),
         }
     }
 
@@ -246,7 +247,7 @@ impl BgzfReader<std::io::Cursor<Vec<u8>>> {
             block_offset: 0,
             eof: false,
             compressed_buf: Vec::with_capacity(MAX_BLOCK_SIZE),
-            decompressor: libdeflater::Decompressor::new(),
+            decompressor: new_decoder(),
         }
     }
 }
@@ -430,7 +431,7 @@ impl<R: Read + Seek> BgzfReader<R> {
 pub fn decode_bgzf_block(data: &[u8]) -> Result<Vec<u8>, BgzfError> {
     let mut input = data;
     let mut payload = Vec::new();
-    let mut decompressor = libdeflater::Decompressor::new();
+    let mut decompressor = new_decoder();
     match read_frame(&mut input, &mut payload, &mut decompressor)? {
         Frame::EndOfInput => Err(BgzfError::TruncatedBlock),
         Frame::Empty => Ok(Vec::new()),
@@ -536,7 +537,7 @@ fn read_exact_or_truncated(inner: &mut impl Read, buf: &mut [u8]) -> Result<(), 
 pub(crate) fn read_frame(
     inner: &mut impl Read,
     payload: &mut Vec<u8>,
-    decompressor: &mut libdeflater::Decompressor,
+    decompressor: &mut Decoder,
 ) -> Result<Frame, BgzfError> {
     let mut header = [0u8; BGZF_HEADER_SIZE];
     match read_full(inner, &mut header)? {
@@ -596,11 +597,11 @@ pub(crate) fn read_frame(
 
 // r[impl bgzf.decompression+2]
 // r[impl bgzf.crc32]
-// r[impl bgzf.libdeflate]
+// r[impl bgzf.sirocco]
 /// Inflate `block`, whose payload is in `payloads` where [`read_frame`] put
 /// it, into `out` — exactly `block.isize()` bytes — and check its CRC32.
 pub(crate) fn inflate_into(
-    decompressor: &mut libdeflater::Decompressor,
+    decompressor: &mut Decoder,
     payloads: &[u8],
     block: DataBlock,
     out: &mut [u8],
@@ -612,25 +613,45 @@ pub(crate) fn inflate_into(
     inflate_checked(decompressor, deflate, block.crc, out)
 }
 
+/// A decoder for raw DEFLATE. Boxed: it holds 30 KB of tables.
+pub(crate) fn new_decoder() -> Box<Decoder> {
+    Box::new(Decoder::new(Format::Deflate))
+}
+
+/// Decompress the whole stream at the start of `input` into `out`, which it
+/// may leave part empty; returns the length written.
+pub(crate) fn inflate_whole(
+    decoder: &mut Decoder,
+    input: &[u8],
+    out: &mut [u8],
+) -> Result<usize, sirocco::inflate::Error> {
+    let progress = decoder.decompress(input, out, true)?;
+    let (done, len) = (progress.done, progress.output.len());
+    if !done {
+        // The stream is still open; the next call must not continue it.
+        decoder.reset();
+        return Err(sirocco::inflate::Error::InsufficientSpace);
+    }
+    Ok(len)
+}
+
 /// Inflate one block's DEFLATE payload into `out`, whose length is the
 /// block's ISIZE, failing unless it fills `out` exactly and matches `crc`.
 pub(crate) fn inflate_checked(
-    decompressor: &mut libdeflater::Decompressor,
+    decompressor: &mut Decoder,
     deflate: &[u8],
     crc: u32,
     out: &mut [u8],
 ) -> Result<(), BgzfError> {
-    let actual = decompressor
-        .deflate_decompress(deflate, out)
+    let actual = inflate_whole(decompressor, deflate, out)
         .map_err(|source| BgzfError::DecompressionFailed { source })?;
     if actual != out.len() {
         let expected = u32::try_from(out.len()).unwrap_or(u32::MAX);
         return Err(BgzfError::SizeMismatch { expected, found: actual });
     }
-    let mut found = libdeflater::Crc::new();
-    found.update(out);
-    if found.sum() != crc {
-        return Err(BgzfError::ChecksumMismatch { expected: crc, found: found.sum() });
+    let found = crc32fast::hash(out);
+    if found != crc {
+        return Err(BgzfError::ChecksumMismatch { expected: crc, found });
     }
     Ok(())
 }
@@ -656,6 +677,27 @@ pub(crate) fn find_bsize(extra: &[u8]) -> Option<u16> {
 #[allow(clippy::cast_possible_truncation, reason = "tests")]
 mod tests {
     use super::*;
+
+    /// A stream that does not fit is an error and leaves nothing behind for
+    /// the next one.
+    #[test]
+    fn inflate_whole_starts_afresh_after_a_stream_that_did_not_fit() {
+        let data: Vec<u8> = (0..40_000u32).map(|i| ((i * i) >> 7) as u8).collect();
+        let mut compressor =
+            libdeflater::Compressor::new(libdeflater::CompressionLvl::new(6).unwrap());
+        let mut compressed = vec![0; compressor.deflate_compress_bound(data.len())];
+        let len = compressor.deflate_compress(&data, &mut compressed).unwrap();
+        compressed.truncate(len);
+
+        let mut decoder = new_decoder();
+        for short in [0, 1, 1000, data.len() - 1] {
+            let err = inflate_whole(&mut decoder, &compressed, &mut vec![0; short]).unwrap_err();
+            assert_eq!(err, sirocco::inflate::Error::InsufficientSpace, "{short} bytes of room");
+            let mut out = vec![0; data.len() + 7];
+            let n = inflate_whole(&mut decoder, &compressed, &mut out).unwrap();
+            assert_eq!(out.get(..n), Some(data.as_slice()));
+        }
+    }
 
     #[test]
     fn virtual_offset_roundtrip() {

@@ -293,24 +293,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
-name = "libdeflate-sys"
-version = "1.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "libdeflater"
-version = "1.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
-dependencies = [
- "libdeflate-sys",
-]
-
-[[package]]
 name = "libfuzzer-sys"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -437,17 +419,18 @@ dependencies = [
  "bytemuck",
  "bz2ngrs",
  "bzip2",
+ "crc32fast",
  "fearless_simd",
  "fearless_simd_macros",
  "flate2",
  "hashbrown",
  "indexmap",
  "itoa",
- "libdeflater",
  "md5",
  "rayon-core",
  "rustc-hash",
  "seqair-types",
+ "sirocco",
  "thiserror",
  "tracing",
  "xz2",

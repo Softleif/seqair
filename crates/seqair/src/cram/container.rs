@@ -165,13 +165,12 @@ impl ContainerHeader {
         let crc_data = buf
             .get(..pos)
             .ok_or(CramError::Truncated { context: "container header CRC32 range" })?;
-        let mut crc = libdeflater::Crc::new();
-        crc.update(crc_data);
-        if crc.sum() != expected_crc {
+        let crc = crc32fast::hash(crc_data);
+        if crc != expected_crc {
             return Err(CramError::ChecksumMismatch {
                 context: "container header",
                 expected: expected_crc,
-                found: crc.sum(),
+                found: crc,
             });
         }
         pos = pos

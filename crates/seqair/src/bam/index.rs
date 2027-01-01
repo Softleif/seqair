@@ -1,7 +1,7 @@
 //! Parse BAI indexes and query them for regions. [`BamIndex::query`] returns merged chunks for a
 //! region; [`BamIndex::query_split`] separates nearby (levels 3–5) from distant (levels 0–2) chunks.
 
-use super::bgzf::{BgzfError, VirtualOffset};
+use super::bgzf::{self, BgzfError, VirtualOffset};
 use super::csi_index::{CsiIndex, bin_end, csi_pseudo_bin};
 use super::header::BamHeader;
 use crate::reader::Tid;
@@ -645,7 +645,7 @@ pub(super) fn read_n_no_coor<E>(
 pub(crate) fn decompress_bgzf_file(compressed: &[u8]) -> Result<Vec<u8>, BaiError> {
     let mut result = Vec::with_capacity(compressed.len().wrapping_mul(3));
     let mut offset = 0;
-    let mut decompressor = libdeflater::Decompressor::new();
+    let mut decompressor = bgzf::new_decoder();
 
     while offset < compressed.len() {
         // Check for BGZF header
@@ -719,11 +719,12 @@ pub(crate) fn decompress_bgzf_file(compressed: &[u8]) -> Result<Vec<u8>, BaiErro
             result.len()
         );
         #[allow(clippy::indexing_slicing, reason = "just resized to start + isize")]
-        decompressor
-            .deflate_decompress(cdata, &mut result[start..start.wrapping_add(isize)])
-            .map_err(|source| BaiError::Bgzf {
-                source: BgzfError::DecompressionFailed { source },
-            })?;
+        bgzf::inflate_whole(
+            &mut decompressor,
+            cdata,
+            &mut result[start..start.wrapping_add(isize)],
+        )
+        .map_err(|source| BaiError::Bgzf { source: BgzfError::DecompressionFailed { source } })?;
 
         offset = offset.wrapping_add(bsize);
     }
