@@ -1,8 +1,14 @@
 use crate::types::ErrorTable;
 use seqair_types::BaseQuality;
 
-/// The five transition probabilities GATK derives from one read base's
-/// insertion, deletion and gap-continuation qualities.
+/// The transition probabilities GATK derives from one read base's
+/// insertion, deletion and gap-continuation qualities, with the gap
+/// continuation taken separately for insertions and deletions.
+///
+/// An insertion continues at its inserted bases' insertion continuation and
+/// returns to a match at one minus it; a deletion continues at the deletion
+/// continuation of the base before the gap and returns at one minus the next
+/// base's. With the two continuations equal this is GATK's model.
 ///
 /// Computed once per base when a [`Read`] is built, because the kernels score
 /// one read against several haplotypes. Each probability is a lookup in the
@@ -14,8 +20,10 @@ pub(crate) struct Transition {
     pub(crate) match_to_match: f64,
     pub(crate) match_to_insertion: f64,
     pub(crate) match_to_deletion: f64,
-    pub(crate) indel_to_match: f64,
-    pub(crate) gap_continuation: f64,
+    pub(crate) insertion_to_match: f64,
+    pub(crate) insertion_continuation: f64,
+    pub(crate) deletion_to_match: f64,
+    pub(crate) deletion_continuation: f64,
 }
 
 /// The lowest gap-open quality the model takes at face value: GATK's
@@ -38,35 +46,98 @@ impl Transition {
         table: &ErrorTable,
         insertion: BaseQuality,
         deletion: BaseQuality,
-        gap: BaseQuality,
+        insertion_gap: BaseQuality,
+        deletion_gap: BaseQuality,
     ) -> Self {
         let gap_open = |quality: BaseQuality| {
             table.probability(BaseQuality::from_byte(quality.as_byte().max(MIN_GAP_OPEN_QUALITY)))
         };
         let match_to_insertion = gap_open(insertion);
         let match_to_deletion = gap_open(deletion);
-        let gap_continuation = table.probability(gap);
+        let insertion_continuation = table.probability(insertion_gap);
+        let deletion_continuation = table.probability(deletion_gap);
         Self {
             match_to_match: 1.0 - (match_to_insertion + match_to_deletion),
             match_to_insertion,
             match_to_deletion,
-            indel_to_match: 1.0 - gap_continuation,
-            gap_continuation,
+            insertion_to_match: 1.0 - insertion_continuation,
+            insertion_continuation,
+            deletion_to_match: 1.0 - deletion_continuation,
+            deletion_continuation,
         }
     }
+
+    /// `insertion_to_match / deletion_to_match`, and exactly one where the
+    /// two are equal (zero included), so that equal continuations compute
+    /// what one shared continuation does, bit for bit.
+    fn insertion_over_deletion_exit(&self) -> f64 {
+        if self.insertion_to_match.to_bits() == self.deletion_to_match.to_bits() {
+            1.0
+        } else {
+            self.insertion_to_match / self.deletion_to_match
+        }
+    }
+
+    /// The `f32` transitions of the strip, batch, pairs and GPU kernels.
+    #[allow(clippy::cast_possible_truncation, reason = "the f32 kernels' precision")]
+    pub(crate) fn narrowed(&self) -> Narrowed {
+        let exit = self.insertion_to_match.max(self.deletion_to_match);
+        let share = |to_match: f64| if exit > 0.0 { (to_match / exit) as f32 } else { 0.0 };
+        Narrowed {
+            match_to_match: self.match_to_match as f32,
+            match_to_insertion: self.match_to_insertion as f32,
+            match_to_deletion: self.match_to_deletion as f32,
+            insertion_continuation: self.insertion_continuation as f32,
+            deletion_continuation: self.deletion_continuation as f32,
+            insertion_to_match: self.insertion_to_match as f32,
+            deletion_to_match: self.deletion_to_match as f32,
+            indel_to_match: exit as f32,
+            insertion_share: share(self.insertion_to_match),
+            deletion_share: share(self.deletion_to_match),
+        }
+    }
+}
+
+/// A row's transitions as the `f32` kernels take them.
+///
+/// The diagonal kernel computes a match's diagonal term as
+/// `i * insertion_to_match + d * deletion_to_match`. The strip, batch, pairs
+/// and GPU kernels compute it as
+/// `(i * insertion_share + d * deletion_share) * indel_to_match`, where
+/// `indel_to_match` is the larger of the two exits and each share an exit
+/// over it: at most one, and exactly one for the larger, so with equal
+/// continuations the term is the `(i + d) * indel_to_match` of a shared
+/// continuation, bit for bit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Narrowed {
+    pub(crate) match_to_match: f32,
+    pub(crate) match_to_insertion: f32,
+    pub(crate) match_to_deletion: f32,
+    pub(crate) insertion_continuation: f32,
+    pub(crate) deletion_continuation: f32,
+    pub(crate) insertion_to_match: f32,
+    pub(crate) deletion_to_match: f32,
+    pub(crate) indel_to_match: f32,
+    pub(crate) insertion_share: f32,
+    pub(crate) deletion_share: f32,
 }
 
 /// The free start: what row 0 of the recurrence holds in its match,
 /// insertion and deletion cells, as fractions of `1 / h`.
 ///
-/// A read begins with its first base matched, at `indel_to_match(1)` per
-/// column as in GATK, or inserted, at `match_to_insertion(1)` per column,
-/// which GATK does not allow (why: the crate docs, *Where compair differs
-/// from GATK*). Row 1 is then `M[1][j + 1] = prior * indel_to_match(1) / h`
-/// and `I[1][j] = match_to_insertion(1) / h`. Every kernel computes row 1 from
-/// row 0 like any other row, so the start is written into row 0 as the cells
-/// that produce exactly that row 1 ([`Start::of`]), and no kernel needs a row
-/// of its own.
+/// A read begins with its first base matched, at `insertion_to_match(1)` per
+/// column, or inserted, at `match_to_insertion(1)` per column, which GATK
+/// does not allow (why: the crate docs, *Where compair differs from GATK*).
+/// Row 1 is then `M[1][j + 1] = prior * insertion_to_match(1) / h` and
+/// `I[1][j] = match_to_insertion(1) / h`. GATK, whose free start is a
+/// deletion, has one continuation and so one exit; with two, the
+/// insertion's is the one that keeps a read's two ends alike: a read that
+/// begins with an insertion leaves it into its first match at
+/// `insertion_to_match`, and its mirror ends with that insertion after a
+/// match it began at the same price. Every kernel computes row 1 from row 0
+/// like any other row, so the start is written into row 0 as the cells that
+/// produce exactly that row 1 ([`Start::of`]), and no kernel needs a row of
+/// its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Start {
     pub(crate) matched: f64,
@@ -81,22 +152,40 @@ impl Start {
     /// The row 0 that gives row 1 its two starts for a read whose first base
     /// has `first`'s transitions.
     ///
-    /// Row 1 is `M = prior * (m * match_to_match + (i + d) * indel_to_match)`
-    /// and `I = m * match_to_insertion + i * gap_continuation`, so the wanted
-    /// row 1 is `i + d = 1` with `i * gap_continuation = match_to_insertion`
-    /// where an insertion opens no more easily than it continues, the usual
-    /// case; elsewhere `m = 1` gives the insertion and `d` makes up the match.
-    /// Neither leaves a cell negative.
+    /// Row 1 is
+    /// `M = prior * (m * match_to_match + i * insertion_to_match + d * deletion_to_match)`
+    /// and `I = m * match_to_insertion + i * insertion_continuation`. Where an insertion opens no more easily than
+    /// it continues, the usual case, `m = 0` and `i * insertion_continuation
+    /// = match_to_insertion`; elsewhere `m = 1` gives the insertion. Either
+    /// way the match is at most `insertion_to_match`, and `d` makes up the
+    /// rest. Neither leaves a cell negative. A deletion that never ends
+    /// (deletion continuation Q0 under a higher insertion continuation) hands
+    /// nothing on, so there `d = 0` and the match can fall short.
     pub(crate) fn of(first: Option<&Transition>) -> Self {
-        let Some(t) = first else { return Self::DELETION_ONLY };
-        if t.match_to_insertion <= t.gap_continuation {
-            let inserted = t.match_to_insertion / t.gap_continuation;
-            Self { matched: 0.0, inserted, deleted: 1.0 - inserted }
+        first.map_or(Self::DELETION_ONLY, |t| Self::solve(t).0)
+    }
+
+    /// [`Start::of`], and what row 1 holds in a match cell per column over
+    /// `prior / h`.
+    fn solve(t: &Transition) -> (Self, f64) {
+        let ratio = t.insertion_over_deletion_exit();
+        let (start, short) = if t.match_to_insertion <= t.insertion_continuation {
+            let inserted = t.match_to_insertion / t.insertion_continuation;
+            (
+                Self { matched: 0.0, inserted, deleted: 1.0 - inserted },
+                inserted * t.insertion_to_match,
+            )
         } else {
-            // `match_to_insertion > gap_continuation` makes `match_to_match <
-            // indel_to_match`, and `indel_to_match` positive.
-            let deleted = 1.0 - t.match_to_match / t.indel_to_match;
-            Self { matched: 1.0, inserted: 0.0, deleted }
+            // `match_to_insertion > insertion_continuation` makes
+            // `match_to_match < insertion_to_match`, and `insertion_to_match`
+            // positive.
+            let deleted = 1.0 - t.match_to_match / t.insertion_to_match;
+            (Self { matched: 1.0, inserted: 0.0, deleted }, t.match_to_match)
+        };
+        if ratio.is_finite() {
+            (Self { deleted: start.deleted * ratio, ..start }, t.insertion_to_match)
+        } else {
+            (Self { deleted: 0.0, ..start }, short)
         }
     }
 
@@ -117,7 +206,7 @@ impl Start {
     /// crossing out of row 0. Above one only where an insertion opens more
     /// easily than it continues.
     fn growth(first: &Transition) -> f64 {
-        (first.indel_to_match + first.match_to_insertion).max(1.0)
+        (Self::solve(first).1 + first.match_to_insertion).max(1.0)
     }
 }
 
@@ -127,8 +216,8 @@ impl Start {
 /// take them from one row. A match cell in row `i` continues into row `i + 1`
 /// with that row's `match_to_match` and `match_to_insertion`, and into a
 /// deletion along its own row with row `i`'s `match_to_deletion`; a deletion
-/// in row `i` continues along the row with row `i`'s `gap_continuation` and
-/// down with row `i + 1`'s `indel_to_match`. Where those rows' qualities
+/// in row `i` continues along the row with row `i`'s `deletion_continuation`
+/// and down with row `i + 1`'s `deletion_to_match`. Where those rows' qualities
 /// differ a cell can hand on more than it holds, and a cell is not a
 /// probability: 150 bases whose gap-continuation quality alternates between
 /// Q254 and Q0 score `+37.7` against a homopolymer. So every bound that rests
@@ -136,12 +225,12 @@ impl Start {
 ///
 /// The argument. Leave the deletion cells out and let a match cell reach the
 /// match cells of the next row through a run of `k >= 1` deletions directly,
-/// with weight `match_to_deletion(i) * gap_continuation(i)^(k - 1) *
-/// indel_to_match(i + 1)`. In a band no run is longer than [`RUN`] cells, so
-/// the runs sum to at most `match_to_deletion(i) * indel_to_match(i + 1) *
-/// run(i)` with `run(i) = min(RUN, 1 / indel_to_match(i))`. Out of a match
+/// with weight `match_to_deletion(i) * deletion_continuation(i)^(k - 1) *
+/// deletion_to_match(i + 1)`. In a band no run is longer than [`RUN`] cells, so
+/// the runs sum to at most `match_to_deletion(i) * deletion_to_match(i + 1) *
+/// run(i)` with `run(i) = min(RUN, 1 / deletion_to_match(i))`. Out of a match
 /// cell of row `i` that is at most `gamma(i) = max(1, match_to_match(i + 1) +
-/// match_to_insertion(i + 1) + match_to_deletion(i) * indel_to_match(i + 1) *
+/// match_to_insertion(i + 1) + match_to_deletion(i) * deletion_to_match(i + 1) *
 /// run(i))`, out of an insertion cell exactly one, and every one of these
 /// steps goes from row `i` to row `i + 1`. Divide each step out of row `i` by
 /// `gamma(i)` and they are a sub-stochastic chain on the match and insertion
@@ -151,8 +240,10 @@ impl Start {
 /// the last row's match and insertion cells, of which a path visits one. A
 /// deletion cell of row `i` is a sum over its row's match cells to its left,
 /// so it is at most `match_to_deletion(i) * run(i)` times the largest of
-/// them, and it hands on at most `indel_to_match(i + 1) * run(i)` times what
-/// a match cell of row `i + 1` does.
+/// them, and it hands on at most `deletion_to_match(i + 1) * run(i)` times
+/// what a match cell of row `i + 1` does. An insertion cell hands on exactly
+/// what it holds whatever the two continuations are, since it continues and
+/// returns at the same row's insertion continuation.
 ///
 /// Where the qualities are constant along the read every factor is one and
 /// every cell a probability. rastair's gap-open qualities step between Q43
@@ -171,7 +262,7 @@ pub(crate) struct Growth {
     /// The largest `match_to_deletion(i) * run(i)`: a deletion cell over the
     /// largest match cell of its row.
     pub(crate) spill: f64,
-    /// At least one, and the largest `indel_to_match(i + 1) * run(i)`: what a
+    /// At least one, and the largest `deletion_to_match(i + 1) * run(i)`: what a
     /// deletion cell hands on, over what a match cell of the next row does.
     pub(crate) carry: f64,
 }
@@ -184,10 +275,10 @@ const _: () = assert!(crate::Band::MAX_WIDTH == 1024);
 /// Rows between two renormalisations of the strip kernels.
 const WINDOW: usize = 8;
 
-/// `min(RUN, 1 / indel_to_match)`: what the deletion runs of a row sum to,
-/// per unit of what opens them.
-fn run(indel_to_match: f64) -> f64 {
-    if indel_to_match * RUN > 1.0 { indel_to_match.recip() } else { RUN }
+/// `min(RUN, 1 / deletion_to_match)`: what the deletion runs of a row sum
+/// to, per unit of what opens them.
+fn run(deletion_to_match: f64) -> f64 {
+    if deletion_to_match * RUN > 1.0 { deletion_to_match.recip() } else { RUN }
 }
 
 impl Growth {
@@ -198,19 +289,19 @@ impl Growth {
         let mut window = 1.0f64;
         let mut previous: Option<(&Transition, f64)> = None;
         for (row, t) in (1usize..).zip(transitions) {
-            // A read whose gap-continuation quality holds still divides once.
+            // A read whose deletion continuation holds still divides once.
             let run = match previous {
                 Some((above, run))
-                    if above.indel_to_match.to_bits() == t.indel_to_match.to_bits() =>
+                    if above.deletion_to_match.to_bits() == t.deletion_to_match.to_bits() =>
                 {
                     run
                 }
-                _ => run(t.indel_to_match),
+                _ => run(t.deletion_to_match),
             };
             growth.spill = growth.spill.max(t.match_to_deletion * run);
             if let Some((above, above_run)) = previous {
                 // The crossing out of row `row - 1`.
-                let carry = t.indel_to_match * above_run;
+                let carry = t.deletion_to_match * above_run;
                 growth.carry = growth.carry.max(carry);
                 let gamma =
                     (t.match_to_match + t.match_to_insertion + above.match_to_deletion * carry)
@@ -229,12 +320,12 @@ impl Growth {
         growth
     }
 
-    /// A bound on [`Growth::of`] for `rows` rows whose gap-continuation
-    /// quality holds still at `indel_to_match`, and whose `match_to_deletion`
-    /// stays within `low..=high`.
+    /// A bound on [`Growth::of`] for `rows` rows whose deletion continuation
+    /// holds still at `deletion_to_match`, and whose `match_to_deletion` stays
+    /// within `low..=high`; the insertion continuation may vary.
     ///
-    /// With the gap continuation steady, `carry = indel_to_match * run` is at
-    /// most one, so `gamma(i) <= 1 + max(0, match_to_deletion(i) -
+    /// With the deletion continuation steady, `carry = deletion_to_match *
+    /// run` is at most one, so `gamma(i) <= 1 + max(0, match_to_deletion(i) -
     /// match_to_deletion(i + 1))`, at most `exp` of that. Over a stretch of
     /// crossings the product is at most `exp` of how far `match_to_deletion`
     /// falls along it, which is at most `high - low` in each of the at most
@@ -242,13 +333,13 @@ impl Growth {
     /// start's crossing is `first`'s, exactly.
     #[allow(clippy::cast_precision_loss, reason = "a count of rows, far below 2^52")]
     pub(crate) fn steady(rows: usize, high: f64, low: f64, first: &Transition) -> Self {
-        let indel_to_match = first.indel_to_match;
+        let deletion_to_match = first.deletion_to_match;
         let fall = |crossings: usize| (high - low) * crossings.div_ceil(2) as f64;
         let (total, window) = (fall(rows.saturating_sub(1)), fall(WINDOW - 1));
         Self {
             log10_total: total * core::f64::consts::LOG10_E + Start::growth(first).log10(),
             window: total.min(window).exp(),
-            spill: high * run(indel_to_match),
+            spill: high * run(deletion_to_match),
             carry: 1.0,
         }
     }
@@ -256,7 +347,7 @@ impl Growth {
 
 #[cfg(test)]
 mod tests {
-    use super::Transition;
+    use super::{Start, Transition};
     use crate::types::ErrorTable;
     use seqair_types::BaseQuality;
 
@@ -275,6 +366,7 @@ mod tests {
                     BaseQuality::from_byte(insertion),
                     BaseQuality::from_byte(deletion),
                     gap,
+                    gap,
                 );
                 let out = [t.match_to_match, t.match_to_insertion, t.match_to_deletion];
                 assert!(
@@ -287,10 +379,47 @@ mod tests {
         }
         for byte in 0..=u8::MAX {
             let q = BaseQuality::from_byte(byte);
-            let t = Transition::from_qualities(table, q, q, q);
-            assert!((0.0..=1.0).contains(&t.gap_continuation), "Q{byte}");
-            assert_eq!(t.indel_to_match + t.gap_continuation, 1.0, "Q{byte}");
+            let t = Transition::from_qualities(table, q, q, q, q);
+            for (to_match, continuation) in [
+                (t.insertion_to_match, t.insertion_continuation),
+                (t.deletion_to_match, t.deletion_continuation),
+            ] {
+                assert!((0.0..=1.0).contains(&continuation), "Q{byte}");
+                assert_eq!(to_match + continuation, 1.0, "Q{byte}");
+            }
         }
+    }
+
+    /// The free start's row 0 has no negative cell, gives row 1 an
+    /// insertion of `match_to_insertion` per unit and a match of
+    /// `insertion_to_match` but where a deletion never ends, and the growth
+    /// bound covers what it gives. Checked at every pair of continuation
+    /// qualities, with the insertion opens a read can carry.
+    #[hegel::test]
+    fn the_free_start_matches_at_the_insertion_exit(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let table = ErrorTable::get();
+        let [open, insertion_gap, deletion_gap] =
+            [0; 3].map(|_| BaseQuality::from_byte(tc.draw(gs::integers::<u8>().max_value(254))));
+        let t = Transition::from_qualities(table, open, open, insertion_gap, deletion_gap);
+        let start = Start::of(Some(&t));
+        let cells = [start.matched, start.inserted, start.deleted];
+        assert!(cells.iter().all(|cell| *cell >= 0.0), "{start:?} for {t:?}");
+        let inserted =
+            start.matched * t.match_to_insertion + start.inserted * t.insertion_continuation;
+        let matched = start.matched * t.match_to_match
+            + start.inserted * t.insertion_to_match
+            + start.deleted * t.deletion_to_match;
+        assert!((inserted - t.match_to_insertion).abs() <= 1e-12, "{start:?} for {t:?}");
+        if t.deletion_to_match > 0.0 || t.insertion_to_match == 0.0 {
+            assert!((matched - t.insertion_to_match).abs() <= 1e-12, "{matched}: {start:?}");
+        } else {
+            assert!(matched <= t.insertion_to_match && start.deleted == 0.0, "{start:?}");
+        }
+        assert!(
+            Start::growth(&t) >= (matched + t.match_to_insertion) * (1.0 - 1e-12),
+            "{start:?} for {t:?}"
+        );
     }
 
     /// GATK's `PairHMMLikelihoodCalculationEngine` raises insertion and
@@ -308,15 +437,21 @@ mod tests {
                 [(low, six, six, six), (six, low, six, six), (low, low, six, six)]
             {
                 assert_eq!(
-                    Transition::from_qualities(table, insertion, deletion, gap),
-                    Transition::from_qualities(table, floored_insertion, floored_deletion, gap),
+                    Transition::from_qualities(table, insertion, deletion, gap, gap),
+                    Transition::from_qualities(
+                        table,
+                        floored_insertion,
+                        floored_deletion,
+                        gap,
+                        gap
+                    ),
                     "Q{byte}"
                 );
             }
         }
         // And nothing at or above 6 moves.
         let seven = BaseQuality::from_byte(7);
-        let t = Transition::from_qualities(table, seven, six, gap);
+        let t = Transition::from_qualities(table, seven, six, gap, gap);
         assert_eq!(t.match_to_insertion.to_bits(), 10f64.powf(-0.7).to_bits());
         assert_eq!(t.match_to_deletion.to_bits(), 10f64.powf(-0.6).to_bits());
     }

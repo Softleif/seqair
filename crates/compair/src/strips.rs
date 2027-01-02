@@ -454,12 +454,10 @@ struct State<L> {
     m: L,
     i: L,
     d: L,
-    /// The previous step's `up`, which is this step's `diag`. The insertion
-    /// and deletion diagonals enter a match through the same transition, so
-    /// they are carried as one sum: a lane shift is linear, and adding before
-    /// it is adding after it.
+    /// The previous step's `up`, which is this step's `diag`.
     m_diag: L,
-    indel_diag: L,
+    i_diag: L,
+    d_diag: L,
 }
 
 /// Subnormals to zero, for the reason `Sink::store` in `banded` gives.
@@ -488,7 +486,7 @@ fn step<L: Lane>(
     let (above_m, above_i, above_d) = unsafe { buffers.above(at) };
     let up_m = state.m.shift_in(above_m);
     let up_i = state.i.shift_in(above_i);
-    let up_indel = (state.i + state.d).shift_in(above_i + above_d);
+    let up_d = state.d.shift_in(above_d);
 
     let token = state.m.token();
     // SAFETY: every view was built with `reach + LANE_MAX` entries and
@@ -505,9 +503,10 @@ fn step<L: Lane>(
     let prior_v = prior::<L>(columns, strip.row);
     let t = strip.transitions;
 
-    let m = prior_v * (state.m_diag * t.match_to_match + state.indel_diag * t.indel_to_match);
-    let i = up_m * t.match_to_insertion + up_i * t.gap_continuation;
-    let d = state.m * t.match_to_deletion + state.d * t.gap_continuation;
+    let m =
+        prior_v * (state.m_diag * t.match_to_match + t.indels_to_match(state.i_diag, state.d_diag));
+    let i = up_m * t.match_to_insertion + up_i * t.insertion_continuation;
+    let d = state.m * t.match_to_deletion + state.d * t.deletion_continuation;
     let (m, i, d) = (flush(m), flush(i), flush(d));
     let (m, i, d) = match mask {
         Some(keep) => (L::masked(keep, m), L::masked(keep, i), L::masked(keep, d)),
@@ -517,7 +516,7 @@ fn step<L: Lane>(
     // SAFETY: as for `above`.
     unsafe { buffers.store::<L>(at, (m, i, d)) };
 
-    *state = State { m, i, d, m_diag: up_m, indel_diag: up_indel };
+    *state = State { m, i, d, m_diag: up_m, i_diag: up_i, d_diag: up_d };
     Some((m, i, d))
 }
 
@@ -705,9 +704,16 @@ pub(crate) fn strip_kernel<L: Lane>(
         ) else {
             return Log10Likelihood::IMPOSSIBLE;
         };
-        let (Some(indel_to_match), Some(gap_continuation)) = (
+        let (Some(insertion_continuation), Some(deletion_continuation)) = (
+            row_lanes::<L>(token, &tracks.insertion_continuation, r0),
+            row_lanes::<L>(token, &tracks.deletion_continuation, r0),
+        ) else {
+            return Log10Likelihood::IMPOSSIBLE;
+        };
+        let (Some(indel_to_match), Some(insertion_share), Some(deletion_share)) = (
             row_lanes::<L>(token, &tracks.indel_to_match, r0),
-            row_lanes::<L>(token, &tracks.gap_continuation, r0),
+            row_lanes::<L>(token, &tracks.insertion_share, r0),
+            row_lanes::<L>(token, &tracks.deletion_share, r0),
         ) else {
             return Log10Likelihood::IMPOSSIBLE;
         };
@@ -734,8 +740,11 @@ pub(crate) fn strip_kernel<L: Lane>(
                 match_to_match,
                 match_to_insertion,
                 match_to_deletion,
+                insertion_continuation,
+                deletion_continuation,
                 indel_to_match,
-                gap_continuation,
+                insertion_share,
+                deletion_share,
             },
             base,
             converted,
@@ -778,7 +787,8 @@ pub(crate) fn strip_kernel<L: Lane>(
             i: zero,
             d: zero,
             m_diag: zero.shift_in(above_m),
-            indel_diag: zero.shift_in(above_i + above_d),
+            i_diag: zero.shift_in(above_i),
+            d_diag: zero.shift_in(above_d),
         };
 
         // The last strip holds the read's last row in one lane; its match

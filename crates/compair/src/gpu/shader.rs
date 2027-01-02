@@ -23,7 +23,9 @@
 
 use core::fmt::Write as _;
 
-use super::plan::{GAP_CONTINUATION, INDEL_TO_MATCH, MATCH_TO_DELETION, MATCH_TO_INSERTION};
+use super::plan::{
+    EXIT_SHARE, GAP_CONTINUATION, INDEL_TO_MATCH, MATCH_TO_DELETION, MATCH_TO_INSERTION,
+};
 use crate::scaling::STRIP_SCALE;
 
 /// How the row buffer is held.
@@ -72,6 +74,7 @@ pub fn source(variant: Variant) -> Result<String, core::fmt::Error> {
     writeln!(out, "const MATCH_TO_DELETION: u32 = {MATCH_TO_DELETION}u;")?;
     writeln!(out, "const INDEL_TO_MATCH: u32 = {INDEL_TO_MATCH}u;")?;
     writeln!(out, "const GAP_CONTINUATION: u32 = {GAP_CONTINUATION}u;")?;
+    writeln!(out, "const EXIT_SHARE: u32 = {EXIT_SHARE}u;")?;
     writeln!(out, "const STRIP_SCALE: i32 = {STRIP_SCALE};")?;
     out.push_str(
         match contraction {
@@ -110,6 +113,7 @@ struct Pair {
 
 struct RowRecord {
     packed: u32,
+    deletion_gap: u32,
     spread: f32,
     mismatched: f32,
 }
@@ -126,8 +130,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read> weights: array<f32>;
 @group(0) @binding(3) var<storage, read_write> scores: array<vec2<u32>>;
 @group(0) @binding(4) var<uniform> params: Params;
-// `plan::TRANSITIONS`: match-to-match by (insertion, deletion) quality, then
-// the four transitions of one quality each.
+// `plan::TRANSITIONS`: match-to-match by (insertion, deletion) quality, the
+// three transitions of one quality each, then an exit's share by (own, other)
+// continuation quality.
 @group(0) @binding(5) var<storage, read> transitions: array<f32>;
 
 const STRIP_ROWS: u32 = 8u;
@@ -176,8 +181,11 @@ struct Row {
     match_to_match: f32,
     match_to_insertion: f32,
     match_to_deletion: f32,
+    insertion_continuation: f32,
+    deletion_continuation: f32,
     indel_to_match: f32,
-    gap_continuation: f32,
+    insertion_share: f32,
+    deletion_share: f32,
     // Live positions are `lo..=hi`: inside the pair's own band and inside
     // columns `1..=hap_len`.
     lo: i32,
@@ -192,7 +200,8 @@ fn row_inputs(pair: Pair, row: u32, first: i32) -> Row {
     let base = record.packed & 0xffu;
     let insertion = (record.packed >> 8u) & 0xffu;
     let deletion = (record.packed >> 16u) & 0xffu;
-    let gap = record.packed >> 24u;
+    let insertion_gap = record.packed >> 24u;
+    let deletion_gap = record.deletion_gap;
     var out: Row;
     out.unknown = base >= 4u;
     // Column `first + p` reads site `first + p - 1`. Where that is outside the
@@ -205,8 +214,11 @@ fn row_inputs(pair: Pair, row: u32, first: i32) -> Row {
     out.match_to_match = transitions[insertion * 256u + deletion];
     out.match_to_insertion = transitions[MATCH_TO_INSERTION + insertion];
     out.match_to_deletion = transitions[MATCH_TO_DELETION + deletion];
-    out.indel_to_match = transitions[INDEL_TO_MATCH + gap];
-    out.gap_continuation = transitions[GAP_CONTINUATION + gap];
+    out.insertion_continuation = transitions[GAP_CONTINUATION + insertion_gap];
+    out.deletion_continuation = transitions[GAP_CONTINUATION + deletion_gap];
+    out.indel_to_match = transitions[INDEL_TO_MATCH + max(insertion_gap, deletion_gap)];
+    out.insertion_share = transitions[EXIT_SHARE + insertion_gap * 256u + deletion_gap];
+    out.deletion_share = transitions[EXIT_SHARE + deletion_gap * 256u + insertion_gap];
     out.lo = max(0, 1 - first);
     out.last = i32(pair.hap_len) - first;
     out.hi = min(i32(2u * pair.half_width), out.last);
@@ -224,7 +236,8 @@ fn cell(
     r: Row,
     p: i32,
     diag_m: f32,
-    diag_indel: f32,
+    diag_i: f32,
+    diag_d: f32,
     up_m: f32,
     up_i: f32,
     left_m: f32,
@@ -232,9 +245,10 @@ fn cell(
 ) -> Cell {
     let weight = select(weights[r.track + u32(p)], 1.0, r.unknown);
     let prior = r.mismatched + product(weight, r.spread);
-    let m = prior * (product(diag_m, r.match_to_match) + product(diag_indel, r.indel_to_match));
-    let i = product(up_m, r.match_to_insertion) + product(up_i, r.gap_continuation);
-    let d = product(left_m, r.match_to_deletion) + product(left_d, r.gap_continuation);
+    let indels = product(diag_i, r.insertion_share) + product(diag_d, r.deletion_share);
+    let m = prior * (product(diag_m, r.match_to_match) + product(indels, r.indel_to_match));
+    let i = product(up_m, r.match_to_insertion) + product(up_i, r.insertion_continuation);
+    let d = product(left_m, r.match_to_deletion) + product(left_d, r.deletion_continuation);
     let keep = p >= r.lo && p <= r.hi;
     var out: Cell;
     out.m = select(0.0, flush(m), keep);
@@ -301,7 +315,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var left_d = 0.0;
         var running = 0.0;
         for (var p = 0u; p < SPAN; p++) {
-            let c = cell(r, i32(p), m[p], ins[p] + del[p], m[p + 1u], ins[p + 1u], left_m, left_d);
+            let c = cell(r, i32(p), m[p], ins[p], del[p], m[p + 1u], ins[p + 1u], left_m, left_d);
             m[p] = c.m;
             ins[p] = c.i;
             del[p] = c.d;
@@ -376,7 +390,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let up = p + 1;
         writeln!(
             out,
-            "        c = cell(r, {p}, m_{p}, i_{p} + d_{p}, m_{up}, i_{up}, left_m, left_d);\n        \
+            "        c = cell(r, {p}, m_{p}, i_{p}, d_{p}, m_{up}, i_{up}, left_m, left_d);\n        \
              m_{p} = c.m; i_{p} = c.i; d_{p} = c.d;\n        \
              running = max(max(max(running, c.m), c.i), c.d);\n        \
              if summing {{ total = total + rounded(c.m + select(c.i, 0.0, {p} == r.last)); }}\n        \

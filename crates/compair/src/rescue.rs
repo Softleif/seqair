@@ -316,9 +316,10 @@ struct Terms<S: Simd> {
     hit: V<S>,
     miss: V<S>,
     match_to_match: V<S>,
-    indel_to_match: V<S>,
+    insertion_to_match: V<S>,
+    deletion_to_match: V<S>,
     match_to_insertion: V<S>,
-    gap_continuation: V<S>,
+    insertion_continuation: V<S>,
 }
 
 impl<S: Simd> Terms<S> {
@@ -329,9 +330,10 @@ impl<S: Simd> Terms<S> {
             hit: V::<S>::splat(simd, plan.hit),
             miss: V::<S>::splat(simd, plan.miss),
             match_to_match: V::<S>::splat(simd, t.match_to_match),
-            indel_to_match: V::<S>::splat(simd, t.indel_to_match),
+            insertion_to_match: V::<S>::splat(simd, t.insertion_to_match),
+            deletion_to_match: V::<S>::splat(simd, t.deletion_to_match),
             match_to_insertion: V::<S>::splat(simd, t.match_to_insertion),
-            gap_continuation: V::<S>::splat(simd, t.gap_continuation),
+            insertion_continuation: V::<S>::splat(simd, t.insertion_continuation),
         }
     }
 
@@ -353,9 +355,9 @@ impl<S: Simd> Terms<S> {
         let prior = hit * self.hit + miss * self.miss;
         let m = prior
             * (m_diagonal * self.match_to_match
-                + i_diagonal * self.indel_to_match
-                + d_diagonal * self.indel_to_match);
-        let i = m_up * self.match_to_insertion + i_up * self.gap_continuation;
+                + i_diagonal * self.insertion_to_match
+                + d_diagonal * self.deletion_to_match);
+        let i = m_up * self.match_to_insertion + i_up * self.insertion_continuation;
         (m, i)
     }
 }
@@ -605,7 +607,7 @@ fn chain(rows: &mut Rows, plan: &RowPlan) -> f64 {
         return 0.0;
     };
     for (m_left, cell) in core::iter::once(&0.0).chain(m).zip(out) {
-        d = m_left * t.match_to_deletion + d * t.gap_continuation;
+        d = m_left * t.match_to_deletion + d * t.deletion_continuation;
         *cell = d;
         max = larger(max, d);
     }
@@ -707,8 +709,10 @@ fn sweep<S: Simd>(
     if tail == 0 && pa.high == high {
         // The chain's last cell, which no block of row `b` reads.
         let m_left = a.m.get(high - 1).copied().unwrap_or(0.0);
-        max_da =
-            larger(max_da, m_left * pa.t.match_to_deletion + block.d_a * pa.t.gap_continuation);
+        max_da = larger(
+            max_da,
+            m_left * pa.t.match_to_deletion + block.d_a * pa.t.deletion_continuation,
+        );
     }
     (max_da, block.max_m.max(block.max_i).max(block.max_db).reduce_max())
 }
@@ -758,7 +762,7 @@ impl<S: Simd> SweepBlock<S> {
             .iter_mut()
             .zip(core::iter::once(&self.m_a).chain(self.m_raw.as_slice()))
         {
-            self.d_a = m_left * ta.match_to_deletion + self.d_a * ta.gap_continuation;
+            self.d_a = m_left * ta.match_to_deletion + self.d_a * ta.deletion_continuation;
             *cell = self.d_a;
         }
         self.m_a = self.m_raw.as_slice().last().copied().unwrap_or(0.0);
@@ -788,7 +792,7 @@ impl<S: Simd> SweepBlock<S> {
         for (cell, &m_left) in
             d.as_mut_slice().iter_mut().zip(core::iter::once(&self.m_b).chain(m.as_slice()))
         {
-            self.d_b = m_left * tb.match_to_deletion + self.d_b * tb.gap_continuation;
+            self.d_b = m_left * tb.match_to_deletion + self.d_b * tb.deletion_continuation;
             *cell = self.d_b;
         }
         self.m_b = m.as_slice().last().copied().unwrap_or(0.0);

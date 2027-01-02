@@ -5,10 +5,12 @@ use crate::{
 };
 use seqair_types::{Base, BaseQuality, QPos, Strand};
 
-/// A read with the four per-base quality tracks GATK's pair-HMM needs.
+/// A read with the per-base quality tracks GATK's pair-HMM needs: base,
+/// insertion and deletion open, and gap continuation, which may be given
+/// separately for insertions and deletions ([`Read::with_split_gaps`]).
 ///
 /// Every `10^(-Q/10)` the kernels need -- the base error probabilities and
-/// the five transition probabilities per base -- is computed here, once, so
+/// the transition probabilities per base -- is computed here, once, so
 /// that scoring the read against a haplotype does no transcendental
 /// arithmetic at all.
 ///
@@ -23,8 +25,9 @@ use seqair_types::{Base, BaseQuality, QPos, Strand};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Read {
     bases: Box<[Base]>,
-    /// The base, insertion, deletion and gap-continuation qualities, one
-    /// track of `len()` after another: one allocation instead of four.
+    /// The base, insertion, deletion, insertion-continuation and
+    /// deletion-continuation qualities, one track of `len()` after another:
+    /// one allocation instead of five.
     quals: Box<[BaseQuality]>,
     error_probabilities: Box<[f64]>,
     transitions: Box<[Transition]>,
@@ -36,10 +39,16 @@ pub struct Read {
     strand: Strand,
 }
 
-/// The tracks in `Read::quals`, in order, by the name errors give them.
-const TRACKS: [&str; 4] = ["base_quals", "insertion_quals", "deletion_quals", "gap_quals"];
+/// The tracks in `Read::quals`, in order.
+const TRACKS: usize = 5;
+
+/// The name errors give each track when one gap continuation fills both.
+const SHARED_GAP: [&str; TRACKS] =
+    ["base_quals", "insertion_quals", "deletion_quals", "gap_quals", "gap_quals"];
 
 impl Read {
+    /// A read whose insertions and deletions continue at the same
+    /// `gap_quals`, as in GATK.
     pub fn new(
         bases: impl Into<Box<[Base]>>,
         base_quals: &[BaseQuality],
@@ -48,16 +57,54 @@ impl Read {
         gap_quals: &[BaseQuality],
         strand: Strand,
     ) -> Result<Self, Error> {
-        let bases = bases.into();
-        let tracks = [base_quals, insertion_quals, deletion_quals, gap_quals];
+        let tracks = [base_quals, insertion_quals, deletion_quals, gap_quals, gap_quals];
+        Self::from_tracks(bases.into(), tracks, SHARED_GAP, strand)
+    }
+
+    /// A read whose insertions continue at `insertion_gap_quals` and whose
+    /// deletions at `deletion_gap_quals`.
+    ///
+    /// An insertion's further bases are each charged their own insertion
+    /// continuation, and it returns to a match at one minus that of the base
+    /// after it; a deletion's further bases are all charged the deletion
+    /// continuation of the read base before the gap, and it returns at one
+    /// minus that of the base after it. With the two tracks equal this is
+    /// [`Read::new`], bit for bit.
+    pub fn with_split_gaps(
+        bases: impl Into<Box<[Base]>>,
+        base_quals: &[BaseQuality],
+        insertion_quals: &[BaseQuality],
+        deletion_quals: &[BaseQuality],
+        insertion_gap_quals: &[BaseQuality],
+        deletion_gap_quals: &[BaseQuality],
+        strand: Strand,
+    ) -> Result<Self, Error> {
+        let tracks =
+            [base_quals, insertion_quals, deletion_quals, insertion_gap_quals, deletion_gap_quals];
+        let names = [
+            "base_quals",
+            "insertion_quals",
+            "deletion_quals",
+            "insertion_gap_quals",
+            "deletion_gap_quals",
+        ];
+        Self::from_tracks(bases.into(), tracks, names, strand)
+    }
+
+    fn from_tracks(
+        bases: Box<[Base]>,
+        tracks: [&[BaseQuality]; TRACKS],
+        names: [&'static str; TRACKS],
+        strand: Strand,
+    ) -> Result<Self, Error> {
         let expected = bases.len();
-        for (field, track) in TRACKS.into_iter().zip(tracks) {
+        for (field, track) in names.into_iter().zip(tracks) {
             let actual = track.len();
             if actual != expected {
                 return Err(Error::ReadLengthMismatch { field, expected, actual });
             }
         }
-        Self::assemble(bases, tracks.concat(), strand)
+        Self::assemble(bases, tracks.concat(), names, strand)
     }
 
     /// A read whose insertion, deletion and gap-continuation qualities are the
@@ -103,8 +150,9 @@ impl Read {
         })
     }
 
-    /// A read whose three indel tracks `fill` writes straight into the read's
-    /// own storage, each as long as the read.
+    /// A read whose insertion, deletion and gap-continuation tracks `fill`
+    /// writes straight into the read's own storage, each as long as the read;
+    /// the gap continuation is both insertions' and deletions'.
     fn with_indel_tracks(
         bases: impl Into<Box<[Base]>>,
         base_quals: &[BaseQuality],
@@ -120,43 +168,52 @@ impl Read {
                 actual: base_quals.len(),
             });
         }
-        let mut quals = vec![BaseQuality::UNAVAILABLE; n.saturating_mul(4)];
+        let mut quals = vec![BaseQuality::UNAVAILABLE; n.saturating_mul(TRACKS)];
         let (base, indels) = quals.split_at_mut(n);
         base.copy_from_slice(base_quals);
         let (insertion, rest) = indels.split_at_mut(n);
-        let (deletion, gap) = rest.split_at_mut(n);
+        let (deletion, rest) = rest.split_at_mut(n);
+        let (gap, deletion_gap) = rest.split_at_mut(n);
         fill(&bases, insertion, deletion, gap);
-        Self::assemble(bases, quals, strand)
+        deletion_gap.copy_from_slice(gap);
+        Self::assemble(bases, quals, SHARED_GAP, strand)
     }
 
-    /// The read over `quals`, its four tracks back to back and each as long
-    /// as `bases`.
+    /// The read over `quals`, its [`TRACKS`] tracks back to back and each as
+    /// long as `bases`.
     fn assemble(
         bases: Box<[Base]>,
         quals: Vec<BaseQuality>,
+        names: [&'static str; TRACKS],
         strand: Strand,
     ) -> Result<Self, Error> {
         let n = bases.len();
-        debug_assert_eq!(quals.len(), n * 4, "four tracks of the read's length");
-        for (field, track) in TRACKS.into_iter().zip(quals.chunks(n.max(1))) {
+        debug_assert_eq!(quals.len(), n * TRACKS, "five tracks of the read's length");
+        for (field, track) in names.into_iter().zip(quals.chunks(n.max(1))) {
             if let Some(index) = track.iter().position(|q| *q == BaseQuality::UNAVAILABLE) {
                 return Err(Error::MissingQuality { field, index });
             }
         }
         let track = |k: usize| quals.get(k * n..(k + 1) * n).unwrap_or_default();
-        let (base_quals, insertion_quals, deletion_quals, gap_quals) =
-            (track(0), track(1), track(2), track(3));
+        let (base_quals, insertion_quals, deletion_quals, insertion_gap_quals, deletion_gap_quals) =
+            (track(0), track(1), track(2), track(3), track(4));
         let table = ErrorTable::get();
         let transitions: Box<[Transition]> = insertion_quals
             .iter()
             .zip(deletion_quals)
-            .zip(gap_quals)
-            .map(|((insertion, deletion), gap)| {
-                Transition::from_qualities(table, *insertion, *deletion, *gap)
+            .zip(insertion_gap_quals.iter().zip(deletion_gap_quals))
+            .map(|((insertion, deletion), (insertion_gap, deletion_gap))| {
+                Transition::from_qualities(
+                    table,
+                    *insertion,
+                    *deletion,
+                    *insertion_gap,
+                    *deletion_gap,
+                )
             })
             .collect();
         let error_probabilities = base_quals.iter().map(|q| table.probability(*q)).collect();
-        let growth_bound = steady_growth(&transitions, deletion_quals, gap_quals);
+        let growth_bound = steady_growth(&transitions, deletion_quals, deletion_gap_quals);
         let start = Start::of(transitions.first());
         Ok(Self {
             bases,
@@ -169,7 +226,7 @@ impl Read {
         })
     }
 
-    /// Quality track `k` of [`TRACKS`].
+    /// Quality track `k` of the [`TRACKS`].
     fn track(&self, k: usize) -> &[BaseQuality] {
         let n = self.bases.len();
         self.quals.get(k * n..(k + 1) * n).unwrap_or_default()
@@ -208,9 +265,16 @@ impl Read {
         self.track(2)
     }
 
+    /// The gap continuation of insertions; [`Read::new`]'s `gap_quals`.
     #[must_use]
-    pub fn gap_quals(&self) -> &[BaseQuality] {
+    pub fn insertion_gap_quals(&self) -> &[BaseQuality] {
         self.track(3)
+    }
+
+    /// The gap continuation of deletions; [`Read::new`]'s `gap_quals`.
+    #[must_use]
+    pub fn deletion_gap_quals(&self) -> &[BaseQuality] {
+        self.track(4)
     }
 
     /// The transitions out of read base `index`, which the DP applies on row
@@ -231,8 +295,8 @@ impl Read {
     }
 
     /// A bound on [`Read::growth`] from three scans of quality bytes, where
-    /// the gap-continuation quality is the same at every base (as it is for
-    /// a caller with no per-base gap model); `None` where it is not.
+    /// the deletion continuation is the same at every base (as it is for a
+    /// caller with no per-base gap model); `None` where it is not.
     pub(crate) fn growth_bound(&self) -> Option<Growth> {
         self.growth_bound
     }
@@ -255,15 +319,15 @@ impl Read {
 fn steady_growth(
     transitions: &[Transition],
     deletion_quals: &[BaseQuality],
-    gap_quals: &[BaseQuality],
+    deletion_gap_quals: &[BaseQuality],
 ) -> Option<Growth> {
-    let (Some(first), Some(&gap)) = (transitions.first(), gap_quals.first()) else {
+    let (Some(first), Some(&gap)) = (transitions.first(), deletion_gap_quals.first()) else {
         return None;
     };
     // One pass, and no early exit, so that it is a vector loop.
     let gap = gap.as_byte();
     let (mut differ, mut low, mut high) = (0u8, u8::MAX, 0u8);
-    for (deletion, continuation) in deletion_quals.iter().zip(gap_quals) {
+    for (deletion, continuation) in deletion_quals.iter().zip(deletion_gap_quals) {
         differ |= continuation.as_byte() ^ gap;
         low = low.min(deletion.as_byte());
         high = high.max(deletion.as_byte());

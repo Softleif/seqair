@@ -15,7 +15,7 @@
 //!   *is* the band and there is no per-lane edge mask. What stays is one
 //!   lanewise mask for haplotypes shorter than the longest in the batch;
 //! - the read's row is the same for every lane, so its base, its two emission
-//!   terms and its five transitions are splats held for the whole row;
+//!   terms and its transitions are splats held for the whole row;
 //! - the haplotype columns are blocks of lanes, so lane `k`'s column `j` is
 //!   lane `k` of block `j` and a column is five contiguous loads, as in the
 //!   strip kernel.

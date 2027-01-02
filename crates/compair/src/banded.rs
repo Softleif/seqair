@@ -509,8 +509,15 @@ pub(crate) struct RowTracks {
     pub(crate) match_to_match: Vec<f32>,
     pub(crate) match_to_insertion: Vec<f32>,
     pub(crate) match_to_deletion: Vec<f32>,
+    pub(crate) insertion_continuation: Vec<f32>,
+    pub(crate) deletion_continuation: Vec<f32>,
+    /// The diagonal kernel's two exits.
+    pub(crate) insertion_to_match: Vec<f32>,
+    pub(crate) deletion_to_match: Vec<f32>,
+    /// The other kernels' exit and its two shares (`Narrowed`).
     pub(crate) indel_to_match: Vec<f32>,
-    pub(crate) gap_continuation: Vec<f32>,
+    pub(crate) insertion_share: Vec<f32>,
+    pub(crate) deletion_share: Vec<f32>,
 }
 
 /// One entry per haplotype column, reversed; see [`Plan`].
@@ -582,8 +589,13 @@ impl RowTracks {
             match_to_match,
             match_to_insertion,
             match_to_deletion,
+            insertion_continuation,
+            deletion_continuation,
+            insertion_to_match,
+            deletion_to_match,
             indel_to_match,
-            gap_continuation,
+            insertion_share,
+            deletion_share,
         } = self;
         for track in [
             &mut *base,
@@ -592,24 +604,34 @@ impl RowTracks {
             match_to_match,
             match_to_insertion,
             match_to_deletion,
+            insertion_continuation,
+            deletion_continuation,
+            insertion_to_match,
+            deletion_to_match,
             indel_to_match,
-            gap_continuation,
+            insertion_share,
+            deletion_share,
         ] {
             reset(track, rows, 0.0);
         }
         for index in 0..r {
             let observation = read.observation(index)?;
             let eps = crate::emission::epsilon(emission, observation);
-            let t = read.transition(index)?;
+            let t = read.transition(index)?.narrowed();
             let row = index + 1;
             *base.get_mut(row)? = code(observation.base);
             *spread.get_mut(row)? = ((1.0 - eps) - eps / 3.0) as f32;
             *mismatched.get_mut(row)? = (eps / 3.0) as f32;
-            *match_to_match.get_mut(row)? = t.match_to_match as f32;
-            *match_to_insertion.get_mut(row)? = t.match_to_insertion as f32;
-            *match_to_deletion.get_mut(row)? = t.match_to_deletion as f32;
-            *indel_to_match.get_mut(row)? = t.indel_to_match as f32;
-            *gap_continuation.get_mut(row)? = t.gap_continuation as f32;
+            *match_to_match.get_mut(row)? = t.match_to_match;
+            *match_to_insertion.get_mut(row)? = t.match_to_insertion;
+            *match_to_deletion.get_mut(row)? = t.match_to_deletion;
+            *insertion_continuation.get_mut(row)? = t.insertion_continuation;
+            *deletion_continuation.get_mut(row)? = t.deletion_continuation;
+            *insertion_to_match.get_mut(row)? = t.insertion_to_match;
+            *deletion_to_match.get_mut(row)? = t.deletion_to_match;
+            *indel_to_match.get_mut(row)? = t.indel_to_match;
+            *insertion_share.get_mut(row)? = t.insertion_share;
+            *deletion_share.get_mut(row)? = t.deletion_share;
         }
         Some(())
     }
@@ -684,14 +706,27 @@ impl<L: Lane> RowLanes<L> {
     }
 }
 
-/// One read row per lane: what the transitions need.
+/// One read row per lane: what the transitions need, as `Narrowed` has them.
 #[derive(Clone, Copy)]
 pub(crate) struct TransitionLanes<L> {
     pub(crate) match_to_match: L,
     pub(crate) match_to_insertion: L,
     pub(crate) match_to_deletion: L,
+    pub(crate) insertion_continuation: L,
+    pub(crate) deletion_continuation: L,
     pub(crate) indel_to_match: L,
-    pub(crate) gap_continuation: L,
+    pub(crate) insertion_share: L,
+    pub(crate) deletion_share: L,
+}
+
+impl<L: Lane> TransitionLanes<L> {
+    /// What a match takes from its diagonal's insertion and deletion cells:
+    /// `(i * insertion_share + d * deletion_share) * indel_to_match`, so that
+    /// with equal continuations it is `(i + d) * indel_to_match`, bit for bit.
+    #[inline(always)]
+    pub(crate) fn indels_to_match(&self, i: L, d: L) -> L {
+        (i * self.insertion_share + d * self.deletion_share) * self.indel_to_match
+    }
 }
 
 /// `SiteWeights::probability` in `f32`, one lane per cell.
@@ -942,8 +977,10 @@ struct Sources<'a> {
     match_to_match: View<'a>,
     match_to_insertion: View<'a>,
     match_to_deletion: View<'a>,
-    indel_to_match: View<'a>,
-    gap_continuation: View<'a>,
+    insertion_continuation: View<'a>,
+    deletion_continuation: View<'a>,
+    insertion_to_match: View<'a>,
+    deletion_to_match: View<'a>,
     column_base: View<'a>,
     column_converted: View<'a>,
     column_plain: View<'a>,
@@ -983,8 +1020,10 @@ impl<'a> Sources<'a> {
             match_to_match: View::new(&rows.match_to_match, lo, span)?,
             match_to_insertion: View::new(&rows.match_to_insertion, lo, span)?,
             match_to_deletion: View::new(&rows.match_to_deletion, lo, span)?,
-            indel_to_match: View::new(&rows.indel_to_match, lo, span)?,
-            gap_continuation: View::new(&rows.gap_continuation, lo, span)?,
+            insertion_continuation: View::new(&rows.insertion_continuation, lo, span)?,
+            deletion_continuation: View::new(&rows.deletion_continuation, lo, span)?,
+            insertion_to_match: View::new(&rows.insertion_to_match, lo, span)?,
+            deletion_to_match: View::new(&rows.deletion_to_match, lo, span)?,
             column_base: View::new(&columns.base, column_origin, span)?,
             column_converted: View::new(&columns.converted, column_origin, span)?,
             column_plain: View::new(&columns.plain, column_origin, span)?,
@@ -1037,28 +1076,39 @@ impl<'a> Sources<'a> {
                     self.row_spread.lane(token, chunk),
                     self.row_mismatched.lane(token, chunk),
                 ],
-                TransitionLanes {
-                    match_to_match: self.match_to_match.lane(token, chunk),
-                    match_to_insertion: self.match_to_insertion.lane(token, chunk),
-                    match_to_deletion: self.match_to_deletion.lane(token, chunk),
-                    indel_to_match: self.indel_to_match.lane(token, chunk),
-                    gap_continuation: self.gap_continuation.lane(token, chunk),
-                },
+                [
+                    self.match_to_match.lane(token, chunk),
+                    self.match_to_insertion.lane(token, chunk),
+                    self.match_to_deletion.lane(token, chunk),
+                    self.insertion_continuation.lane(token, chunk),
+                    self.deletion_continuation.lane(token, chunk),
+                    self.insertion_to_match.lane(token, chunk),
+                    self.deletion_to_match.lane(token, chunk),
+                ],
             )
         };
         let [m_diag, i_diag, d_diag, m_up, i_up, m_left, d_left] = neighbours;
         let [row_base, row_spread, row_mismatched] = rows;
+        let [
+            match_to_match,
+            match_to_insertion,
+            match_to_deletion,
+            insertion_continuation,
+            deletion_continuation,
+            insertion_to_match,
+            deletion_to_match,
+        ] = t;
 
         // `i = lo + chunk + lane` runs upwards over the lanes, so every per-row
         // track is one contiguous load, and the reversed column tracks are too.
         let prior_v = prior::<L>(columns, RowLanes::new(row_base, row_spread, row_mismatched));
 
         let new_m = prior_v
-            * (m_diag * t.match_to_match + i_diag * t.indel_to_match + d_diag * t.indel_to_match)
+            * (m_diag * match_to_match + i_diag * insertion_to_match + d_diag * deletion_to_match)
             * lift_before
             * lift1;
-        let new_i = (m_up * t.match_to_insertion + i_up * t.gap_continuation) * lift1;
-        let new_d = (m_left * t.match_to_deletion + d_left * t.gap_continuation) * lift1;
+        let new_i = (m_up * match_to_insertion + i_up * insertion_continuation) * lift1;
+        let new_d = (m_left * match_to_deletion + d_left * deletion_continuation) * lift1;
         Some((new_m, new_i, new_d))
     }
 }
@@ -1292,7 +1342,7 @@ pub(crate) fn banded_kernel<L: Lane>(
 
         // The read's free start (`Start`). It replaces a cell that computed to
         // exactly zero in all three matrices -- read row 0 carries no base, so
-        // its prior is zero, and its five transitions are zero too -- which is
+        // its prior is zero, and its transitions are zero too -- which is
         // also why the running maxima above could be taken before this write.
         if len > 0 && lo_in_band == 0 {
             let [start_m, start_i, start_d] = start.cells_f32(init_scaled);

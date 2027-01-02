@@ -71,22 +71,27 @@ pub(crate) struct Cells {
     pub(crate) d: Window,
 }
 
-/// One read row's entry in every track, for one lane, in this order: the
-/// base's code, `(1 - eps) - eps / 3` as in `banded::RowTracks`, `eps / 3`,
-/// then the five transitions `match_to_match`, `match_to_insertion`,
-/// `match_to_deletion`, `indel_to_match` and `gap_continuation`.
-pub(crate) type RowEntry = Window;
+/// One read row's entry in every track, for one lane, as two windows in this
+/// order: the base's code, `(1 - eps) - eps / 3` as in `banded::RowTracks`,
+/// `eps / 3`, then the transitions as `Narrowed` has them,
+/// `match_to_match`, `match_to_insertion`, `match_to_deletion`,
+/// `insertion_continuation`, `deletion_continuation`, `indel_to_match`,
+/// `insertion_share` and `deletion_share`, and zeros.
+pub(crate) type RowEntry = [Window; 2];
+
+/// The tracks of a [`RowEntry`], both windows.
+pub(crate) const ROW_TRACKS: usize = 2 * LANE_MAX;
 
 /// A row past a lane's read, and every row of a lane with no pair: zeros,
 /// which compute to zero.
-pub(crate) const NO_ROW: RowEntry = [0.0; LANE_MAX];
+pub(crate) const NO_ROW: RowEntry = [[0.0; LANE_MAX]; 2];
 
 /// Where a kernel's read rows come from.
 pub(crate) trait Rows<L: Lane> {
     /// Row `row`, one-based, of every lane, in [`RowEntry`]'s track order;
     /// `None` only past what the plan was built for, which the kernel's row
     /// count rules out.
-    fn row(&self, token: L::Token, row: usize) -> Option<[L; LANE_MAX]>;
+    fn row(&self, token: L::Token, row: usize) -> Option<[L; ROW_TRACKS]>;
 }
 
 /// One read's rows for every lane, as splats: the batch kernel's.
@@ -95,7 +100,7 @@ pub(crate) struct SharedRows<'a>(pub(crate) &'a RowTracks);
 
 impl<L: Lane> Rows<L> for SharedRows<'_> {
     #[inline(always)]
-    fn row(&self, token: L::Token, row: usize) -> Option<[L; LANE_MAX]> {
+    fn row(&self, token: L::Token, row: usize) -> Option<[L; ROW_TRACKS]> {
         let RowTracks {
             base,
             spread,
@@ -103,9 +108,14 @@ impl<L: Lane> Rows<L> for SharedRows<'_> {
             match_to_match,
             match_to_insertion,
             match_to_deletion,
+            insertion_continuation,
+            deletion_continuation,
             indel_to_match,
-            gap_continuation,
+            insertion_share,
+            deletion_share,
+            ..
         } = self.0;
+        let zero = L::splat(token, 0.0);
         Some([
             splat_at(token, base, row)?,
             splat_at(token, spread, row)?,
@@ -113,8 +123,16 @@ impl<L: Lane> Rows<L> for SharedRows<'_> {
             splat_at(token, match_to_match, row)?,
             splat_at(token, match_to_insertion, row)?,
             splat_at(token, match_to_deletion, row)?,
+            splat_at(token, insertion_continuation, row)?,
+            splat_at(token, deletion_continuation, row)?,
             splat_at(token, indel_to_match, row)?,
-            splat_at(token, gap_continuation, row)?,
+            splat_at(token, insertion_share, row)?,
+            splat_at(token, deletion_share, row)?,
+            zero,
+            zero,
+            zero,
+            zero,
+            zero,
         ])
     }
 }
@@ -134,14 +152,16 @@ pub(crate) struct LaneRows<'a>(pub(crate) [&'a [RowEntry]; LANE_MAX]);
 
 impl<L: Lane> Rows<L> for LaneRows<'_> {
     #[inline(always)]
-    fn row(&self, token: L::Token, row: usize) -> Option<[L; LANE_MAX]> {
+    fn row(&self, token: L::Token, row: usize) -> Option<[L; ROW_TRACKS]> {
         let mut entries = [&NO_ROW; LANE_MAX];
         for (entry, table) in entries.iter_mut().zip(&self.0) {
             if let Some(found) = table.get(row.wrapping_sub(1)) {
                 *entry = found;
             }
         }
-        Some(L::transpose(token, entries))
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = L::transpose(token, entries.map(|[a, _]| a));
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = L::transpose(token, entries.map(|[_, b]| b));
+        Some([a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7])
     }
 }
 
@@ -176,7 +196,8 @@ struct Carry<L> {
     left_m: L,
     left_d: L,
     diag_m: L,
-    diag_indel: L,
+    diag_i: L,
+    diag_d: L,
 }
 
 /// What a row's column steps carry from one to the next, and accumulate.
@@ -279,13 +300,14 @@ fn steps<L: Lane, const MASKED: bool, const SUMMING: bool>(
             row.lanes,
         );
 
-        let m = prior_v * (carry.diag_m * t.match_to_match + carry.diag_indel * t.indel_to_match);
-        let i = up_m * t.match_to_insertion + up_i * t.gap_continuation;
-        let d = carry.left_m * t.match_to_deletion + carry.left_d * t.gap_continuation;
+        let m = prior_v
+            * (carry.diag_m * t.match_to_match + t.indels_to_match(carry.diag_i, carry.diag_d));
+        let i = up_m * t.match_to_insertion + up_i * t.insertion_continuation;
+        let d = carry.left_m * t.match_to_deletion + carry.left_d * t.deletion_continuation;
         let (m, i, d) = (flush(m), flush(i), flush(d));
         // `i` needs no mask: past a lane's haplotype its `m` is masked to
         // zero at every row, and `i` reads only the cell above --
-        // `up_m * match_to_insertion + up_i * gap_continuation` -- so a dead
+        // `up_m * match_to_insertion + up_i * insertion_continuation` -- so a dead
         // lane's `i` starts at zero and stays there. `d` does need one: it
         // reads the cell to its *left*, which at the column just past the
         // haplotype is still live.
@@ -315,7 +337,8 @@ fn steps<L: Lane, const MASKED: bool, const SUMMING: bool>(
         carry.left_m = m;
         carry.left_d = d;
         carry.diag_m = up_m;
-        carry.diag_indel = up_i + up_d;
+        carry.diag_i = up_i;
+        carry.diag_d = up_d;
     }
 }
 
@@ -473,8 +496,12 @@ pub(crate) fn lanes_kernel<L: Lane, R: Rows<L>>(
                 match_to_match,
                 match_to_insertion,
                 match_to_deletion,
+                insertion_continuation,
+                deletion_continuation,
                 indel_to_match,
-                gap_continuation,
+                insertion_share,
+                deletion_share,
+                ..,
             ],
         ) = rows.row(token, row)
         else {
@@ -489,8 +516,11 @@ pub(crate) fn lanes_kernel<L: Lane, R: Rows<L>>(
                 match_to_match,
                 match_to_insertion,
                 match_to_deletion,
+                insertion_continuation,
+                deletion_continuation,
                 indel_to_match,
-                gap_continuation,
+                insertion_share,
+                deletion_share,
             },
             past_end,
             front,
@@ -507,7 +537,8 @@ pub(crate) fn lanes_kernel<L: Lane, R: Rows<L>>(
                 left_m: zero,
                 left_d: zero,
                 diag_m: L::load(token, &before.m),
-                diag_indel: L::load(token, &before.i) + L::load(token, &before.d),
+                diag_i: L::load(token, &before.i),
+                diag_d: L::load(token, &before.d),
             };
             let mut sweep = Sweep { carry, total };
 

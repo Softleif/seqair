@@ -3,7 +3,8 @@
 //! The dynamic program is GATK's: match, insertion and deletion states, with
 //! the transitions out of a match derived from per-base insertion and deletion
 //! qualities and the transitions out of an indel from a gap-continuation
-//! penalty. It departs from GATK's only at the two ends of a read, which it
+//! penalty, which may differ for insertions and deletions
+//! ([`Read::with_split_gaps`]). It departs from GATK's only at the two ends of a read, which it
 //! scores alike ([below](#where-compair-differs-from-gatk)). What is pluggable is the match state's emission, and the reason is
 //! conversion chemistry: under TAPS a methylated cytosine reads as `T`, so
 //! scoring a `T` against a `C` as a plain mismatch loses a real alignment while
@@ -151,7 +152,8 @@
 //!
 //! - *A read may begin with an insertion*, opened at its first base's
 //!   insertion quality, as it may end with one. The free start goes to the
-//!   first match at `indel_to_match` per column, as in GATK, and to an
+//!   first match at `indel_to_match` per column, as in GATK (with separate
+//!   insertion and deletion continuations, the insertion's), and to an
 //!   insertion of the first base at `match_to_insertion`. This is the begin
 //!   state of the pair-HMM of Durbin et al. (*Biological Sequence Analysis*,
 //!   ch. 4), which may enter any state, made to mirror GATK's end.
